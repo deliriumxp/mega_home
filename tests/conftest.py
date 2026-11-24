@@ -222,6 +222,9 @@ _module("homeassistant.helpers.storage", STORAGE_DIR=".storage", Store=_Store)
 # настоящие реестры подменяются прямо в спеке (`snapshot` принимает их параметрами).
 for _registry in ("area_registry", "device_registry", "entity_registry", "floor_registry", "label_registry"):
     _module(f"homeassistant.helpers.{_registry}")
+# База сущностей: платформенная склейка (`polled.py`) объявляет `PolledEntity(Entity)`,
+# хотя сама сущность создаётся только внутри HA.
+_module("homeassistant.helpers.entity", Entity=type("Entity", (), {}))
 _module(
     "homeassistant.helpers.update_coordinator",
     DataUpdateCoordinator=_DataUpdateCoordinator,

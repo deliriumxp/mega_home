@@ -104,7 +104,12 @@ def polled_of(hass: HomeAssistant, entry: Any) -> PolledDevices:
         existing = PolledDevices(hass, coordinator)
         coordinator.polled = existing
         entry.async_on_unload(coordinator.async_add_listener(lambda: hass.async_create_task(existing.sync())))
-        entry.async_on_unload(lambda: hass.async_create_task(existing.shutdown()))
+        # ⚠ Хук выгрузки отдаёт КОРУТИНУ (сам async-метод), а не задачу: HA заводит
+        # задачу из возврата хука (`_async_process_on_unload`, `src-config_entries.py`)
+        # и на `Task` падает с «a coroutine was expected, got <Task …>». Выгрузка
+        # записи обрывается, запись встаёт в `failed_unload` — лечится только
+        # перезапуском HA.
+        entry.async_on_unload(existing.shutdown)
     return existing
 
 
