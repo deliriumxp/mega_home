@@ -1,23 +1,8 @@
-<!-- Знак Mega Home. Источник PNG рядом (icon.png 256, icon@2x.png 512) —
-     как их пересобрать, написано в docs/design.md.
-
-     ⚠ Родня знаку Mega Manager (frontend/public/favicon.svg в менеджере): тот
-     же скруглённый квадрат и градиент teal→blue, те же белые узлы. Отличается
-     глиф: у менеджера ломаная «M», здесь дом. Менять градиент в одиночку
-     нельзя — семейство должно читаться как одно. -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#14b8a6"/>
-      <stop offset="1" stop-color="#2563eb"/>
-    </linearGradient>
-  </defs>
-  <rect width="64" height="64" rx="14" fill="url(#g)"/>
-  <path d="M13 34 32 18l19 16" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M18.5 34v14h27V34" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
-  <g fill="#fff">
-    <circle cx="13" cy="34" r="4.5"/>
-    <circle cx="32" cy="18" r="4.5"/>
-    <circle cx="51" cy="34" r="4.5"/>
-  </g>
+<!-- Знак Mega Home — дом логотипа Hi-Tech House (контуры из фирменного `.cdr`, пропорции не менять)
+     белым на оранжевом квадрате логотипа. Тот же рисунок, что у иконки приложения жильца
+     (`frontend/src/mega-home/icon-source.svg` в менеджере): жилец и инсталлятор видят один знак.
+     Источник PNG рядом (icon.png 256, icon@2x.png 512) — как их пересобрать, написано в docs/design.md. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" fill="#f7a11a"/>
+  <path fill="#fff" fill-rule="evenodd" d="M87.20,286.71 L87.28,286.71 L214.66,122.12 L256.00,153.62 L297.32,122.12 L424.71,286.70 L424.79,286.70 L424.79,286.71 L424.79,286.71 L424.79,286.80 L424.96,287.02 L424.79,287.15 L424.79,338.49 L424.79,338.49 L370.65,338.49 L370.65,389.88 L255.80,389.88 L255.17,389.88 L140.34,389.88 L140.34,338.49 L87.20,338.49 L87.20,287.14 L87.04,287.02 L87.20,286.81 L87.20,286.71 Z M256.00,153.71 L153.06,286.71 L192.42,286.71 L192.42,338.12 L255.17,338.12 L255.80,338.12 L319.58,338.12 L319.58,286.71 L358.93,286.71 L256.00,153.71 Z"/>
 </svg>
