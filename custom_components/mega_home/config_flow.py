@@ -28,9 +28,8 @@ CONF_KEY = "key"
 
 STEP_USER = vol.Schema(
     {
+        # Адреса отдельным полем нет: ключ несёт и адрес, и токен, а пустое поле «адрес» заставляло гадать, заполнять ли его.
         vol.Required(CONF_KEY): str,
-        # Нужен только когда в поле ключа голый токен без адреса (прежний способ).
-        vol.Optional(CONF_MANAGER_URL): str,
         vol.Optional(CONF_VERIFY_SSL, default=True): bool,
     }
 )
@@ -79,7 +78,7 @@ class MegaHomeConfigFlow(ConfigFlow, domain=DOMAIN):
     @staticmethod
     def _clean(user_input: dict[str, Any]) -> dict[str, Any] | None:
         """Запись из формы; `None` — ключ не разобрать (нет токена или адреса)."""
-        parsed = parse_key(user_input.get(CONF_KEY, ""), user_input.get(CONF_MANAGER_URL, ""))
+        parsed = parse_key(user_input.get(CONF_KEY, ""))
         if parsed is None:
             return None
         return {
@@ -89,16 +88,9 @@ class MegaHomeConfigFlow(ConfigFlow, domain=DOMAIN):
         }
 
     @staticmethod
-    def _field_errors(user_input: dict[str, Any], errors: dict[str, str]) -> dict[str, str]:
-        """Ошибки проверки — на поля ФОРМЫ: токена и адреса из ключа в форме нет, подсвечивается ключ.
-
-        Адрес подсвечивается своим полем, только когда он взят из него (голый токен в ключе).
-        """
-        own_url = "#" not in user_input.get(CONF_KEY, "")
-        return {
-            ("base" if name == "base" else CONF_MANAGER_URL if name == CONF_MANAGER_URL and own_url else CONF_KEY): text
-            for name, text in errors.items()
-        }
+    def _field_errors(errors: dict[str, str]) -> dict[str, str]:
+        """Ошибки проверки — на поле ФОРМЫ: токена и адреса в форме нет, подсвечивается ключ."""
+        return {("base" if name == "base" else CONF_KEY): text for name, text in errors.items()}
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -109,7 +101,7 @@ class MegaHomeConfigFlow(ConfigFlow, domain=DOMAIN):
             errors = (
                 {CONF_KEY: "invalid_key"}
                 if data is None
-                else self._field_errors(user_input, await self._async_validate(data))
+                else self._field_errors(await self._async_validate(data))
             )
             if not errors:
                 # One entry per object token: re-adding the same object updates
@@ -150,7 +142,7 @@ class MegaHomeConfigFlow(ConfigFlow, domain=DOMAIN):
             else:
                 if token := user_input.get(CONF_MUSIC_ADMIN_TOKEN, "").strip():
                     data[CONF_MUSIC_ADMIN_TOKEN] = token
-                errors = self._field_errors(user_input, await self._async_validate(data))
+                errors = self._field_errors(await self._async_validate(data))
             if not errors:
                 # ⚠ Токен объекта менеджер может перевыпустить — и тогда личность
                 # записи (`unique_id` — хэш токена) обязана смениться вместе с ним.
