@@ -60,27 +60,15 @@ def test_решётка_в_середине_делит_по_первой_ост�
     assert parse_key("https://mm.example.ru#ab#cd") == ("https://mm.example.ru", "ab#cd")
 
 
-def test_ключ_с_адресом_не_берёт_поле_адреса() -> None:
-    assert parse_key("https://a.ru#t", "https://b.ru") == ("https://a.ru", "t")
-
-
-def test_голый_токен_берёт_адрес_из_поля() -> None:
-    assert parse_key(" abc ", " https://mm.example.ru/ ") == ("https://mm.example.ru", "abc")
-
-
-@pytest.mark.parametrize(
-    ("raw", "url"),
-    [("abc", ""), ("", "https://mm.example.ru"), ("#abc", ""), ("https://mm.example.ru#", ""), ("   ", "")],
-)
-def test_неполный_ввод_не_разбирается(raw: str, url: str) -> None:
-    assert parse_key(raw, url) is None
+@pytest.mark.parametrize("raw", ["abc", "", "#abc", "https://mm.example.ru#", "   "])
+def test_неполный_ввод_не_разбирается(raw: str) -> None:
+    # Голый токен тоже: поля адреса в мастере нет, ключ — единственный ввод.
+    assert parse_key(raw) is None
 
 
 def test_запись_прежнего_вида_и_личность_не_меняются() -> None:
     """В записи — те же три ключа, что и до ключа настройки, а `unique_id` — тот же хэш токена."""
     data = MegaHomeConfigFlow._clean({"key": "https://mm.example.ru/#tok", "verify_ssl": False})
     assert data == {"manager_url": "https://mm.example.ru", "token": "tok", "verify_ssl": False}
-    # Старый способ «адрес + токен» даёт ту же запись и тот же unique_id.
-    old = MegaHomeConfigFlow._clean({"key": "tok", "manager_url": "https://mm.example.ru"})
-    assert old is not None and unique_id_of(old["token"]) == unique_id_of("tok")
-    assert MegaHomeConfigFlow._clean({"key": "tok"}) is None
+    assert unique_id_of(data["token"]) == unique_id_of("tok")
+    assert MegaHomeConfigFlow._clean({"key": "tok", "manager_url": "https://mm.example.ru"}) is None

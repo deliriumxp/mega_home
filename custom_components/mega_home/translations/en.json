@@ -6,12 +6,10 @@
         "description": "Paste the setup key from Mega Manager. It looks like https://manager.example.com#abc123 — the manager address, a # sign, then the object's token.",
         "data": {
           "key": "Setup key",
-          "manager_url": "Manager address (only if the key is a bare token)",
           "verify_ssl": "Verify the TLS certificate"
         },
         "data_description": {
-          "key": "The whole key as the manager shows it. A bare token without an address also works — then fill in the manager address below.",
-          "manager_url": "For example http://manager.example.com:8055 — the inbound port, not the interface port."
+          "key": "The whole key as the manager shows it in the object composition header: address, # sign and token."
         }
       },
       "reconfigure": {
@@ -19,13 +17,11 @@
         "description": "Change the setup key (manager address and object token). The object keeps its history and entities.",
         "data": {
           "key": "Setup key",
-          "manager_url": "Manager address (only if the key is a bare token)",
           "verify_ssl": "Verify the TLS certificate",
           "music_admin_token": "Music Assistant setup token"
         },
         "data_description": {
           "key": "The whole key as the manager shows it: address, a # sign, token.",
-          "manager_url": "For example http://manager.example.com:8055 — the inbound port, not the interface port.",
           "music_admin_token": "A Music Assistant administrator access token for connecting Yandex Music and speakers. Leave blank to keep the current token."
         }
       }
@@ -33,7 +29,7 @@
     "error": {
       "cannot_connect": "The manager did not answer. Check the address, the port and that the object can reach it.",
       "invalid_auth": "The manager rejected this token.",
-      "invalid_key": "The key is not complete: it needs the manager address and the token. Paste it whole, or fill in the address.",
+      "invalid_key": "The key is incomplete: it needs the manager address, the # sign and the token. Copy it from the manager in full.",
       "invalid_url": "The address must start with http:// or https://."
     },
     "abort": {
