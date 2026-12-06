@@ -89,3 +89,62 @@ def test_обзор_суток_собирается_из_кусков_превь
     asyncio.run(again.step([sink]))
     assert built.stat().st_mtime_ns == mtime
     assert again.listed(sink, start, start + 86400) == [[first_ms, stop_ms, step, False]]
+
+
+def test_несобравшиеся_сутки_повторяются_только_после_нового_кадра(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Отказ сборки — в журнале с хвостом stderr ffmpeg; сторож не пересобирает те же кадры каждую минуту
+    (на obj68 сборка без результата шла весь день), а новый кадр — повод попробовать снова."""
+    start = epoch_of("20261020T000000")
+    assert start is not None
+    for minutes in (10, 30):
+        _piece(tmp_path, start + minutes * 60)
+    sink = _Sink(tmp_path)
+    sink.previews.load()
+    monkeypatch.setattr(ov, "PASS_FRAMES", 1)
+    overviews = ov.Overviews(_Env())
+    builds: list[int] = []
+    real = ov.Overviews._ffmpeg
+
+    async def broken_build(self: ov.Overviews, nice: str, argv: list[str], key: str) -> str | None:
+        if "concat" not in argv:
+            return await real(self, nice, argv, key)
+        builds.append(1)
+        # Настоящий ffmpeg с заведомо неверным кодеком: причина — его собственный stderr.
+        return await real(self, nice, [*argv[:-1], "-c:v", "no_such_codec", argv[-1]], key)
+
+    monkeypatch.setattr(ov.Overviews, "_ffmpeg", broken_build)
+    caplog.set_level("WARNING")
+    asyncio.run(overviews.step([sink]))
+    assert builds == [1]
+    warning = next(r.getMessage() for r in caplog.records if "не собрался" in r.getMessage())
+    assert "Encoder not found" in warning and "Повтор — после нового кадра" in warning
+    # Кадров не прибавилось — сборки нет. PASS_FRAMES=1: второй кадр приходит только следующим проходом.
+    monkeypatch.setattr(ov, "PASS_FRAMES", 0)
+    asyncio.run(overviews.step([sink]))
+    assert builds == [1]
+    monkeypatch.setattr(ov, "PASS_FRAMES", 1)
+    asyncio.run(overviews.step([sink]))
+    assert builds == [1, 1]
+
+
+def test_недописанный_кадр_с_диска_не_считается_готовым(tmp_path: Path) -> None:
+    """Оборванный jpg после перезапуска HA удаляется и извлекается заново, а не ломает сборку суток."""
+    folder = tmp_path / "cam" / DAY / PREVIEW_DIR / ov.OVERVIEW_DIR
+    folder.mkdir(parents=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x36", "-frames:v", "1",
+                    "-y", str(folder / "1.jpg")], check=True)
+    whole = (folder / "1.jpg").read_bytes()
+    (folder / "2.jpg").write_bytes(whole[: len(whole) // 2])
+    (folder / "3.jpg").write_bytes(b"")
+    state = ov._load(folder.parent)
+    assert state.done == {1}
+    assert sorted(p.name for p in folder.iterdir()) == ["1.jpg"]
+
+
+def test_хвост_stderr_короткий_и_последний() -> None:
+    err = "\n".join(f"строка {i}" for i in range(10)).encode() + b"\n\n"
+    assert ov._tail(err) == "строка 7 | строка 8 | строка 9"
+    long = ov._tail(("x" * 1000).encode())
+    assert long.startswith("…") and len(long) == ov.TAIL_CHARS + 1
