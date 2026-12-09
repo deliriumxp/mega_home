@@ -8,6 +8,9 @@
 - `supported_features` без `LockEntityFeature.OPEN` («This lock supports opening the door latch»): у устройств,
   ради которых заведён класс, отдельной защёлки нет, а `async_open` по доке реализуют «Only … if the flag
   `LockEntityFeature.OPEN` is set»;
+- `changed_by` («Describes what the last change was triggered by») — из `attributes.changed_by` кадра менеджера
+  («Мария, кодом»): HA сам кладёт его в атрибуты состояния, и журнал HA показывает, кто открыл; в прочих
+  атрибутах его не дублируем;
 - `code` службы (`core-lock-services.yaml`, поле `code` у `lock`/`unlock`) уходит менеджеру в `data`, если задан.
 """
 
@@ -36,6 +39,15 @@ class MegaManagedLock(ManagedEntity, LockEntity):
 
     def _is(self, word: str) -> bool:
         return self.state_value == word
+
+    @property
+    def changed_by(self) -> str | None:
+        value = self.managed.attributes(self.spec.id).get("changed_by")
+        return str(value) if value else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {k: v for k, v in super().extra_state_attributes.items() if k != "changed_by"}
 
     @property
     def is_locked(self) -> bool | None:

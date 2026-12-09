@@ -70,7 +70,7 @@ def test_полный_снимок_из_образца() -> None:
     managed, changed = _managed()
     managed.receive(STATE["frame"]["payload"])
     assert managed.state(LOCK_ID) == "locked" and managed.available(LOCK_ID)
-    assert managed.attributes(LOCK_ID) == {"changed_by": "app"}
+    assert managed.attributes(LOCK_ID) == STATE["frame"]["payload"]["items"][0]["attributes"]
     assert managed.state(BATTERY_ID) == 87 and managed.available(BATTERY_ID)
     assert managed.state(SENSOR_ID) is None and not managed.available(SENSOR_ID)
     assert sorted(changed) == sorted([LOCK_ID, BATTERY_ID, SENSOR_ID])
@@ -289,6 +289,18 @@ def test_замок_раскладывает_состояние_по_свойс�
     assert got == expected
     assert entity._attr_unique_id == f"mega_home_managed_{LOCK_ID}"  # noqa: SLF001
     assert entity._attr_device_info["identifiers"] == {("mega_home", f"managed_{LOCK_ID}")}  # noqa: SLF001
+
+
+def test_кто_сменил_состояние_замка_в_changed_by_ha() -> None:
+    lock = _lock_module()
+    managed, _ = _managed()
+    sample = STATE["frame"]["payload"]["items"][0]
+    managed.receive({"items": [{**sample, "attributes": {**sample["attributes"], "прочее": 1}}]})
+    entity = lock.MegaManagedLock(managed, managed.specs[LOCK_ID])
+    assert entity.changed_by == sample["attributes"]["changed_by"]
+    assert entity.extra_state_attributes == {"прочее": 1}
+    managed.receive({"items": [{"id": LOCK_ID, "state": "locked", "available": True}]})
+    assert entity.changed_by is None
 
 
 def test_отказ_команды_замка_ошибкой_ha() -> None:
