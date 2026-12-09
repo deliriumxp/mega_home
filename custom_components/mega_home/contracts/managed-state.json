@@ -1,0 +1,43 @@
+{
+  "_": "Образец сущностей, которыми владеет менеджер (core/managed_entities.py): раздел `managed` конфига объекта и кадр канала `managed.state` (менеджер → дом, ответ — обычный {ok:true}). `full: true` — полный снимок: id из конфига, которых в нём нет, недоступны до следующего кадра; менеджер шлёт его после каждого подключения дома. Состояние lock — строкой HA (locked|unlocked|locking|unlocking|jammed|open|opening), binary_sensor — on|off, sensor — число или строка, null — неизвестно. Тест дома сверяет с образцом форму, спека менеджера разбирает его своим кодом: поле переименовано с одной стороны — падает другая.",
+  "config": {
+    "managed": [
+      {
+        "id": "ttlock-7252408",
+        "domain": "lock",
+        "name": "Входная дверь",
+        "device": {"id": "ttlock-7252408", "name": "Замок входной двери", "manufacturer": "TTLock", "model": "M201"},
+        "commands": ["lock", "unlock"]
+      },
+      {
+        "id": "ttlock-7252408-battery",
+        "domain": "sensor",
+        "name": "Входная дверь: заряд",
+        "device": {"id": "ttlock-7252408", "name": "Замок входной двери"},
+        "deviceClass": "battery",
+        "unit": "%"
+      },
+      {
+        "id": "ttlock-7252408-door",
+        "domain": "binary_sensor",
+        "name": "Входная дверь: открыта",
+        "device": {"id": "ttlock-7252408", "name": "Замок входной двери"},
+        "deviceClass": "door"
+      }
+    ]
+  },
+  "frame": {
+    "t": "req",
+    "id": "r-1",
+    "op": "managed.state",
+    "payload": {
+      "full": true,
+      "items": [
+        {"id": "ttlock-7252408", "state": "locked", "attributes": {"changed_by": "app"}, "available": true},
+        {"id": "ttlock-7252408-battery", "state": 87, "available": true},
+        {"id": "ttlock-7252408-door", "state": null, "available": false}
+      ]
+    }
+  },
+  "reply": {"t": "res", "id": "r-1", "ok": true, "payload": {}}
+}

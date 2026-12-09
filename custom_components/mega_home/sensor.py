@@ -1,5 +1,6 @@
-"""Платформа `sensor` — показания приборов с состоянием по опросу (`polled.py`) и показания по событиям
-устройств (`core/event_sensors.py`, вид `value`; общая часть — `event_entities.py`).
+"""Платформа `sensor` — показания приборов с состоянием по опросу (`polled.py`), показания по событиям
+устройств (`core/event_sensors.py`, вид `value`; общая часть — `event_entities.py`) и показания, которыми владеет
+менеджер (`core/managed_entities.py`, домен `sensor`; общая часть — `managed.py`).
 
 Список показаний прибора — раздел `sensors` его описания: поле прибора, имя, единица, класс HA.
 Класс и единица — слова HA (`SensorDeviceClass`), их выбирает генератор менеджера.
@@ -14,8 +15,10 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .core.event_sensors import EventSensors, SensorSpec
+from .core.managed_entities import ManagedEntities, ManagedSpec
 from .core.polled_device import DeviceSpec
 from .event_entities import EventEntity, enum_or_none, setup_event_entities
+from .managed import ManagedEntity, setup_managed
 from .polled import UNIQUE_PREFIX, PolledDevices, PolledEntity, polled_of, remove_orphans
 
 
@@ -46,6 +49,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: Any, async_add_entities:
     entry.async_on_unload(polled.on_devices(sync))
     sync()
     setup_event_entities(hass, entry, async_add_entities, "sensor", "value", MegaEventValue)
+    setup_managed(hass, entry, async_add_entities, "sensor", MegaManagedSensor)
 
 
 class MegaPolledSensor(PolledEntity, SensorEntity):
@@ -85,3 +89,16 @@ class MegaEventValue(EventEntity, SensorEntity):
     @property
     def native_value(self) -> Any:
         return self.sensors.value(self.spec.id)
+
+
+class MegaManagedSensor(ManagedEntity, SensorEntity):
+    """Показание, которым владеет менеджер (заряд батареи замка и т. п.): значение — как прислал менеджер."""
+
+    def __init__(self, managed: ManagedEntities, spec: ManagedSpec) -> None:
+        super().__init__(managed, spec)
+        self._attr_native_unit_of_measurement = spec.unit or None
+        self._attr_device_class = enum_or_none(SensorDeviceClass, spec.device_class)
+
+    @property
+    def native_value(self) -> Any:
+        return self.state_value

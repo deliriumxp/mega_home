@@ -1,0 +1,9 @@
+{
+  "_": "Образец команды сущности, которой владеет менеджер (core/managed_entities.py): дом → менеджер, POST /inbound/home-config/managed-command с авторизацией объекта (Bearer токен объекта), таймаут 20 с. Не очередь событий (повтор после переподключения недопустим) и не relay (туда ходит бандл). Ответ 200 {ok:true, item?} — item применяется сразу; иначе {message} — текст ошибки в HA. Тест дома сверяет с образцом форму, спека менеджера разбирает его своим кодом.",
+  "request": {"id": "ttlock-7252408", "service": "unlock", "data": {"code": "1234"}},
+  "ok": {
+    "status": 200,
+    "body": {"ok": true, "item": {"id": "ttlock-7252408", "state": "unlocked", "attributes": {"changed_by": "home"}, "available": true}}
+  },
+  "refused": {"status": 502, "body": {"message": "Шлюз замка не на связи"}}
+}

@@ -47,8 +47,11 @@ from .core.sip_bridge import SipBridge
 # Сущности интеграции — только то, чью логику держит сам дом: шторы на импульсных
 # реле (`cover.py`: без обратной связи положение знает только он) и приборы с
 # состоянием по опросу (`polled.py`: климат, показания, авария — устройство без
-# интеграции HA, описанное менеджером).
-PLATFORMS: list[Platform] = [Platform.COVER, Platform.CLIMATE, Platform.SENSOR, Platform.BINARY_SENSOR]
+# интеграции HA, описанное менеджером), — и сущности, которыми владеет менеджер
+# (`managed.py`: устройство в облаке производителя, дом держит только сущность).
+PLATFORMS: list[Platform] = [
+    Platform.COVER, Platform.CLIMATE, Platform.SENSOR, Platform.BINARY_SENSOR, Platform.LOCK,
+]
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
@@ -163,6 +166,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: MegaHomeConfigEntry) -> 
     entry.async_on_unload(coordinator.event_sensors.stop)
     if coordinator.data:
         coordinator.event_sensors.apply(coordinator.data)
+    # Сущности, которыми владеет менеджер (`managed_entities.py`, раздел `managed[]`): состояние — кадрами
+    # канала (`link.py`), команда — запросом к менеджеру. ДО канала: первый же кадр после подключения
+    # обязан их застать. Сущности заводят платформы `lock`, `sensor`, `binary_sensor` (`managed.py`).
+    from .core.managed_entities import ManagedEntities
+
+    coordinator.managed = ManagedEntities(client.async_managed_command)
+    if coordinator.data:
+        coordinator.managed.apply(coordinator.data)
 
     # Уведомления по датчикам (`alerts.py`) — ДО дверей, как `changes`: первый же `api/alerts`
     # отвечает правилами. Час ожидания менеджера: протечка при моргнувшем интернете обязана

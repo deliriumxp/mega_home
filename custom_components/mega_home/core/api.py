@@ -17,9 +17,11 @@ from .const import (
     API_ICON,
     API_INTEGRATION_FILE,
     API_INTEGRATION_MANIFEST,
+    API_MANAGED_COMMAND,
     API_RELAY,
     API_VERSION,
     ICON_SIZE,
+    MANAGED_COMMAND_TIMEOUT,
     RELAY_TIMEOUT,
     REQUEST_TIMEOUT,
 )
@@ -106,6 +108,17 @@ class ManagerClient:
         first of all — from needing a release of this integration.
         """
         return await self._request("POST", API_RELAY, json=payload, timeout=RELAY_TIMEOUT, strict=False)
+
+    async def async_managed_command(self, payload: dict[str, Any]) -> tuple[int, Any]:
+        """Команда сущности, которой владеет менеджер (`managed_entities.py`); статус и ответ.
+
+        ⚠ Прямым запросом, а не очередью событий (`events`/`event-ack`): та повторяет кадр
+        после переподключения, и «открыть» исполнилось бы через минуты после нажатия.
+        Отказ менеджера — часть ответа (`strict=False`): его текст увидит человек в HA.
+        """
+        return await self._request(
+            "POST", API_MANAGED_COMMAND, json=payload, timeout=MANAGED_COMMAND_TIMEOUT, strict=False
+        )
 
     async def _get_bytes(self, path: str) -> bytes:
         _, body = await self._request("GET", path, raw=True)

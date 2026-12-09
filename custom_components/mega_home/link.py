@@ -150,6 +150,11 @@ class ManagerLink:
                     LOGGER.info("Manager link closed")
                 self._connected = False
                 self._detach_events()
+                # Сущности менеджера без канала недоступны: управлять ими некому
+                # (`managed_entities.offline`); снимок придёт после подключения.
+                managed = getattr(self._coordinator, "managed", None)
+                if managed is not None:
+                    managed.offline()
                 if self._streams is not None:
                     await self._streams.close_all()
                     self._streams = None
@@ -282,6 +287,28 @@ class ManagerLink:
         except Exception as err:  # noqa: BLE001 - канал переподключится сам
             LOGGER.debug("Could not answer the watch request: %s", err)
 
+    async def _managed_state(self, socket: Any, frame: dict[str, Any]) -> None:
+        """Применить кадр `managed.state` и ответить обычным ответом (отказ — `ok: false`)."""
+        request_id = frame.get("id")
+        managed = getattr(self._coordinator, "managed", None)
+        if managed is None:
+            reply: dict[str, Any] = {
+                "t": "res", "id": request_id, "ok": False, "error": "Сущности менеджера в этом доме не подняты", "status": 503,
+            }
+        else:
+            try:
+                managed.receive(frame.get("payload"))
+                reply = {"t": "res", "id": request_id, "ok": True, "payload": {}}
+            except ValueError as err:
+                LOGGER.warning("Кадр состояний менеджера отклонён: %s", err)
+                reply = {"t": "res", "id": request_id, "ok": False, "error": str(err), "status": 400}
+        if socket is None or not isinstance(request_id, str):
+            return
+        try:
+            await socket.send_json(reply, dumps=dumps)
+        except Exception as err:  # noqa: BLE001 - канал переподключится сам
+            LOGGER.debug("Could not answer the managed state: %s", err)
+
     async def _sync_bundle(self, version: Any, socket: Any) -> None:
         """Скачать новый интерфейс и СРАЗУ доложить, чем дом теперь раздаётся.
 
@@ -403,6 +430,13 @@ class ManagerLink:
             # Подписка — сеанс КАНАЛА, а не чтение ресурса: ей нужен сокет, а
             # `ops.run` про сокеты не знает и знать не должен (`watch.py`).
             await self._watch_op(socket, payload)
+            return
+        if kind == "req" and op == "managed.state":
+            # Состояния сущностей, которыми владеет менеджер (`managed_entities.py`).
+            # ⚠ По месту, а не задачей: кадры обязаны применяться В ПОРЯДКЕ прихода —
+            # частичный кадр, обогнавший полный снимок, был бы им затёрт. Работа — без
+            # ожиданий, цикл чтения не стоит. Только канал: живость сущности — его живость.
+            await self._managed_state(socket, payload)
             return
         if kind == "req":
             # ⚠ ОТДЕЛЬНОЙ задачей, а не по месту. Этот метод зовётся из цикла

@@ -1,5 +1,6 @@
-"""Платформа `binary_sensor`: авария приборов с состоянием по опросу (`polled.py`) и двоичные датчики по событиям
-устройств (`core/event_sensors.py`, вид `binary`; общая часть — `event_entities.py`).
+"""Платформа `binary_sensor`: авария приборов с состоянием по опросу (`polled.py`), двоичные датчики по событиям
+устройств (`core/event_sensors.py`, вид `binary`; общая часть — `event_entities.py`) и двоичные датчики, которыми
+владеет менеджер (`core/managed_entities.py`, домен `binary_sensor`; общая часть — `managed.py`).
 
 Авария — раздел `problem` описания прибора: поле-маска аварий, имя и подписи битов. Включено, пока маска
 не ноль; какие аварии стоят — атрибутом `problems` словами описания (бит → подпись). Номер бита и текст —
@@ -15,8 +16,10 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .core.event_sensors import EventSensors, SensorSpec
+from .core.managed_entities import ManagedEntities, ManagedSpec
 from .core.polled_device import DeviceSpec
 from .event_entities import EventEntity, enum_or_none, setup_event_entities
+from .managed import ManagedEntity, setup_managed
 from .polled import UNIQUE_PREFIX, PolledDevices, PolledEntity, polled_of, remove_orphans
 
 KEY = "problem"
@@ -46,6 +49,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: Any, async_add_entities:
     entry.async_on_unload(polled.on_devices(sync))
     sync()
     setup_event_entities(hass, entry, async_add_entities, "binary_sensor", "binary", MegaEventBinary)
+    setup_managed(hass, entry, async_add_entities, "binary_sensor", MegaManagedBinary)
 
 
 class MegaPolledProblem(PolledEntity, BinarySensorEntity):
@@ -86,3 +90,16 @@ class MegaEventBinary(EventEntity, BinarySensorEntity):
     @property
     def is_on(self) -> bool:
         return self.sensors.is_on(self.spec.id)
+
+
+class MegaManagedBinary(ManagedEntity, BinarySensorEntity):
+    """Двоичный датчик, которым владеет менеджер: состояние — строкой HA `on`/`off` (`entity-binary-sensor.md`,
+    `is_on`: «If the binary sensor is currently on or off»); иное — неизвестно, а не «выключен»."""
+
+    def __init__(self, managed: ManagedEntities, spec: ManagedSpec) -> None:
+        super().__init__(managed, spec)
+        self._attr_device_class = enum_or_none(BinarySensorDeviceClass, spec.device_class)
+
+    @property
+    def is_on(self) -> bool | None:
+        return {"on": True, "off": False}.get(str(self.state_value))
