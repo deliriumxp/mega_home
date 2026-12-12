@@ -1,8 +1,4 @@
-"""Раздел `recorder` конфига менеджера и годность хранилища — данные записи, без процессов.
-
-Вынесено из `recorder.py` (порог размера файла): камеры раздела и «можно ли писать сюда» читают и
-запись, и служба (`recorder_api.py`), а процесса им не нужно.
-"""
+"""Описание записи камеры и годность хранилища — данные записи, без процессов (`video_spec.py`, `recorder_sink.py`)."""
 
 from __future__ import annotations
 
@@ -21,7 +17,7 @@ _PATH = re.compile(r"^/[A-Za-z0-9_./-]+$")
 
 @dataclass(frozen=True)
 class CameraSpec:
-    """Камера раздела `recorder`: всё — данные менеджера."""
+    """Параметры записи одной камеры (`video_spec.record_spec`)."""
 
     id: str
     stream: str
@@ -40,37 +36,6 @@ class CameraSpec:
     split: str
     require: tuple[str, ...]
     skip: tuple[str, ...] = ()
-
-
-def camera_specs(section: Any) -> list[CameraSpec]:
-    """Камеры раздела; неполная или с чужими символами в id — пропускается (id — имя каталога)."""
-    out: list[CameraSpec] = []
-    for raw in (section or {}).get("cameras") or []:
-        if not isinstance(raw, dict) or not _ID.match(str(raw.get("id", ""))):
-            continue
-        if not raw.get("stream") or not raw.get("source"):
-            continue
-        motion = raw.get("motion") if isinstance(raw.get("motion"), dict) else {}
-        words = lambda key: tuple(str(s) for s in motion.get(key) or [] if s)  # noqa: E731
-        out.append(
-            CameraSpec(
-                id=str(raw["id"]),
-                stream=str(raw["stream"]),
-                source=str(raw["source"]),
-                motion_mode=raw.get("mode") == "motion",
-                retain_days=max(int(raw.get("retainDays") or 7), 1),
-                pre_s=float(raw.get("preSec") or 10),
-                post_s=float(raw.get("postSec") or 20),
-                access=str(motion.get("access") or ""),
-                events=str(motion.get("source") or ""),
-                on=words("on"),
-                off=words("off"),
-                split=str(motion.get("split") or ""),
-                require=words("require"),
-                skip=words("skip"),
-            )
-        )
-    return out
 
 
 def storage_problem(path: Path, reference: Path, local: bool = False, mounted_at: Path | None = None) -> str:

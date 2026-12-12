@@ -225,7 +225,8 @@ def test_раздел_video_главнее_recorder(tmp_path: Path) -> None:
     recorder, _published = _recorder(tmp_path)
     legacy = {"storage": str(tmp_path), "cameras": [{"id": "old", "stream": "s", "source": "rtsp://x"}]}
     asyncio.run(recorder.reconfigure({"video": {"storage": str(tmp_path), "cameras": [CAMERA]}, "recorder": legacy}))
-    assert set(recorder.pipelines) == {"onvif-aa"} and recorder.cameras == {}
+    assert set(recorder.pipelines) == {"onvif-aa"}
+    assert "old" not in recorder.state()["cameras"]
 
 
 def test_правка_одной_камеры_не_трогает_остальные(tmp_path: Path) -> None:

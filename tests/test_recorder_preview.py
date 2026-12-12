@@ -19,14 +19,18 @@ from fake_host import FakeHost
 import pytest
 
 from mega_home.core import recorder as rec
-from mega_home.core import services, storage
-from mega_home.core.go2rtc_embed import RTSP_PORT
+from mega_home.core import services, storage, video_spec
 from mega_home.core.recorder_api import start_api
 from mega_home.core.recorder_preview import (
-    PREVIEW_LIST, SWEPT, PreviewIndex, PreviewTune, command, sweep_legacy, tune_of, whole_fragments,
+    MAX_CACHE_BYTES, PREVIEW_LIST, PreviewIndex, PreviewSink, PreviewTune, preview_output_args, tune_of, whole_fragments,
 )
+from mega_home.core.video_pipeline import CameraPipeline
 
-SECTION = {"storage": "/media/video", "cameras": [{"id": "cam", "stream": "cam_main", "source": "rtsp://u:p@10.0.0.5/main"}]}
+CAMERA = {
+    "id": "cam",
+    "streams": {"main": {"name": "cam_main", "source": "rtsp://u:p@10.0.0.5/main"}},
+    "record": {"stream": "main", "mode": "continuous"},
+}
 
 
 @pytest.fixture(autouse=True)
@@ -34,42 +38,34 @@ def _one_disk(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(storage, "mounted", lambda: {"/": ("/dev/sda1", "ext4"), "/proc": ("proc", "proc")})
 
 
-def _camera(root: Path) -> rec._Camera:  # noqa: SLF001
+def _camera(root: Path) -> rec.RecordSink:
     recorder = rec.Recorder(FakeHost(root), lambda _listener: (lambda: None))
     recorder.storage = root
     # «Локальный диск» с лимитом: иначе хранилище во временной папке не годится (`problem`).
     recorder.local, recorder.limit = True, 1024**3
-    camera = rec._Camera(recorder, rec.camera_specs(SECTION)[0], root / ".cache")  # noqa: SLF001
-    camera.preview.cache.mkdir(parents=True)
-    camera.previews.loaded = True
-    return camera
+    section = video_spec.video_section({"video": {"storage": str(root), "local": True, "limitGb": 1, "cameras": [CAMERA]}})
+    assert section is not None
+    pipeline = CameraPipeline(recorder, section.cameras[0], root / ".cache")
+    assert pipeline.record is not None
+    pipeline.preview = pipeline.record.preview = PreviewSink(pipeline.record)
+    recorder.pipelines = {"cam": pipeline}
+    pipeline.record.preview.cache.mkdir(parents=True)
+    pipeline.record.previews.loaded = True
+    return pipeline.record
 
 
 def _box(kind: bytes, body: bytes = b"") -> bytes:
     return (8 + len(body)).to_bytes(4, "big") + kind + body
 
 
-def test_команда_берёт_ключевые_кадры_своего_go2rtc_и_пишет_фрагменты() -> None:
-    """Поток — у своего go2rtc на петле (подключение к камере одно), декод — только ключевых кадров,
-    время — часы дома, mp4 — фрагментами (идущий кусок читается)."""
-    argv = command("/usr/bin/ffmpeg", "/usr/bin/nice", "cam_main", Path("/c"))
-    joined = " ".join(argv)
-    assert argv[:3] == ["/usr/bin/nice", "-n", "10"]
-    assert f"rtsp://127.0.0.1:{RTSP_PORT}/cam_main" in argv
-    assert argv.index("-skip_frame") < argv.index("-i") and "-use_wallclock_as_timestamps 1" in joined and "-copyts" in argv
-    # ⚠ `flush_packets` у вложенного muxer: без него идущий кусок 40 с стоял на 28 байтах (замер ffmpeg 7.1).
-    assert "movflags=+frag_keyframe+empty_moov+default_base_moof:flush_packets=1" in argv and "libx264" in argv
-    assert argv[argv.index("-segment_list") + 1] == f"/c/{PREVIEW_LIST}" and argv[-1] == "/c/preview/%Y%m%dT%H%M%S.mp4"
-    assert command("/usr/bin/ffmpeg", "", "cam_main", Path("/c"))[0] == "/usr/bin/ffmpeg"
-
-
 def test_качество_превью_данными_конфига_в_пределах() -> None:
-    """Высота, crf и ключевой кадр — раздел `recorder.preview` менеджера: подстройка без релиза дома."""
+    """Высота, crf и ключевой кадр — раздел `preview` менеджера: подстройка без релиза дома."""
     assert tune_of(None) == PreviewTune(180, 33, 5)
     assert tune_of({"height": 241, "crf": 99, "gop": "x"}) == PreviewTune(240, 45, 5)
-    argv = command("/usr/bin/ffmpeg", "", "cam_main", Path("/c"), tune_of({"height": 360, "crf": 28, "gop": 10}))
-    assert "scale=-2:360,format=yuv420p" in argv
+    argv = preview_output_args(tune_of({"height": 360, "crf": 28, "gop": 10}), Path("/c"))
+    assert "movflags=+frag_keyframe+empty_moov+default_base_moof:flush_packets=1" in argv and "libx264" in argv
     assert argv[argv.index("-crf") + 1] == "28" and argv[argv.index("-g") + 1] == "10"
+    assert argv[argv.index("-segment_list") + 1] == f"/c/{PREVIEW_LIST}" and argv[-1] == "/c/preview/%Y%m%dT%H%M%S.mp4"
 
 
 def test_закрытые_куски_по_списку_ffmpeg_уходят_в_хранилище() -> None:
@@ -187,7 +183,6 @@ def test_служба_отдаёт_список_и_куски(tmp_path: Path) ->
     live.write_bytes(head + _box(b"moof") + _box(b"mdat", b"v") + _box(b"moof")[:5])
     os.utime(live, (begin + 700, begin + 700))
     recorder = camera.rec
-    recorder.cameras = {"cam": camera}
 
     async def scenario() -> tuple:
         runner = await start_api(recorder)
@@ -232,7 +227,6 @@ def test_служба_отдаёт_обзор_суток(tmp_path: Path) -> None
     root = Path(tempfile.mkdtemp(prefix="pv-"))
     camera = _camera(root)
     recorder = camera.rec
-    recorder.cameras = {"cam": camera}
     begin = rec.epoch_of("20261020T000000")
     assert begin is not None
     folder = root / "cam" / "2026-10-20" / "preview"
@@ -267,21 +261,76 @@ def test_служба_отдаёт_обзор_суток(tmp_path: Path) -> None
     assert missing == 404
 
 
-def test_прежние_кадры_и_спрайты_убираются_один_раз(tmp_path: Path) -> None:
-    """Кадры к кускам и спрайты дома 0.5.26–0.5.31 — мусор: уходят с диска, куски и превью остаются."""
-    day = tmp_path / "cam" / "2026-10-23"
-    (day / "sprites").mkdir(parents=True)
-    (day / "sprites" / "1200-abc.jpg").write_bytes(b"s")
-    (day / "120000-10000.mkv").write_bytes(b"x")
-    (day / "120000-10000.jpg").write_bytes(b"j")
-    (day / "120010-10000.jpg").write_bytes(b"j")
-    (day / "blank.jpg").write_bytes(b"j")
-    (day / "preview").mkdir()
-    (day / "preview" / "120000-600000.mp4").write_bytes(b"p")
-    sweep_legacy(tmp_path / "cam")
-    assert sorted(p.name for p in day.iterdir()) == ["120000-10000.mkv", "preview"]
-    assert (tmp_path / "cam" / SWEPT).exists()
-    # Второй запуск каталог не обходит.
-    (day / "late.jpg").write_bytes(b"j")
-    sweep_legacy(tmp_path / "cam")
-    assert (day / "late.jpg").exists()
+def test_индекс_превью_без_дублей_и_целыми_секундами(tmp_path: Path) -> None:
+    begin = rec.epoch_of("20261027T033037")
+    assert begin is not None
+    index = PreviewIndex(tmp_path / "cam")
+    index.add(begin + 0.4, 600.0)
+    index.add(begin + 0.4, 595.0)
+    pieces = index.between(begin, begin + 700)
+    assert pieces == [(float(begin), 595.0)]
+    path = index.path(begin)
+    assert path is not None and path == index.path(begin + 0.4)
+
+
+def test_ошибка_превью_сохраняет_смещение_списка_и_кэш_режется(tmp_path: Path) -> None:
+    root = Path(tempfile.mkdtemp(prefix="pv-err-"))
+    camera = _camera(root)
+    assert camera.preview is not None
+    first, second = rec.epoch_of("20261024T100000"), rec.epoch_of("20261024T101000")
+    assert first is not None and second is not None
+    (camera.preview.cache / "20261024T100000.mp4").write_bytes(b"a")
+    (camera.preview.cache / "20261024T101000.mp4").write_bytes(b"b")
+    listed = camera.cache / PREVIEW_LIST
+    listed.write_text(
+        f"20261024T100000.mp4,{first:.6f},{first + 600:.6f}\n"
+        f"20261024T101000.mp4,{second:.6f},{second + 600:.6f}\n"
+    )
+    orig_store = camera.preview._store  # noqa: SLF001
+    calls: list[str] = []
+
+    def fail_second(path: Path, begin: float, length: float) -> None:
+        calls.append(path.name)
+        if "101000" in path.name and len(calls) == 2:
+            raise OSError(28, "No space left")
+        orig_store(path, begin, length)
+
+    camera.preview._store = fail_second  # type: ignore[method-assign]  # noqa: SLF001
+    camera.preview.collect(False)
+    assert "No space left" in camera.preview.why
+    assert (camera.preview.cache / "20261024T101000.mp4").exists()
+    # Повторный разбор стартует ровно со второго куска, не перечитывая первый.
+    camera.preview.collect(False)
+    assert calls == ["20261024T100000.mp4", "20261024T101000.mp4", "20261024T101000.mp4"]
+    assert not (camera.preview.cache / "20261024T101000.mp4").exists()
+
+    # Сброс кэша при переполнении оставляет свежий (идущий) кусок нетронутым.
+    for i in range(4):
+        (camera.preview.cache / f"20261024T11{i:02d}00.mp4").write_bytes(b"x" * (12 * 1024 * 1024))
+    camera.preview._shed_cache()  # noqa: SLF001
+    left = sorted(p.name for p in camera.preview.cache.glob("*.mp4"))
+    assert "20261024T110300.mp4" in left
+    assert sum(p.stat().st_size for p in camera.preview.cache.glob("*.mp4")) <= MAX_CACHE_BYTES + 12 * 1024 * 1024
+
+
+def test_служба_превью_без_preview_sink_и_при_пропавшем_live_кускe() -> None:
+    root = Path(tempfile.mkdtemp(prefix="pv-edge-"))
+    camera = _camera(root)
+    begin = rec.epoch_of("20261024T100000")
+    assert begin is not None
+    camera.preview = None
+    camera.rec.pipelines["cam"].preview = None
+
+    async def scenario() -> tuple[dict, int]:
+        runner = await start_api(camera.rec)
+        try:
+            async with TestClient(TestServer(runner.app)) as client:
+                listing = await (await client.get(f"/previews?camera=cam&from={begin}&to={begin + 3600}")).json()
+                miss = (await client.get(f"/preview?camera=cam&start={int(begin * 1000)}")).status
+                return listing, miss
+        finally:
+            await runner.cleanup()
+            services.unregister(rec.SERVICE)
+
+    listing, miss = asyncio.run(scenario())
+    assert listing == {"previews": [], "live": None, "overview": []} and miss == 404

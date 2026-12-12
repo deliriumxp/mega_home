@@ -44,6 +44,8 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
         except SessionsBusy as err:
             # Все места заняты смотрящими: отказ новому, а не вытеснение чужого просмотра (ревью 2026-10-27).
             return web.json_response({"error": str(err)}, status=429)
+        except OSError as err:
+            return web.json_response({"error": str(err)}, status=503)
         return web.json_response({"id": sid, "stream": stream, "startMs": int(start * 1000)})
 
     async def seek(request: web.Request) -> web.Response:

@@ -22,8 +22,7 @@ FILE = "activity.csv"
 MAX_BUCKETS = 360
 
 class ActivityBuckets:
-    """Корзины одной камеры. Конвейер камеры (`video_pipeline.py`) держит свой экземпляр; функции модуля
-    ниже — тот же ряд по ключу для детекции слушателем (`motion.py`, раздел `recorder`)."""
+    """Корзины одной камеры (`video_pipeline.py`)."""
 
     def __init__(self) -> None:
         self._buckets: dict[int, float] = {}
@@ -44,21 +43,6 @@ class ActivityBuckets:
     def pending(self, start: float, stop: float) -> list[tuple[int, float]]:
         """Корзины в памяти (идущая и ещё не записанные) в отрезке — ответ службы их добавляет."""
         return sorted((b, v) for b, v in self._buckets.items() if start - STEP_S < b < stop)
-
-
-_live: dict[str, ActivityBuckets] = {}
-
-
-def note(key: str, at: float, share: float) -> None:
-    _live.setdefault(key, ActivityBuckets()).note(at, share)
-
-
-def take(key: str, now: float) -> list[tuple[int, float]]:
-    return _live[key].take(now) if key in _live else []
-
-
-def pending(key: str, start: float, stop: float) -> list[tuple[int, float]]:
-    return _live[key].pending(start, stop) if key in _live else []
 
 
 def append(day_dir: Path, rows: list[tuple[int, float]]) -> None:

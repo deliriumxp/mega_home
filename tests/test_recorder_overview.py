@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -148,3 +149,28 @@ def test_хвост_stderr_короткий_и_последний() -> None:
     assert ov._tail(err) == "строка 7 | строка 8 | строка 9"
     long = ov._tail(("x" * 1000).encode())
     assert long.startswith("…") and len(long) == ov.TAIL_CHARS + 1
+
+
+def test_обзор_подхватывает_готовый_на_старте_и_чистит_удалённый_день(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = epoch_of("20261020T000000")
+    assert start is not None
+    _piece(tmp_path, start + 600)
+    folder = tmp_path / "cam" / DAY / PREVIEW_DIR
+    jpg = folder / ov.OVERVIEW_DIR / "1.jpg"
+    jpg.parent.mkdir(parents=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x36", "-frames:v", "1", "-y", str(jpg)], check=True)
+    built = folder / ov.OVERVIEW_FILE
+    built.write_bytes(b"mp4")
+    stamp = jpg.stat().st_mtime + 1
+    os.utime(built, (stamp, stamp))
+    sink = _Sink(tmp_path)
+    sink.previews.load()
+    monkeypatch.setattr(ov, "PASS_FRAMES", 0)
+    overviews = ov.Overviews(_Env())
+    asyncio.run(overviews.step([sink]))
+    assert ("cam", DAY) in overviews._days and overviews.listed(sink, start, start + 86400)  # noqa: SLF001
+    sink.previews.drop_day(DAY)
+    asyncio.run(overviews.step([sink]))
+    assert ("cam", DAY) not in overviews._days  # noqa: SLF001

@@ -6,13 +6,8 @@
 каждому куску и спрайт окна, собранный ffmpeg по запросу, — 15–18 с на окно при сетевой папке,
 превью под пальцем не успевало никогда.
 
-⚠ Свой процесс на камеру, а не второй выход ffmpeg записи: отказ кодировщика превью не роняет
-запись. Подключение к камере не прибавляется — поток тот же, у своего go2rtc на петле.
-⚠ Декодируются только ключевые кадры (`-skip_frame nokey`): вдесятеро дешевле полного декода
-основного потока, кадр превью — раз в группу кадров камеры (у камер объекта 2–3 с).
-⚠ Время — по часам дома (`-use_wallclock_as_timestamps`, `-copyts`): список кусков ffmpeg
-(`-segment_list`) называет начало и конец куска в секундах UTC, ffprobe не нужен. Внутри файла
-время с нуля (`-reset_timestamps`): место в видео = метка − начало куска.
+⚠ Подключение к камере не прибавляется — превью пишет выход читателя конвейера камеры (`video_reader.py`).
+⚠ Время — `-segment_atclocktime`, `-reset_timestamps 1`: место в видео = метка − начало куска.
 ⚠ mp4 фрагментами (`frag_keyframe`, ключевой кадр каждые 5 кадров): идущий кусок читается, пока
 пишется; служба отдаёт его до последнего целого фрагмента (`whole_fragments`). ⚠ `flush_packets=1`
 вложенному muxer обязателен: без него буфер вывода копит фрагменты до закрытия куска, и идущий
@@ -21,20 +16,14 @@
 
 from __future__ import annotations
 
-import asyncio
-import os
 import re
 import shutil
+import threading
 import time
 from bisect import bisect_right
-from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from . import host_load
-from .proc_runner import ExitWatch
-from .const import LOGGER
-from .go2rtc_embed import RTSP_PORT
 from .recorder_index import day_of, epoch_of, length_ms
 
 if TYPE_CHECKING:
@@ -43,14 +32,10 @@ if TYPE_CHECKING:
 PREVIEW_S = 600
 PREVIEW_DIR = "preview"
 PREVIEW_LIST = "preview.csv"
-# Умолчания раздела `recorder.preview` конфига: менеджер шлёт их данными — подстройка без релиза дома.
+RAM_DIR = Path("/dev/shm")
+MAX_CACHE_BYTES = 32 * 1024 * 1024
+# Умолчания раздела `preview` конфига: менеджер шлёт их данными — подстройка без релиза дома.
 HEIGHT, CRF, GOP = 180, 33, 5
-SCAN_S = 5.0
-RESTART_S = 10.0
-# Идущий кусок не растёт дольше этого — поток встал (тот же сторож, что у записи, `STALL_S`).
-STALL_S = 120.0
-# Отметка, что прежние кадры к кускам и спрайты убраны: уборка — один раз на камеру.
-SWEPT = ".preview-video"
 _NAME = re.compile(r"^(\d{6})-(\d+)\.mp4$")
 _DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -77,18 +62,8 @@ def tune_of(raw: Any) -> PreviewTune:
     return PreviewTune(bounded("height", HEIGHT, 90, 720) // 2 * 2, bounded("crf", CRF, 18, 45), bounded("gop", GOP, 1, 30))
 
 
-def command(binary: str, nice: str, stream: str, cache: Path, tune: PreviewTune = PreviewTune()) -> list[str]:
-    return [
-        *([nice, "-n", "10"] if nice else []), binary, "-hide_banner", "-loglevel", "error", "-nostdin",
-        "-rtsp_transport", "tcp", "-use_wallclock_as_timestamps", "1", "-skip_frame", "nokey",
-        "-i", f"rtsp://127.0.0.1:{RTSP_PORT}/{stream}", "-copyts", "-map", "0:v:0", "-an",
-        "-vf", f"scale=-2:{tune.height},format=yuv420p", *preview_output_args(tune, cache),
-    ]
-
-
 def preview_output_args(tune: PreviewTune, cache: Path) -> list[str]:
-    """Кодировщик и куски превью — общие у своего процесса превью и у выхода читателя конвейера
-    (`video_reader.py`); вход и фильтр масштаба у них свои."""
+    """Кодировщик и куски превью для выхода читателя конвейера (`video_reader.py`)."""
     return [
         "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
         "-crf", str(tune.crf), "-g", str(tune.gop), "-bf", "0", "-fps_mode", "passthrough",
@@ -128,6 +103,7 @@ class PreviewIndex:
     def __init__(self, root: Path) -> None:
         self.root = root
         self._days: dict[str, list[tuple[float, float]]] = {}
+        self._lock = threading.RLock()
         self.loaded = False
 
     def load(self) -> None:
@@ -140,38 +116,46 @@ class PreviewIndex:
                 match = _NAME.match(item.name)
                 begin = epoch_of(f"{stamp}T{match.group(1)}") if match else None
                 if begin is not None:
-                    days.setdefault(folder.name, []).append((begin, int(match.group(2)) / 1000))
-        self._days = {name: sorted(pieces) for name, pieces in days.items()}
-        self.loaded = True
+                    days.setdefault(folder.name, []).append((float(int(begin)), int(match.group(2)) / 1000))
+        with self._lock:
+            self._days = {name: sorted(pieces) for name, pieces in days.items()}
+            self.loaded = True
 
     def add(self, begin: float, length: float) -> None:
-        pieces = self._days.setdefault(day_of(begin), [])
-        pieces.insert(bisect_right(pieces, (begin, length)), (begin, length))
+        whole = float(int(begin))
+        with self._lock:
+            pieces = [p for p in self._days.get(day_of(whole), []) if int(p[0]) != int(whole)]
+            pieces.insert(bisect_right(pieces, (whole, length)), (whole, length))
+            self._days[day_of(whole)] = pieces
 
     def between(self, start: float, stop: float) -> list[tuple[float, float]]:
         # Днём раньше — кусок, начатый до полуночи, кончается в этих сутках.
         first, last = day_of(start - PREVIEW_S), day_of(stop)
-        return [
-            p for name in sorted(self._days) if first <= name <= last
-            for p in self._days[name] if p[0] + p[1] > start and p[0] < stop
-        ]
+        with self._lock:
+            return [
+                p for name in sorted(self._days) if first <= name <= last
+                for p in self._days[name] if p[0] + p[1] > start and p[0] < stop
+            ]
 
     def path(self, begin: float) -> Path | None:
-        for piece in self._days.get(day_of(begin), []):
-            if abs(piece[0] - begin) < 0.001:
-                return self.root / day_of(begin) / PREVIEW_DIR / piece_name(*piece)
+        target = int(begin)
+        with self._lock:
+            for piece in self._days.get(day_of(target), []):
+                if int(piece[0]) == target:
+                    return self.root / day_of(target) / PREVIEW_DIR / piece_name(*piece)
         return None
 
     def drop_day(self, name: str) -> None:
-        self._days.pop(name, None)
+        with self._lock:
+            self._days.pop(name, None)
 
     def day_names(self) -> list[str]:
-        return sorted(self._days)
+        with self._lock:
+            return sorted(self._days)
 
 
 class PreviewSink:
-    """Куски превью из кэша камеры — в хранилище, в индекс и в объём дня. Без процесса: куски пишет либо
-    свой процесс превью (`PreviewWriter`, раздел `recorder`), либо выход читателя конвейера (`video_reader.py`)."""
+    """Куски превью из кэша камеры — в хранилище, в индекс и в объём дня (выход `video_reader.py`)."""
 
     def __init__(self, camera: RecordSink, root: Path | None = None) -> None:
         """`root` — где пишет ffmpeg превью (куски в `root/preview/`, список рядом); по умолчанию кэш записи камеры."""
@@ -194,48 +178,84 @@ class PreviewSink:
         """Закрытые куски (по списку ffmpeg) — в `<день>/preview/` хранилища, в индекс и в объём дня.
         `final` — и все оставшиеся в кэше: процесс остановлен, длительность — до последней записи в файл."""
         listed = self.cache.parent / PREVIEW_LIST
-        lines: list[str] = []
+        raw_lines: list[bytes] = []
+        base_offset = self._offset
         try:
-            # ⚠ Новый ffmpeg пишет список заново: он короче прочитанного — читать с начала (ревью 2026-10-27: без этого
-            # после первого перезапуска читателя превью не попадало в индекс).
-            if listed.stat().st_size < self._offset:
+            # ⚠ Новый ffmpeg пишет список заново: он короче прочитанного — читать с начала (ревью 2026-10-27).
+            if listed.stat().st_size < base_offset:
+                base_offset = 0
                 self._offset = 0
             with listed.open("rb") as handle:
-                handle.seek(self._offset)
+                handle.seek(base_offset)
                 chunk = handle.read()
             cut = chunk.rfind(b"\n") + 1
-            self._offset += cut
-            lines = chunk[:cut].decode(errors="ignore").splitlines()
+            raw_lines = chunk[:cut].splitlines(keepends=True)
         except OSError:
             pass
-        done: list[tuple[Path, float, float]] = []
-        for line in lines:
-            parts = line.rsplit(",", 2)
+        done: list[tuple[Path, float, float, int | None]] = []
+        cursor = base_offset
+        for raw_line in raw_lines:
+            cursor += len(raw_line)
+            parts = raw_line.decode(errors="ignore").strip().rsplit(",", 2)
             try:
                 path, start, stop = self.cache / Path(parts[0]).name, float(parts[1]), float(parts[2])
             except (IndexError, ValueError):
                 continue
-            # Метки — часы дома (свой процесс превью, `-copyts`), у первого куска процесса начало с нуля —
-            # оно в имени файла. ⚠ У читателя конвейера часов стены нет вовсе (вход общий с копией записи):
-            # обе метки — время потока, начало — в имени, длина — их разность.
+            # У читателя конвейера обе метки — время потока, начало — в имени, длина — их разность.
             begin = start if start > 1e9 else epoch_of(path.stem)
             length = stop - start if start > 1e9 or stop <= 1e9 else stop - (begin or 0)
             if begin is not None and length > 0:
-                done.append((path, begin, length))
-        listed_paths = {path for path, _begin, _length in done}
+                done.append((path, float(int(begin)), length, cursor))
+        listed_paths = {path for path, _begin, _length, _off in done}
         for path in sorted(self.cache.glob("*.mp4")) if final and self.cache.is_dir() else []:
-            begin, stop = epoch_of(path.stem), path.stat().st_mtime
+            try:
+                begin, stop = epoch_of(path.stem), path.stat().st_mtime
+            except OSError:
+                continue
             if path not in listed_paths and begin is not None and stop > begin:
-                done.append((path, begin, stop - begin))
-        for path, begin, length in done:
+                done.append((path, float(int(begin)), stop - begin, None))
+        failed = False
+        for path, begin, length, end_offset in done:
             try:
                 self._store(path, begin, length)
             except OSError as err:
-                # Кусок ждёт в кэше следующего разбора; исключение снимало бы декодер камеры вместе с детекцией.
+                # Кусок ждёт в кэше следующего разбора; `_offset` не двигаем, чтобы повторить его.
                 self.why = f"кусок превью {path.name} не сохранился: {err}"
-                return
+                failed = True
+                break
+            if end_offset is not None:
+                self._offset = end_offset
             if self.why.startswith("кусок превью"):
                 self.why = ""
+        if not failed and raw_lines:
+            self._offset = cursor
+        if str(self.cache).startswith(str(RAM_DIR)):
+            self._shed_cache()
+
+    def _shed_cache(self) -> None:
+        if not self.cache.is_dir():
+            return
+        files = sorted(self.cache.glob("*.mp4"))
+        if len(files) <= 1:
+            return
+        sized: list[tuple[Path, int]] = []
+        total = 0
+        for item in files[:-1]:
+            try:
+                size = item.stat().st_size
+            except OSError:
+                continue
+            sized.append((item, size))
+            total += size
+        try:
+            total += files[-1].stat().st_size
+        except OSError:
+            pass
+        for item, size in sized:
+            if total <= MAX_CACHE_BYTES:
+                break
+            item.unlink(missing_ok=True)
+            total -= size
 
     def _store(self, path: Path, begin: float, length: float) -> None:
         camera = self.camera
@@ -254,107 +274,3 @@ class PreviewSink:
 
     def state(self) -> dict[str, Any]:
         return {"why": self.why}
-
-
-class PreviewWriter(PreviewSink):
-    """Свой процесс превью камеры раздела `recorder`: ffmpeg пишет куски в кэш камеры."""
-
-    def __init__(self, camera: RecordSink) -> None:
-        super().__init__(camera)
-        self._reported = ""
-        self._started = 0.0
-        self._tail: deque[str] = deque(maxlen=6)
-
-    async def run(self) -> None:
-        env = self.camera.rec.env
-        await env.run(lambda: self.cache.mkdir(parents=True, exist_ok=True))
-        while True:
-            try:
-                if not self.camera.previews.loaded:
-                    await env.run(self.camera.previews.load)
-                # Оставшееся от прошлого процесса (остановка HA без уборки) — в хранилище до нового списка.
-                await env.run(self.collect, True)
-                # ⚠ Свой поток заводим ДО ffmpeg: иначе превью стартует раньше записи и получает
-                # от go2rtc 404 «stream not found» (объект 2026-10-26, сразу после перезапуска HA).
-                # PUT идемпотентен, а после перезапуска go2rtc он же возвращает поток на место.
-                await self.camera.register()
-                await self._write()
-            except asyncio.CancelledError:
-                raise
-            except Exception as err:  # noqa: BLE001 — превью не роняет запись
-                self.why = f"превью не пишется: {err}"
-                if self.why != self._reported:
-                    self._reported = self.why
-                    LOGGER.warning("Превью %s: %s", self.camera.spec.id, err)
-            try:
-                await env.run(self.collect, True)
-            except Exception as err:  # noqa: BLE001
-                self.why = f"кусок превью не сохранился: {err}"
-            await asyncio.sleep(RESTART_S)
-
-    async def _write(self) -> None:
-        env = self.camera.rec.env
-        binary, nice = await env.run(lambda: (shutil.which("ffmpeg"), shutil.which("nice")))
-        if not binary:
-            raise RuntimeError("в системе нет ffmpeg")
-        self._offset = 0
-        proc = await asyncio.create_subprocess_exec(
-            *command(binary, nice or "", self.camera.spec.stream, self.camera.cache, self.camera.rec.preview),
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE, env={**os.environ, "TZ": "UTC"},
-        )
-        key = f"preview:{self.camera.spec.id}"
-        host_load.track(key, proc.pid)
-        self._started = time.time()
-        self._tail.clear()
-        drain = asyncio.ensure_future(self._drain(proc))
-        exited = ExitWatch(proc)
-        try:
-            while True:
-                if await exited.within(SCAN_S):
-                    break
-                await env.run(self.collect, False)
-                if await env.run(self._stalled):
-                    raise RuntimeError(f"кусок превью не растёт дольше {STALL_S:g} с — поток встал")
-                self.why = self._reported = ""
-        finally:
-            exited.close()
-            if proc.returncode is None:
-                proc.terminate()
-                try:
-                    await asyncio.wait_for(proc.wait(), 5)
-                except asyncio.TimeoutError:
-                    proc.kill()
-            drain.cancel()
-            host_load.untrack(key, proc.pid)
-        raise RuntimeError(f"ffmpeg превью завершился ({proc.returncode}): {' | '.join(self._tail) or 'без слов'}")
-
-    async def _drain(self, proc: asyncio.subprocess.Process) -> None:
-        assert proc.stderr is not None
-        async for line in proc.stderr:
-            if text := line.decode(errors="ignore").strip():
-                self._tail.append(text)
-
-    def _stalled(self) -> bool:
-        """Идущий кусок не растёт — или не появился вовсе — дольше `STALL_S`."""
-        current = self.current()
-        last = current[1].stat().st_mtime if current is not None else self._started
-        return time.time() - max(last, self._started) > STALL_S
-
-
-def sweep_legacy(root: Path) -> None:
-    """Кадры к кускам и спрайты окон прежних версий дома (0.5.26–0.5.31) — с диска, один раз на камеру.
-    ⚠ В исполнителе и не спеша: на сетевой папке это тысячи удалений на сутки записи."""
-    if not root.is_dir() or (root / SWEPT).exists():
-        return
-    for folder in sorted(root.iterdir()):
-        if not _DAY.match(folder.name) or not folder.is_dir():
-            continue
-        shutil.rmtree(folder / "sprites", ignore_errors=True)
-        for item in os.scandir(folder):
-            if item.name.endswith(".jpg"):
-                try:
-                    os.unlink(item.path)
-                except OSError:
-                    continue
-    (root / SWEPT).touch()

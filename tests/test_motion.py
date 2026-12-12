@@ -1,9 +1,7 @@
-"""Своя детекция движения (`core/motion.py`): детектор кадров и источник `motion` слушателя.
+"""Своя детекция движения (`core/motion.py`): детектор кадров и цикл разбора `MotionLoop`.
 
-Детектор проверяется синтетикой с шумом матрицы (тишина, идущее пятно, вспышка), источник —
-подменённым ffmpeg: проверяется, что дом говорит «началось» и «кончилось» ровно по разу и что
-декодер запущен дешёвым (дополнительный поток своего go2rtc, без деблокинга).
-"""
+Детектор проверяется синтетикой с шумом матрицы (тишина, идущее пятно, вспышка), разбор —
+`MotionLoop` (началось/кончилось ровно по разу, корзины силы движения и время процесса)."""
 
 from __future__ import annotations
 
@@ -14,7 +12,6 @@ import pytest
 
 from mega_home.core import activity, host_load
 from mega_home.core import motion as mo
-from mega_home.core.devices import DeviceDescriptor
 
 RNG = np.random.default_rng(7)
 SCENE = RNG.integers(40, 200, (mo.HEIGHT, mo.WIDTH)).astype(np.float32)
@@ -142,85 +139,52 @@ class _Proc:
         return self.returncode or 0
 
 
-def test_источник_говорит_началось_и_кончилось_по_разу(monkeypatch) -> None:
-    started: list[tuple] = []
-    proc_box: list[_Proc] = []
-
-    async def fake_exec(*command, **_kwargs):  # noqa: ANN002, ANN003
-        started.append(command)
-        proc_box.append(_Proc())
-        return proc_box[-1]
-
-    monkeypatch.setattr(mo.asyncio, "create_subprocess_exec", fake_exec)
-    monkeypatch.setattr(mo.shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None)
+def test_источник_говорит_началось_и_кончилось_по_разу() -> None:
     ctx = _Ctx()
-    spec = {"id": "motion", "type": "motion", "stream": "cam_sub", "offDelay": 1}
+    buckets = activity.ActivityBuckets()
+    spec = {"offDelay": 1}
 
     async def scenario() -> None:
-        task = asyncio.ensure_future(mo.motion(ctx, DeviceDescriptor(id="cam", host="192.168.1.9"), "motion", spec))
-        while not proc_box:
-            await asyncio.sleep(0.01)
-        reader = proc_box[0].stdout
+        loop = mo.MotionLoop(
+            np, spec,
+            emit=lambda event, data, file: ctx.emit(None, "motion", spec, event, data, file=file),
+            on_share=buckets.note,
+            load_key="motion:cam",
+        )
         for _ in range(60):
-            reader.feed_data(_frame())
+            await loop.frame(_frame())
         for i in range(15):
-            reader.feed_data(_frame(spot_x=10 + i * 3))
-        await asyncio.sleep(0.05)
+            await loop.frame(_frame(spot_x=10 + i * 3))
         for _ in range(30):
-            reader.feed_data(_frame())
+            await loop.frame(_frame())
             await asyncio.sleep(0.05)
-        # Нагрузка (`host_load`): ffmpeg детекции отмечен ключом камеры, пока жив.
-        assert host_load._owners["motion:cam"] == 4242  # noqa: SLF001
-        reader.feed_eof()
-        with pytest.raises(RuntimeError, match="ffmpeg закончил поток"):
-            await task
+        loop.close()
 
     host_load._inside.clear()  # noqa: SLF001
-    activity._live.clear()  # noqa: SLF001
     asyncio.run(scenario())
     assert [(e["kind"], e["state"]) for e in ctx.events] == [("motion", "start"), ("motion", "stop")]
-    # Сила движения окна — в корзины камеры (`activity.py`) для ленты архива.
-    levels = activity.pending("cam", 0, 1e12)
+    levels = buckets.pending(0, 1e12)
     assert levels and all(0 < share <= 1 for _bucket, share in levels)
-    activity._live.clear()  # noqa: SLF001
-    # Счёт кадра numpy — в процессе дома, и он записан на ту же камеру; ffmpeg снят с учёта.
-    assert host_load._inside["motion:cam"] > 0 and "motion:cam" not in host_load._owners  # noqa: SLF001
+    assert host_load._inside["motion:cam"] > 0  # noqa: SLF001
     host_load._inside.clear()  # noqa: SLF001
-    command = started[0]
-    assert "rtsp://127.0.0.1:1986/cam_sub" in command and "-skip_loop_filter" in command
-    assert any("scale=176:96" in part and "format=gray" in part for part in command)
 
 
-def test_источник_встал_посреди_движения_окно_закрывается(monkeypatch) -> None:
-    proc_box: list[_Proc] = []
-
-    async def fake_exec(*_command, **_kwargs):  # noqa: ANN002, ANN003
-        proc_box.append(_Proc())
-        return proc_box[-1]
-
-    monkeypatch.setattr(mo.asyncio, "create_subprocess_exec", fake_exec)
-    monkeypatch.setattr(mo.shutil, "which", lambda name: "/usr/bin/" + name)
+def test_источник_встал_посреди_движения_окно_закрывается() -> None:
     ctx = _Ctx()
 
     async def scenario() -> None:
-        task = asyncio.ensure_future(mo.motion(ctx, DeviceDescriptor(id="cam", host="192.168.1.9"), "motion", {"stream": "s"}))
-        while not proc_box:
-            await asyncio.sleep(0.01)
+        loop = mo.MotionLoop(
+            np, {"offDelay": 30},
+            emit=lambda event, data, file: ctx.emit(None, "motion", {}, event, data, file=file),
+        )
         for _ in range(60):
-            proc_box[0].stdout.feed_data(_frame())
+            await loop.frame(_frame())
         for i in range(5):
-            proc_box[0].stdout.feed_data(_frame(spot_x=10 + i * 3))
-        await asyncio.sleep(0.05)
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+            await loop.frame(_frame(spot_x=10 + i * 3))
+        loop.close()
 
     asyncio.run(scenario())
     assert [e["state"] for e in ctx.events] == ["start", "stop"]
-
-
-def test_без_потока_источник_не_запускается() -> None:
-    with pytest.raises(ValueError, match="не задан поток"):
-        asyncio.run(mo.motion(_Ctx(), DeviceDescriptor(id="cam", host="192.168.1.9"), "motion", {}))
 
 
 def test_петля_детекции_зовёт_запись_напрямую() -> None:

@@ -15,9 +15,8 @@ import pytest
 
 from mega_home.core import motion as mo
 from mega_home.core import person
-from mega_home.core.devices import DeviceDescriptor
 
-from test_motion import _Ctx, _frame, _Proc
+from test_motion import _Ctx, _frame
 
 
 def test_сеть_из_пакета_грузится_и_отвечает_как_при_сверке() -> None:
@@ -132,79 +131,72 @@ def test_крупный_кадр_берёт_рамку_своего_момент
     assert list(big) == [(2, "кадр2")]
 
 
-def _person_run(monkeypatch, spec: dict, scores: list[float]) -> tuple[list[dict], tuple]:
-    """Источник с подменённым ffmpeg: маленькие кадры в stdout, крупные BMP — в трубу, которую он отдал."""
-    started: list[tuple] = []
-    procs: list[_Proc] = []
-    pipes: list[int] = []
-
-    async def fake_exec(*command, **kwargs):  # noqa: ANN002, ANN003
-        started.append(command)
-        # Источник закрывает свой конец трубы сразу после запуска — пишем в копию, как ffmpeg.
-        pipes.append(os.dup(kwargs["pass_fds"][0]))
-        procs.append(_Proc())
-        return procs[-1]
-
+def _person_run(monkeypatch, spec: dict, scores: list[float]) -> tuple[list[dict], mo.PersonTune]:
+    """`MotionLoop` + `_person_frames`: маленькие кадры в цикл, крупные BMP — через трубу."""
     answers = iter(scores)
-    monkeypatch.setattr(mo.asyncio, "create_subprocess_exec", fake_exec)
-    monkeypatch.setattr(mo.shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None)
     monkeypatch.setattr(mo, "_person_score", lambda *_args: (next(answers, 0.0), 0.001))
     ctx = _Ctx()
     big = _bmp(np.zeros((36, 64, 3), np.uint8))
 
-    async def scenario() -> None:
-        task = asyncio.ensure_future(mo.motion(ctx, DeviceDescriptor(id="cam", host="192.168.1.9"), "motion", spec))
-        while not procs:
-            await asyncio.sleep(0.01)
+    async def scenario() -> mo.PersonTune:
+        loop = asyncio.get_running_loop()
+        watch, model, tune = await mo._person_setup(loop, np, spec)  # noqa: SLF001
+        assert watch is not None
+        run = mo.MotionLoop(
+            np, spec,
+            emit=lambda event, data, file: ctx.emit(None, "motion", spec, event, data, file=file),
+            person=(watch, model, tune),
+        )
+        pipe_in, pipe_out = os.pipe()
+        frames_task = asyncio.ensure_future(mo._person_frames(loop, np, pipe_in, run.big))  # noqa: SLF001
         frames = [_frame() for _ in range(60)] + [_frame(spot_x=10 + i * 3) for i in range(30)] + [_frame() for _ in range(40)]
-        for i, raw in enumerate(frames):
-            if i % 5 == 0:
-                os.write(pipes[0], big)
-                await asyncio.sleep(0.01)
-            procs[0].stdout.feed_data(raw)
-            # Идущее пятно — 30 кадров по 0,08 с: проверки не чаще `every` (1 с) успевают дважды.
-            await asyncio.sleep(0.08 if 60 <= i < 90 else 0.03 if i >= 90 else 0)
-        procs[0].stdout.feed_eof()
-        await asyncio.gather(task, return_exceptions=True)
-        os.close(pipes[0])
+        try:
+            for i, raw in enumerate(frames):
+                if i % 5 == 0:
+                    os.write(pipe_out, big)
+                    await asyncio.sleep(0.01)
+                await run.frame(raw)
+                await asyncio.sleep(0.08 if 60 <= i < 90 else 0.03 if i >= 90 else 0)
+            run.close()
+        finally:
+            os.close(pipe_out)
+            frames_task.cancel()
+            await asyncio.gather(frames_task, return_exceptions=True)
+        return tune
 
-    asyncio.run(scenario())
-    return ctx.events, started[0]
+    tune = asyncio.run(scenario())
+    return ctx.events, tune
 
 
 def test_источник_с_людьми_говорит_человек_один_раз(monkeypatch) -> None:
-    spec = {"stream": "cam_sub", "offDelay": 1, "person": {"every": 1, "threshold": 0.5, "frames": 2}}
-    events, command = _person_run(monkeypatch, spec, [0.9, 0.9, 0.9, 0.9])
+    spec = {"offDelay": 1, "person": {"every": 1, "threshold": 0.5, "frames": 2}}
+    events, _tune = _person_run(monkeypatch, spec, [0.9, 0.9, 0.9, 0.9])
     kinds = [(e["kind"], e.get("state") or e.get("person")) for e in events]
     assert kinds.count(("person", "start")) == 1 and kinds.count(("person", "stop")) == 1
     assert kinds.index(("motion", "start")) < kinds.index(("person", "start")) < kinds.index(("person", "stop"))
     # К «человек появился» — свой снимок: крупный участок кадра, где сеть его увидела.
     start = next(e for e in events if e.get("person") == "start")
     assert start["file"][0] == "image/jpeg" and start["file"][1][:2] == b"\xff\xd8"
-    # Тот же декодер, второй выход — цветной крупный кадр раз в `every`, BMP в отданную трубу.
-    graph = command[command.index("-filter_complex") + 1]
-    assert "split=2" in graph and "fps=1" in graph and "scale=640:-2" in graph
-    assert command[-1].startswith("pipe:") and command[-1] != "pipe:1" and "bmp" in command
 
 
 def test_кадр_выреза_данными_описания(monkeypatch) -> None:
     """Ширина кадра выреза — из описания (подстройка без релиза), чётная и в пределах."""
-    spec = {"stream": "cam_sub", "offDelay": 1, "person": {"every": 1, "frames": 2, "width": 801}}
-    _events, command = _person_run(monkeypatch, spec, [])
-    assert "scale=800:-2" in command[command.index("-filter_complex") + 1]
+    spec = {"offDelay": 1, "person": {"every": 1, "frames": 2, "width": 801}}
+    _events, tune = _person_run(monkeypatch, spec, [])
+    assert tune.width == 800
 
 
 def test_без_человека_события_нет(monkeypatch) -> None:
-    spec = {"stream": "cam_sub", "offDelay": 1, "person": {"every": 1, "threshold": 0.5, "frames": 2}}
-    events, _command = _person_run(monkeypatch, spec, [0.9, 0.2, 0.9, 0.3, 0.1])
+    spec = {"offDelay": 1, "person": {"every": 1, "threshold": 0.5, "frames": 2}}
+    events, _tune = _person_run(monkeypatch, spec, [0.9, 0.2, 0.9, 0.3, 0.1])
     assert not [e for e in events if e["kind"] == "person"]
 
 
 def test_рамка_меньше_min_size_сети_не_идёт_а_движение_остаётся(monkeypatch) -> None:
     """`person.minSize` — площадь рамки в % кадра (как `min_area` объекта у Frigate): пятно 12×12 — малая рамка,
     человека нет, но окно движения и его событие на месте."""
-    spec = {"stream": "cam_sub", "offDelay": 1, "person": {"every": 1, "threshold": 0.5, "frames": 2, "minSize": 50}}
-    events, _command = _person_run(monkeypatch, spec, [0.9, 0.9, 0.9, 0.9])
+    spec = {"offDelay": 1, "person": {"every": 1, "threshold": 0.5, "frames": 2, "minSize": 50}}
+    events, _tune = _person_run(monkeypatch, spec, [0.9, 0.9, 0.9, 0.9])
     assert not [e for e in events if e["kind"] == "person"]
     assert ("motion", "start") in [(e["kind"], e.get("state")) for e in events]
 
@@ -216,6 +208,6 @@ def test_площадь_рамки_в_процентах_кадра() -> None:
 
 def test_только_люди_движение_не_публикуется(monkeypatch) -> None:
     """Движение камеры приходит от неё самой: детекция дома — ради людей, строк движения дважды нет."""
-    spec = {"stream": "cam_sub", "offDelay": 1, "motionEvents": False, "person": {"every": 1, "frames": 1}}
-    events, _command = _person_run(monkeypatch, spec, [0.9])
+    spec = {"offDelay": 1, "motionEvents": False, "person": {"every": 1, "frames": 1}}
+    events, _tune = _person_run(monkeypatch, spec, [0.9])
     assert [e["kind"] for e in events] == ["person", "person"]

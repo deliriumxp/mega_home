@@ -191,12 +191,14 @@ class PlaybackSession:
     closed: bool = False
     # Сколько списков собрано: у каждого свой файл (`_plan`).
     lists: int = 0
-    # Есть ли в записи камеры звук — решается первым списком сессии; None — ещё не смотрели.
+    # Есть ли в записи камеры звук — проверяется на текущем первом куске (`audio_path`); None — ещё не смотрели.
     audio: bool | None = None
+    audio_path: Path | None = None
     # Первый кусок идущего списка: пропал с диска — его надо забыть (`_forget_gone`).
     head: Path | None = None
     # Видео-PID, счётчик и последняя метка потока зрителю — через все ffmpeg сессии (`ts_sps.TsTrack`).
     track: TsTrack = field(default_factory=TsTrack)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 @dataclass(frozen=True)
@@ -207,6 +209,7 @@ class _Planned:
     run: list[tuple[float, float]]
     inpoint: float
     head: Path
+    audio: bool = True
 
 
 class PlaybackSessions:
@@ -231,49 +234,60 @@ class PlaybackSessions:
         if start is None:
             raise LookupError("записи у этого момента нет")
         self.sessions[session.id] = session
-        await self._go2rtc("PUT", f"name={quote(session.stream, safe='')}&src={quote(self._source(session), safe='')}")
+        if not await self._go2rtc("PUT", f"name={quote(session.stream, safe='')}&src={quote(self._source(session), safe='')}"):
+            self.sessions.pop(session.id, None)
+            await self.rec.env.run(lambda: session.playlist.unlink(missing_ok=True))
+            raise OSError("go2rtc не принял поток просмотра")
         if self._sweeper is None or self._sweeper.done():
             self._sweeper = asyncio.ensure_future(self._sweep_forever())
         return session.id, session.stream, start
 
     async def seek(self, sid: str, at_s: float) -> float:
         session = self._get(sid)
-        session.touched = clock()
-        planned = await self._plan(session, at_s, started=False)
-        if planned is None:
-            raise LookupError("записи у этого момента нет")
-        # ⚠ Прежняя подача становится чужой и только потом гаснет её ffmpeg: иначе она видит его смерть
-        # обрывом посреди списка, переписывает список СТАРЫМ местом и заводит свой процесс поверх нового
-        # (живой прогон 2026-10-26: картинка нового места через 3 с вместо 0,5).
-        await self._retire(session)
-        start = await self._commit(session, planned)
-        session.paused = False
-        if session.reader is not None:
-            session.fresh.clear()
-            session.pump = asyncio.ensure_future(self._feed(session, session.gen))
+        waiter: asyncio.Event | None = None
+        async with session.lock:
+            if session.closed:
+                raise KeyError(sid)
+            session.touched = clock()
+            planned = await self._plan(session, at_s, started=False)
+            if planned is None:
+                raise LookupError("записи у этого момента нет")
+            # ⚠ Прежняя подача становится чужой и только потом гаснет её ffmpeg: иначе она видит его смерть
+            # обрывом посреди списка, переписывает список СТАРЫМ местом и заводит свой процесс поверх нового
+            # (живой прогон 2026-10-26: картинка нового места через 3 с вместо 0,5).
+            await self._retire(session)
+            start = await self._commit(session, planned)
+            session.paused = False
+            if session.reader is not None:
+                session.fresh.clear()
+                waiter = session.fresh
+                session.pump = asyncio.ensure_future(self._feed(session, session.gen))
+        if waiter is not None:
             try:
                 # Ответ — когда новые байты пошли зрителю: по нему бандл снимает прикрытие превью.
-                await asyncio.wait_for(session.fresh.wait(), FIRST_BYTES_S)
+                await asyncio.wait_for(waiter.wait(), FIRST_BYTES_S)
             except asyncio.TimeoutError:
                 pass
         return start
 
     async def pause(self, sid: str) -> None:
         session = self._get(sid)
-        session.touched = clock()
-        session.paused = True
-        await self._retire(session)
+        async with session.lock:
+            if session.closed:
+                raise KeyError(sid)
+            session.touched = clock()
+            session.paused = True
+            await self._retire(session)
 
     async def close(self, sid: str) -> None:
         session = self.sessions.pop(sid, None)
         if session is None:
             return
-        session.closed = True
-        await self._stop_proc(session)
-        if session.pump is not None:
-            session.pump.cancel()
-        await self._go2rtc("DELETE", f"src={quote(session.stream, safe='')}")
-        await self.rec.env.run(lambda: session.playlist.unlink(missing_ok=True))
+        async with session.lock:
+            session.closed = True
+            await self._retire(session)
+            await self._go2rtc("DELETE", f"src={quote(session.stream, safe='')}")
+            await self.rec.env.run(lambda: session.playlist.unlink(missing_ok=True))
 
     async def close_all(self) -> None:
         for sid in list(self.sessions):
@@ -290,19 +304,23 @@ class PlaybackSessions:
             return web.json_response({"error": "поток сессии уже читают"}, status=409)
         response = web.StreamResponse(headers={"Content-Type": "video/mp2t", "Cache-Control": "no-store"})
         await response.prepare(request)
-        session.reader, session.reader_gone_at = response, None
-        if not session.paused:
-            # Зритель вернулся (go2rtc переподключился) — с того места, где картинка была бы сейчас.
-            if session.first_byte_at is not None:
-                await self._prepare(session, self._position(session), started=False)
-            await self._restart(session)
         try:
+            async with session.lock:
+                if session.closed or session.reader is not None:
+                    return response
+                session.reader, session.reader_gone_at = response, None
+                if not session.paused:
+                    # Зритель вернулся (go2rtc переподключился) — с того места, где картинка была бы сейчас.
+                    if session.first_byte_at is not None:
+                        await self._prepare(session, self._position(session), started=False)
+                    await self._restart(session)
             while not session.closed and request.transport is not None and not request.transport.is_closing():
                 await asyncio.sleep(0.5)
         finally:
-            if session.reader is response:
-                session.reader, session.reader_gone_at = None, clock()
-                await self._stop_proc(session)
+            async with session.lock:
+                if session.reader is response:
+                    session.reader, session.reader_gone_at = None, clock()
+                    await self._retire(session)
         return response
 
     async def sweep(self) -> None:
@@ -354,8 +372,11 @@ class PlaybackSessions:
         if found is None:
             return None
         run, inpoint = found
-        if session.audio is None:
-            session.audio = await self.audio(self.rec, run[0][2])
+        audio_on = (
+            await self.audio(self.rec, run[0][2])
+            if session.audio is None or run[0][2] != session.audio_path
+            else session.audio
+        )
         if inpoint > 0:
             inpoint = await self.keyframe(self.rec, run[0][2], inpoint)
         # ⚠ Видео куска не с начала файла (застывшие метки звука, `has_audio`): ffconcat отсчитывает кусок от начала
@@ -366,10 +387,11 @@ class PlaybackSessions:
         shifted = starts[0] > OFFSET_S
         if shifted:
             run = run[:OFFSET_PIECES]
-            starts += [await self.start(self.rec, path) for _begin, _length, path in run[1:]]
+            starts += list(await asyncio.gather(*(self.start(self.rec, path) for _begin, _length, path in run[1:])))
         lines = ["ffconcat version 1.0"]
         for number, (_begin, length, path) in enumerate(run):
-            lines.append(f"file '{path}'")
+            escaped = str(path).replace("'", r"'\''")
+            lines.append(f"file '{escaped}'")
             skip = inpoint if number == 0 else 0.0
             if shifted:
                 lines += [f"inpoint {starts[number] + skip:.3f}", f"duration {length - skip:.3f}"]
@@ -383,12 +405,15 @@ class PlaybackSessions:
             target.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
         await self.rec.env.run(write)
-        return _Planned(target, run[0][0] + inpoint, run[-1][0], [(begin, length) for begin, length, _path in run], inpoint, run[0][2])
+        return _Planned(
+            target, run[0][0] + inpoint, run[-1][0], [(begin, length) for begin, length, _path in run],
+            inpoint, run[0][2], audio_on,
+        )
 
     async def _commit(self, session: PlaybackSession, planned: _Planned) -> float:
         old, session.playlist = session.playlist, planned.playlist
         session.at_s, session.last_begin, session.run, session.inpoint = planned.at_s, planned.last_begin, planned.run, planned.inpoint
-        session.head = planned.head
+        session.head, session.audio, session.audio_path = planned.head, planned.audio, planned.head
         if old != planned.playlist:
             await self.rec.env.run(lambda: old.unlink(missing_ok=True) if old.name else None)
         return session.at_s
@@ -400,10 +425,12 @@ class PlaybackSessions:
     async def _retire(self, session: PlaybackSession) -> None:
         """Всё, что подавало прежнее место, — чужое (новый номер), затем снять его ffmpeg."""
         session.gen += 1
-        if session.pump is not None:
-            session.pump.cancel()
-            session.pump = None
+        pump, session.pump = session.pump, None
+        if pump is not None:
+            pump.cancel()
         await self._stop_proc(session)
+        if isinstance(pump, asyncio.Future) and pump is not asyncio.current_task():
+            await asyncio.gather(pump, return_exceptions=True)
         # Застрявший в go2rtc последний кадр прежнего места — вытолкнуть СЕЙЧАС, а не первыми байтами нового
         # (`ts_sps.closing_packet`). Зритель ушёл — некому.
         packet = closing_packet(session.track) if session.reader is not None else None
@@ -547,12 +574,19 @@ class PlaybackSessions:
                 pool.remove(victim)
                 await self.close(victim.id)
 
-    async def _go2rtc(self, method: str, query: str) -> None:
+    async def _go2rtc(self, method: str, query: str) -> bool:
         url = f"http://127.0.0.1:{API_PORT}/api/streams?{query}"
-        try:
+
+        async def call() -> bool:
             async with getattr(self.rec.env.session(), method.lower())(url) as answer:
                 if answer.status >= 400:
                     LOGGER.warning("Просмотр: go2rtc ответил %s на %s", answer.status, method)
+                    return False
+                return True
+
+        try:
+            return await asyncio.wait_for(call(), 10.0)
         except Exception as err:  # noqa: BLE001 — уборка потока не роняет сессию
             LOGGER.warning("Просмотр: go2rtc недоступен (%s): %s", method, err)
+            return False
 

@@ -25,7 +25,11 @@ def read(days: list[Path], start: float, stop: float) -> list[list[int]]:
     out: list[list[int]] = []
     for day in days:
         path = day / FILE
-        for line in path.read_text(encoding="utf-8").splitlines() if path.is_file() else []:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line in lines:
             try:
                 begin, end = (float(v) for v in json.loads(line))
             except (ValueError, TypeError):

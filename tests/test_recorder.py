@@ -23,9 +23,10 @@ from fake_host import FakeHost
 import pytest
 
 from mega_home.core import recorder as rec
-from mega_home.core import recorder_sink, services, storage
+from mega_home.core import recorder_damage, recorder_sink, services, storage, video_spec
 from mega_home.core.recorder_api import start_api
 from mega_home.core.recorder_index import SegmentIndex
+from mega_home.core.video_pipeline import CameraPipeline
 
 
 @pytest.fixture(autouse=True)
@@ -35,30 +36,33 @@ def _one_disk(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(storage, "mounted", lambda: {"/": ("/dev/sda1", "ext4"), "/proc": ("proc", "proc")})
 
 
-SECTION = {
-    "storage": "/media/video",
-    "cameras": [
-        {
-            "id": "onvif-aa",
-            "stream": "onvif_aa_main",
-            "source": "rtsp://u:p@10.0.0.5/live/main",
-            "mode": "motion",
-            "retainDays": 3,
-            "preSec": 10,
-            "postSec": 20,
-            "motion": {"access": "onvif-aa", "source": "events", "on": ['IsMotion" Value="true'], "off": ['IsMotion" Value="false']},
-        },
-        {"id": "../evil", "stream": "x", "source": "y"},
-        {"id": "no-source", "stream": "x"},
-    ],
+CAMERA_DEF = {
+    "id": "onvif-aa",
+    "streams": {"main": {"name": "onvif_aa_main", "source": "rtsp://u:p@10.0.0.5/live/main"}},
+    "record": {
+        "stream": "main",
+        "mode": "motion",
+        "retainDays": 3,
+        "preSec": 10,
+        "postSec": 20,
+        "cameraMotion": {"access": "onvif-aa", "source": "events", "on": ['IsMotion" Value="true'], "off": ['IsMotion" Value="false']},
+    },
 }
 
 
-def _camera(tmp_path: Path, **overrides) -> rec._Camera:  # noqa: SLF001
-    spec = rec.camera_specs(SECTION)[0]
+def _camera(tmp_path: Path, **overrides) -> rec.RecordSink:
+    cid = str(overrides.get("id") or CAMERA_DEF["id"])
+    cam_def = {**CAMERA_DEF, "id": cid}
+    section = video_spec.video_section({"video": {"storage": str(tmp_path), "cameras": [cam_def]}})
+    assert section is not None
     recorder = rec.Recorder(FakeHost(tmp_path), lambda _listener: (lambda: None))
     recorder.storage = tmp_path
-    return rec._Camera(recorder, spec if not overrides else rec.CameraSpec(**{**spec.__dict__, **overrides}), tmp_path / ".cache")
+    pipeline = CameraPipeline(recorder, section.cameras[0], tmp_path / ".cache")
+    recorder.pipelines = {cid: pipeline}
+    assert pipeline.record is not None
+    if overrides:
+        pipeline.record.spec = rec.CameraSpec(**{**pipeline.record.spec.__dict__, **overrides})
+    return pipeline.record
 
 
 def _frame(text: str, at: float) -> dict:
@@ -66,10 +70,22 @@ def _frame(text: str, at: float) -> dict:
 
 
 def test_раздел_берёт_только_полные_камеры_с_безопасным_id() -> None:
-    specs = rec.camera_specs(SECTION)
-    assert [s.id for s in specs] == ["onvif-aa"]
-    assert specs[0].motion_mode and specs[0].retain_days == 3
-    assert rec.camera_specs(None) == []
+    section = video_spec.video_section(
+        {
+            "video": {
+                "storage": "/media/video",
+                "cameras": [
+                    CAMERA_DEF,
+                    {"id": "../evil", "streams": {"main": {"name": "x", "source": "rtsp://y"}}, "record": {"stream": "main"}},
+                    {"id": "no-source", "streams": {"main": {"name": "x"}}, "record": {"stream": "main"}},
+                ],
+            }
+        }
+    )
+    assert section is not None
+    assert [c.id for c in section.cameras] == ["onvif-aa"]
+    assert section.cameras[0].record is not None and section.cameras[0].record.mode == "motion"
+    assert video_spec.video_section(None) is None
 
 
 def test_хранилище_без_диска_не_пишется() -> None:
@@ -149,26 +165,30 @@ def test_движение_своей_детекции_открывает_и_за
 def test_сторож_останавливает_запись_без_диска_и_поднимает_с_ним() -> None:
     folder = Path(tempfile.mkdtemp(prefix="rec-"))
     recorder = rec.Recorder(FakeHost(folder), lambda _listener: (lambda: None))
-    recorder._specs = rec.camera_specs({**SECTION, "storage": str(folder)})  # noqa: SLF001
+    section = video_spec.video_section({"video": {"storage": str(folder), "cameras": [CAMERA_DEF]}})
+    assert section is not None
+    pipeline = CameraPipeline(recorder, section.cameras[0], folder / ".cache")
+    pipeline.run = lambda _record_on: asyncio.sleep(60)  # type: ignore[method-assign]
+    recorder.pipelines = {"onvif-aa": pipeline}
     recorder.storage = folder
 
-    async def scenario() -> tuple[str, int, str, int, str]:
+    async def scenario() -> tuple[str, bool, str, bool, str]:
         # Хранилище на том же диске, что настройки дома (`FakeHost.path`), — системный диск.
         await recorder._check()  # noqa: SLF001
-        without = (recorder.why, len(recorder.cameras))
+        without = (recorder.why, pipeline.record_on)
         recorder.local = True
         await recorder._check()  # noqa: SLF001
         no_limit = recorder.why
         recorder.limit = 1024**3
         await recorder._check()  # noqa: SLF001
-        with_disk = (recorder.why, len(recorder.cameras))
+        with_disk = (recorder.why, pipeline.record_on)
         await recorder._stop_all()  # noqa: SLF001
         return (*without, *with_disk, no_limit)
 
-    why_without, cams_without, why_with, cams_with, no_limit = asyncio.run(scenario())
-    assert "системном диске" in why_without and cams_without == 0
+    why_without, on_without, why_with, on_with, no_limit = asyncio.run(scenario())
+    assert "системном диске" in why_without and on_without is False
     assert "только с лимитом" in no_limit
-    assert why_with == "" and cams_with == 1
+    assert why_with == "" and on_with is True
 
 
 def test_висящая_проба_хранилища_не_плодит_потоков(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -176,7 +196,11 @@ def test_висящая_проба_хранилища_не_плодит_пото
     сторож раз в минуту не заводит вторую пробу поверх висящей, а говорит «не отвечает»."""
     folder = Path(tempfile.mkdtemp(prefix="rec-"))
     recorder = rec.Recorder(FakeHost(folder), lambda _listener: (lambda: None))
-    recorder._specs = rec.camera_specs({**SECTION, "storage": str(folder)})  # noqa: SLF001
+    section = video_spec.video_section({"video": {"storage": str(folder), "cameras": [CAMERA_DEF]}})
+    assert section is not None
+    pipeline = CameraPipeline(recorder, section.cameras[0], folder / ".cache")
+    pipeline.run = lambda _record_on: asyncio.sleep(60)  # type: ignore[method-assign]
+    recorder.pipelines = {"onvif-aa": pipeline}
     recorder.storage, recorder.mount = folder, {"type": "nfs", "source": "10.0.0.9:/v"}
     started: list[int] = []
     gate = asyncio.Event()
@@ -195,6 +219,7 @@ def test_висящая_проба_хранилища_не_плодит_пото
         why = recorder.why
         gate.set()
         await asyncio.sleep(0)
+        await recorder._stop_all()  # noqa: SLF001
         return len(started), why
 
     count, why = asyncio.run(scenario())
@@ -473,9 +498,8 @@ def test_служба_отдаёт_состояние_камер_с_часами
     диагностике HA. `/state` — то же состояние записи с часами дома (по ним менеджер судит о свежести кадра)."""
     from mega_home.core.recorder_api import _installer_only
 
-    recorder = rec.Recorder(FakeHost(tmp_path), lambda _listener: (lambda: None))
-    recorder.storage = tmp_path
-    recorder.cameras = {"onvif-aa": _camera(tmp_path)}
+    camera = _camera(tmp_path)
+    recorder = camera.rec
 
     async def scenario() -> dict:
         runner = await start_api(recorder)
@@ -493,17 +517,16 @@ def test_служба_отдаёт_состояние_камер_с_часами
     assert _installer_only("path", "/state") is not None
 
 
-def test_служба_отдаёт_дни_участки_и_список(tmp_path: Path) -> None:
+def test_служба_отдаёт_дни_и_участки(tmp_path: Path) -> None:
     base = rec.epoch_of("20261023T120000")
     assert base is not None
     for offset in (0, 10, 20, 60, 6 * 3600):
         _segment(tmp_path, "onvif-aa", base + offset)
-    recorder = rec.Recorder(FakeHost(tmp_path), lambda _listener: (lambda: None))
-    recorder.storage = tmp_path
-    (tmp_path / ".cache").mkdir()  # его заводит старт камер (`_start_cameras`)
-    recorder.cameras = {"onvif-aa": _camera(tmp_path)}
+    camera = _camera(tmp_path)
+    recorder = camera.rec
+    (tmp_path / ".cache").mkdir(exist_ok=True)
 
-    async def scenario() -> tuple[dict, dict, dict, dict, int, dict, int, dict]:
+    async def scenario() -> tuple[dict, dict, int, dict, int, int]:
         runner = await start_api(recorder)
         try:
             port = services.resolve(rec.SERVICE)
@@ -514,19 +537,14 @@ def test_служба_отдаёт_дни_участки_и_список(tmp_pat
                 local = await (await client.get("/days?camera=onvif-aa&offset=46800")).json()
                 frame = (await client.get(f"/frame?camera=onvif-aa&at={int((base + 3600) * 1000)}")).status
                 segments = await (await client.get(f"/segments?camera=onvif-aa&from={base}&to={base + 120}")).json()
-                play = await (await client.post(f"/playlist?camera=onvif-aa&at={int((base + 15) * 1000)}")).json()
-                # За концом всей записи — последний кусок с его начала (ближайшая запись), а не 404.
-                missing = await (await client.post(f"/playlist?camera=onvif-aa&at={int((base + 7 * 3600) * 1000)}")).json()
-                # После участка — пустота длиннее окна списка: продолжение всё равно названо.
-                night = await (await client.post(f"/playlist?camera=onvif-aa&at={int((base + 65) * 1000)}")).json()
+                legacy_playlist = (await client.post(f"/playlist?camera=onvif-aa&at={int((base + 15) * 1000)}")).status
                 foreign = (await client.get("/days?camera=chuzhaya")).status
-                return days, segments, play, missing, foreign, local, frame, night
+                return days, segments, foreign, local, frame, legacy_playlist
         finally:
             await runner.cleanup()
             services.unregister(rec.SERVICE)
 
-    days, segments, play, missing, foreign, local, frame, night = asyncio.run(scenario())
-    assert night["nextMs"] == int((base + 6 * 3600) * 1000)
+    days, segments, foreign, local, frame, legacy_playlist = asyncio.run(scenario())
     assert days == {"days": ["2026-10-23"]}
     ms = int(base * 1000)
     # Три куска подряд — один участок, кусок через 30 с пустоты — второй.
@@ -535,75 +553,106 @@ def test_служба_отдаёт_дни_участки_и_список(tmp_pat
     # Форма ответа — ключ в ключ с образцом контракта: его разбирает лента бандла (`recorder-archive.ts`).
     contract = json.loads((Path(__file__).parents[1] / "custom_components/mega_home/contracts/recorder-segments.json").read_text())
     assert set(segments) == set(contract) - {"_"}
-    assert play["startMs"] == ms + 15_000
-    assert play["parts"][0] == [ms + 15_000, 5_000]
-    # Список — только непрерывный участок; где запись продолжается — `nextMs`.
-    assert len(play["parts"]) == 2
-    assert play["nextMs"] == ms + 60_000
     assert local == {"days": ["2026-10-24"]}
-    assert frame == 404
-    path = play["source"].split("ffmpeg:", 1)[1].split("#", 1)[0]
-    text = Path(path).read_text()
-    assert text.startswith("ffconcat version 1.0\n") and "inpoint 5.000" in text
-    assert play["source"].endswith("#input=playlist#video=copy#audio=copy")
-    assert missing["startMs"] == ms + 6 * 3600_000 and "nextMs" not in missing and foreign == 404
+    assert frame == 404 and foreign == 404 and legacy_playlist == 404
 
 
-def _playlists(tmp_path: Path, pieces: list[float], *marks: float) -> list[dict]:
-    """Ответы `/playlist` на метки `marks` (секунды) у записи из кусков по 10 с с началами `pieces`."""
+def test_одна_проба_сегмента_и_застывший_звук(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mega_home.core import recorder_api
+
+    clip = tmp_path / "real.mkv"
+    clip.write_bytes(b"hdr")
+    calls: list[tuple] = []
+
+    class _Proc:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return json.dumps({
+                "packets": [
+                    {"codec_type": "audio", "pts_time": "100.0", "flags": "K__"},
+                    {"codec_type": "audio", "pts_time": "100.0", "flags": "K__"},
+                    {"codec_type": "video", "pts_time": "100.0", "flags": "K__"},
+                    {"codec_type": "video", "pts_time": "102.0", "flags": "K__"},
+                ]
+            }).encode(), b""
+
+    async def fake_exec(*argv, **_kwargs):  # noqa: ANN002, ANN003
+        calls.append(argv)
+        return _Proc()
+
+    class _Env:
+        async def run(self, func, *args):  # noqa: ANN001, ANN201
+            return "/usr/bin/ffprobe" if func is shutil.which else func(*args)
+
+    class _Rec:
+        env = _Env()
+
+    monkeypatch.setattr(recorder_api.asyncio, "create_subprocess_exec", fake_exec)
+    rec_obj = _Rec()
+    assert asyncio.run(recorder_api.has_video(rec_obj, clip)) is True
+    assert asyncio.run(recorder_api.video_start(rec_obj, clip)) == pytest.approx(100.0)
+    # Одинаковые метки звука (застыл) отвергаются, хотя разница с видео 0 с.
+    assert asyncio.run(recorder_api.has_audio(rec_obj, clip)) is False
+    assert asyncio.run(recorder_api.keyframe_before(rec_obj, clip, 2.5)) == pytest.approx(2.0)
+    # Все 4 проверки уложились в ОДИН запуск ffprobe благодаря LRU-кэшу.
+    assert len(calls) == 1
+
+
+def test_кадр_учитывает_смещение_начала_видео(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mega_home.core import recorder_api
+
+    base = rec.epoch_of("20261023T120000")
+    assert base is not None
+    clip = _segment(tmp_path, "onvif-aa", base)
     camera = _camera(tmp_path)
-    for begin in pieces:
-        camera.index.add(begin, 10.0)
-    camera.index.loaded = True
-    recorder = rec.Recorder(FakeHost(tmp_path), lambda _listener: (lambda: None))
-    recorder.storage = tmp_path
-    (tmp_path / ".cache").mkdir(exist_ok=True)
-    recorder.cameras = {"onvif-aa": camera}
+    seen: list[tuple] = []
 
-    async def scenario() -> list[dict]:
-        runner = await start_api(recorder)
+    class _Proc:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"\xff\xd8jpeg\xff\xd9", b""
+
+    async def fake_exec(*argv, **_kwargs):  # noqa: ANN002, ANN003
+        seen.append(argv)
+        return _Proc()
+
+    async def fake_start(_rec: Any, _path: Any) -> float:
+        return 1000.0
+
+    monkeypatch.setattr(recorder_api.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(recorder_api, "video_start", fake_start)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    async def scenario() -> int:
+        runner = await start_api(camera.rec)
         try:
             async with TestClient(TestServer(runner.app)) as client:
-                return [await (await client.post(f"/playlist?camera=onvif-aa&at={int(mark * 1000)}")).json() for mark in marks]
+                return (await client.get(f"/frame?camera=onvif-aa&at={int((base + 3) * 1000)}")).status
         finally:
             await runner.cleanup()
             services.unregister(rec.SERVICE)
 
-    return asyncio.run(scenario())
+    assert asyncio.run(scenario()) == 200 and clip.exists()
+    assert seen[0][seen[0].index("-ss") + 1] == "1003.000"
 
 
-def test_метка_в_пустоте_ведёт_к_ближайшей_записи_суток(tmp_path: Path) -> None:
-    """Ревью 2026-10-24: список искал запись только на 3 ч вперёд. Выбор дня в календаре (полночь) у
-    записи по движению, начатой к полудню, — 404; край прошлых суток бандла (`recordedDayEdge`, 23:59:59
-    перед сутками без записи) — 404 всегда. Теперь — вперёд в пределах суток, иначе последний кусок до метки."""
-    midnight = rec.epoch_of("20261023T000000")
-    assert midnight is not None
-    morning, evening, after = midnight + 11 * 3600, midnight + 18 * 3600, midnight + 2 * 86400 + 600
-    day, edge, inside = _playlists(tmp_path, [morning, evening, after], midnight, midnight + 86399, morning + 5)
-    assert day["startMs"] == int(morning * 1000) and day["nextMs"] == int(evening * 1000)
-    # Край суток: следующие сутки пусты, через них вперёд не идём — конец записи этого дня.
-    assert edge["startMs"] == int(evening * 1000) and edge["nextMs"] == int(after * 1000)
-    assert inside["startMs"] == int((morning + 5) * 1000)
-
-
-def test_список_по_окну_не_теряет_следующий_кусок(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ревью 2026-10-24: список, кончившийся по `PLAYLIST_S`, называл продолжением кусок ЗА следующим —
-    кусок, начатый впритык, отсекался фильтром «после стыка», и 10 с записи терялись каждые 3 ч."""
-    from mega_home.core import recorder_api
-
-    monkeypatch.setattr(recorder_api, "PLAYLIST_S", 25)
-    base = rec.epoch_of("20261023T120000")
-    assert base is not None
-    [play] = _playlists(tmp_path, [base + 10 * i for i in range(6)], base)
-    assert [part[0] for part in play["parts"]] == [int((base + 10 * i) * 1000) for i in range(3)]
-    assert play["nextMs"] == int((base + 30) * 1000)
+def test_ошибка_чтения_повреждений_не_роняет_сегменты(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    day = tmp_path / "onvif-aa" / "2026-10-23"
+    day.mkdir(parents=True)
+    bad = day / recorder_damage.FILE
+    bad.write_bytes(b"\xff\xfe\xfd")  # невалидный utf-8 вызывает UnicodeDecodeError (наследник ValueError/OSError?)
+    assert recorder_damage.read([day], 0, 1e12) == []
+    monkeypatch.setattr(Path, "read_text", lambda *_a, **_k: (_ for _ in ()).throw(OSError("EIO")))
+    assert recorder_damage.read([day], 0, 1e12) == []
 
 
 def test_без_раздела_записи_нет(tmp_path: Path) -> None:
     host = FakeHost(tmp_path)
     recorder = rec.Recorder(host, lambda _listener: (lambda: None))
-    recorder.apply({"recorder": None})
-    recorder.apply({"recorder": None})
+    recorder.apply({"video": None})
+    recorder.apply({"video": None})
     # Служба — сразу и одна (хранилище выбирают до записи), раздел без смены — не пересобирается.
     assert host.spawned == ["mega_home: служба записи", "mega_home: запись камер"]
     assert recorder.state()["enabled"] is False
@@ -900,9 +949,9 @@ def test_служба_открывает_двигает_и_закрывает_с
 
         put = delete = _answer
 
-    recorder = rec.Recorder(FakeHost(tmp_path, _Go2rtc()), lambda _listener: (lambda: None))
-    recorder.storage = tmp_path
-    recorder.cameras = {"onvif-aa": _camera(tmp_path)}
+    camera = _camera(tmp_path)
+    recorder = camera.rec
+    recorder.env = FakeHost(tmp_path, _Go2rtc())
 
     async def keyframe(_rec: Any, _path: Any, offset: float) -> float:
         return offset

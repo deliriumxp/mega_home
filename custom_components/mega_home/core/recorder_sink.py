@@ -1,7 +1,6 @@
 """Запись одной камеры без процесса: готовые куски из кэша — в хранилище или в корзину, окна движения.
 
-Куски пишет либо свой ffmpeg записи (`recorder._Camera`, раздел `recorder`), либо выход читателя
-конвейера камеры (`video_reader.py`, раздел `video`) — разбор у них один.
+Куски пишет выход читателя конвейера камеры (`video_reader.py`, раздел `video`).
 
 ⚠ «По движению» — по образцу Frigate и предзаписи регистраторов: кусок ждёт в кэше, пока не станет ясно,
 попал ли он в окно движения (запас до и после); не попал — удаляется, и на диск или в сеть без движения не
@@ -130,9 +129,17 @@ class RecordSink:
         """Разобрать готовое; ответ — монотонное время последнего готового куска (прогресс читателя)."""
         await self._collect(final)
         items = self.events.take()
-        if items and not self.rec.problem():
-            await self.rec.env.run(recorder_events.write, items)
+        if items:
+            await self.rec.env.run(self._write_events, items)
         return self._last_ready
+
+    def _write_events(self, items: list[dict[str, Any]]) -> None:
+        if not self.rec.problem():
+            recorder_events.write(items)
+
+    def _mark_damaged(self, begin: float, end: float) -> None:
+        if not self.rec.problem():
+            recorder_damage.append(self.index.root / day_of(begin), begin, end)
 
     async def _collect(self, final: bool = False) -> None:
         """Готовые куски (по списку ffmpeg) — в хранилище или в корзину. `final` — и тот, что
@@ -178,8 +185,7 @@ class RecordSink:
                     self.damaged, self.damaged_at = self.damaged + 1, time.time()
                     LOGGER.warning("Запись %s: кусок %s не читается — отброшен, участок отмечен", self.spec.id, path.name)
                     await self.rec.env.run(path.unlink, True)
-                    if not self.rec.problem():
-                        await self.rec.env.run(recorder_damage.append, self.index.root / day_of(start), start, start + length)
+                    await self.rec.env.run(self._mark_damaged, start, start + length)
                     continue
                 if not await self._save_bounded(path, start, length):
                     return  # хранилище не отвечает: остальные ждут в кэше, пределом их держит `guard_once`
@@ -192,11 +198,11 @@ class RecordSink:
             self._listed.pop(path.name, None)
 
     async def _readable(self, path: Path) -> bool:
-        """В куске есть хоть один пакет видео (`recorder_api._first_pts`, ~60 мс). Нет ffprobe — читается: так было."""
-        from .recorder_api import _first_pts  # noqa: PLC0415 — служба импортирует запись, не наоборот
+        """В куске есть хоть один пакет видео (`recorder_api.has_video`, ~60 мс). Нет ffprobe — читается: так было."""
+        from .recorder_api import has_video  # noqa: PLC0415 — служба импортирует запись, не наоборот
 
         try:
-            return await _first_pts(self.rec, path, "v:0") is not None
+            return await has_video(self.rec, path)
         except OSError as err:
             return str(err) == "нет ffprobe"
 

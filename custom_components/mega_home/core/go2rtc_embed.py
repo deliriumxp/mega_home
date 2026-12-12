@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any
 
 
-from . import go2rtc_guard, host_load, services
+from . import host_load, services
 from .const import LOGGER
 from .host import Host
 
@@ -63,11 +63,6 @@ API_PORT = 1985
 # забирал поток любой заведённой камеры. 1986, а не 18554: тот занят go2rtc
 # самого Home Assistant.
 RTSP_PORT = 1986
-# Шаблон входа «список кусков ffconcat» для воспроизведения записи: источник
-# `ffmpeg:<список>#input=playlist`. ⚠ Только конфигом: источник `exec:` go2rtc
-# через API не принимает («source from insecure producer», 1.9.14), а момент
-# начала едет строкой `inpoint` в самом списке, не аргументом.
-PLAYLIST_INPUT = "playlist"
 # Сколько ждём, пока go2rtc ответит по своему API. Он стартует за десятые доли
 # секунды; секунды здесь — запас для слабого железа, а не нормальное ожидание.
 READY_TIMEOUT = 10.0
@@ -78,8 +73,6 @@ _YAML = f"""api:
   listen: "127.0.0.1:{API_PORT}"
 rtsp:
   listen: "127.0.0.1:{RTSP_PORT}"
-ffmpeg:
-  {PLAYLIST_INPUT}: "-re -f concat -safe 0 -i {{input}}"
 webrtc:
   listen: ":{WEBRTC_PORT}"
   candidates: [stun:{WEBRTC_PORT}]
@@ -109,7 +102,6 @@ _env: Host | None = None
 _proc: asyncio.subprocess.Process | None = None
 _drain: asyncio.Task[None] | None = None
 _retry: asyncio.Task[None] | None = None
-_guard: asyncio.Task[None] | None = None
 _watcher: asyncio.Task[None] | None = None
 _tmp: str | None = None
 _ready = False
@@ -118,7 +110,7 @@ _log: deque[str] = deque(maxlen=LOG_TAIL)
 
 async def async_start(env: Host) -> bool:
     """Поднять свой go2rtc. False — не поднят, причина в `state()["why"]`."""
-    global _env, _proc, _tmp, _ready, _why, _guard, _watcher
+    global _env, _proc, _tmp, _ready, _why, _watcher
 
     if is_running():
         return True
@@ -182,7 +174,6 @@ async def async_start(env: Host) -> bool:
     services.register("go2rtc", API_PORT)
     # Версию go2rtc выбирает образ HA, не мы: смена вида ответа API приходит обновлением HA (`go2rtc_streams.py`).
     LOGGER.info("mega_home go2rtc %s готов: %s, медиа :%s", await _version(env), URL, WEBRTC_PORT)
-    _guard = env.spawn(go2rtc_guard.run(URL, _proc.pid), "mega_home go2rtc: сторож продюсеров")
     _watcher = env.spawn(_watch(env), "mega_home go2rtc: сторож API")
     return True
 
@@ -239,12 +230,9 @@ async def _watch(env: Host) -> None:
 async def async_stop(watcher: bool = False) -> None:
     """Снять процесс и убрать за собой. Зовётся при выгрузке и остановке HA. `watcher` — зовёт сам сторож API:
     снимать себя он не должен."""
-    global _proc, _tmp, _drain, _ready, _retry, _guard, _watcher
+    global _proc, _tmp, _drain, _ready, _retry, _watcher
 
     _ready = False
-    guard, _guard = _guard, None
-    if guard is not None and not guard.done():
-        guard.cancel()
     watching, _watcher = _watcher, None
     if watching is not None and not watcher and not watching.done():
         watching.cancel()

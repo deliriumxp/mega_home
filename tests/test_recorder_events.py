@@ -15,22 +15,25 @@ from fake_host import FakeHost
 import pytest
 
 from mega_home.core import recorder as rec
-from mega_home.core import recorder_events, services, storage
+from mega_home.core import recorder_events, services, storage, video_spec
 from mega_home.core.recorder_api import start_api
 from mega_home.core.recorder_index import clean, day_of
+from mega_home.core.video_pipeline import CameraPipeline
 
-SECTION = {
+VIDEO = {
     "storage": "/media/video",
     "cameras": [
         {
             "id": "onvif-aa",
-            "stream": "onvif_aa_main",
-            "source": "rtsp://u:p@10.0.0.5/live/main",
-            "mode": "motion",
-            "retainDays": 1,
-            "preSec": 10,
-            "postSec": 20,
-            "motion": {"access": "onvif-aa", "source": "events", "on": ['IsMotion" Value="true'], "off": ['IsMotion" Value="false']},
+            "streams": {"main": {"name": "onvif_aa_main", "source": "rtsp://u:p@10.0.0.5/live/main"}},
+            "record": {
+                "stream": "main",
+                "mode": "motion",
+                "retainDays": 1,
+                "preSec": 10,
+                "postSec": 20,
+                "cameraMotion": {"access": "onvif-aa", "source": "events", "on": ['IsMotion" Value="true'], "off": ['IsMotion" Value="false']},
+            },
         }
     ],
 }
@@ -42,20 +45,24 @@ def _one_disk(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(storage, "mounted", lambda: {"/": ("/dev/sda1", "ext4"), "/proc": ("proc", "proc")})
 
 
-def _camera(tmp_path: Path) -> rec._Camera:  # noqa: SLF001
+def _camera(tmp_path: Path) -> rec.RecordSink:
     recorder = rec.Recorder(FakeHost(tmp_path), lambda _listener: (lambda: None))
     recorder.storage = tmp_path
-    camera = rec._Camera(recorder, rec.camera_specs(SECTION)[0], tmp_path / ".cache")  # noqa: SLF001
-    camera.snapshot = lambda: b"jpeg-now"
-    return camera
+    section = video_spec.video_section({"video": {**VIDEO, "storage": str(tmp_path)}})
+    assert section is not None
+    pipeline = CameraPipeline(recorder, section.cameras[0], tmp_path / ".cache")
+    recorder.pipelines = {"onvif-aa": pipeline}
+    assert pipeline.record is not None
+    pipeline.record.snapshot = lambda: b"jpeg-now"
+    return pipeline.record
 
 
-def _motion(camera: rec._Camera, on: bool, at: float) -> None:  # noqa: SLF001
+def _motion(camera: rec.RecordSink, on: bool, at: float) -> None:
     value = "true" if on else "false"
     camera.on_event({"access": "onvif-aa", "source": "events", "at": at, "data": {"text": f'<x Name="IsMotion" Value="{value}"/>'}})
 
 
-def _flush(camera: rec._Camera) -> None:  # noqa: SLF001
+def _flush(camera: rec.RecordSink) -> None:
     recorder_events.write(camera.events.take())
 
 
@@ -119,7 +126,6 @@ def test_служба_отдаёт_события_и_кадр_навсегда(t
     _flush(camera)
     recorder = camera.rec
     (tmp_path / ".cache").mkdir(exist_ok=True)
-    recorder.cameras = {"onvif-aa": camera}
     mark = str(int(BASE * 1000))
 
     async def scenario() -> tuple[dict, int, str, bytes, int, int]:
@@ -157,7 +163,6 @@ def test_служба_отбирает_события_по_ярлыку_до_п�
     _flush(camera)
     recorder = camera.rec
     (tmp_path / ".cache").mkdir(exist_ok=True)
-    recorder.cameras = {"onvif-aa": camera}
 
     async def scenario() -> tuple[list, list, list]:
         runner = await start_api(recorder)
@@ -176,3 +181,25 @@ def test_служба_отбирает_события_по_ярлыку_до_п�
     assert [row["labels"] for row in people] == [["person"]]
     # Без ярлыка — как прежде: самое новое событие (движение), все строки.
     assert plain[0]["labels"] == [] and len(every) == 4
+
+
+def test_пропавший_кадр_события_отдаёт_404(tmp_path: Path) -> None:
+    camera = _camera(tmp_path)
+    _motion(camera, True, BASE)
+    camera.events.recorded(BASE, BASE + 10, camera.spec.pre_s, camera.spec.post_s)
+    _flush(camera)
+    mark = str(int(BASE * 1000))
+    path = recorder_events.picture(camera.index.root, mark)
+    assert path is not None
+    path.unlink()
+
+    async def scenario() -> int:
+        runner = await start_api(camera.rec)
+        try:
+            async with TestClient(TestServer(runner.app)) as client:
+                return (await client.get(f"/event-frame?camera=onvif-aa&id={mark}")).status
+        finally:
+            await runner.cleanup()
+            services.unregister(rec.SERVICE)
+
+    assert asyncio.run(scenario()) == 404

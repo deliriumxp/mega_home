@@ -19,11 +19,16 @@ from aiohttp.test_utils import TestClient, TestServer
 from fake_host import FakeHost
 from mega_home.core import recorder as rec
 from mega_home.core import recorder_session as rs
-from mega_home.core import storage
+from mega_home.core import storage, video_spec
 from mega_home.core.recorder_index import segment_name
+from mega_home.core.video_pipeline import CameraPipeline
 
 BASE = 1_793_000_000.0
-SECTION = {"cameras": [{"id": "onvif-aa", "stream": "onvif_aa", "source": "rtsp://x", "mode": "continuous"}]}
+CAMERA_VIDEO = {
+    "id": "onvif-aa",
+    "streams": {"main": {"name": "onvif_aa", "source": "rtsp://x"}},
+    "record": {"stream": "main", "mode": "continuous"},
+}
 
 
 @pytest.fixture(autouse=True)
@@ -90,8 +95,12 @@ class _World:
         self.go2rtc = _Go2rtc()
         self.recorder = rec.Recorder(FakeHost(tmp_path, self.go2rtc), lambda _listener: (lambda: None))
         self.recorder.storage = tmp_path
-        self.recorder.cameras = {"onvif-aa": rec._Camera(self.recorder, rec.camera_specs(SECTION)[0], tmp_path / ".cache")}  # noqa: SLF001
-        index = self.recorder.cameras["onvif-aa"].index
+        section = video_spec.video_section({"video": {"storage": str(tmp_path), "cameras": [CAMERA_VIDEO]}})
+        assert section is not None
+        pipeline = CameraPipeline(self.recorder, section.cameras[0], tmp_path / ".cache")
+        self.recorder.pipelines = {"onvif-aa": pipeline}
+        assert pipeline.record is not None
+        index = pipeline.record.index
         index.loaded = True
         for begin in [BASE + n * 10 for n in range(30)] + ([BASE + 3600 + n * 10 for n in range(30)] if gaps else []):
             # Файлы кусков — на диске: пропавший кусок сессия узнаёт по диску.
@@ -158,7 +167,9 @@ def test_открытие_заводит_поток_go2rtc_и_встаёт_на_
 
 def test_список_идёт_через_пустоты(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     world = _World(tmp_path, monkeypatch, gaps=True)
-    found = rs.playlist_from(world.recorder.cameras["onvif-aa"].index, BASE + 285)
+    sink = world.recorder.sink("onvif-aa")
+    assert sink is not None
+    found = rs.playlist_from(sink.index, BASE + 285)
     assert found is not None
     run, inpoint = found
     assert run[0][0] == BASE + 280 and inpoint == pytest.approx(5.0)
@@ -307,7 +318,9 @@ def _after_failure(world: _World) -> list[str]:
 def test_пропавший_с_диска_кусок_пропускается_и_уходит_из_индекса(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Иначе сессия повторяет отказ ffmpeg на том же куске без конца — у жильца крутилка."""
     world = _World(tmp_path, monkeypatch)
-    index = world.recorder.cameras["onvif-aa"].index
+    sink = world.recorder.sink("onvif-aa")
+    assert sink is not None
+    index = sink.index
     gone, after = index.first_after(BASE + 25, BASE + 100), index.first_after(BASE + 35, BASE + 100)
     assert gone is not None and after is not None and gone[0] == BASE + 20
     gone[2].unlink()
@@ -321,7 +334,9 @@ def test_пропала_папка_дня_уходит_день_целиком(t
     import shutil
 
     world = _World(tmp_path, monkeypatch)
-    index = world.recorder.cameras["onvif-aa"].index
+    sink = world.recorder.sink("onvif-aa")
+    assert sink is not None
+    index = sink.index
     first = index.first_after(BASE + 25, BASE + 100)
     assert first is not None
     shutil.rmtree(first[2].parent)
@@ -345,7 +360,9 @@ def test_отвалилось_хранилище_индекс_не_трогае�
     import shutil
 
     world = _World(tmp_path, monkeypatch)
-    index = world.recorder.cameras["onvif-aa"].index
+    sink = world.recorder.sink("onvif-aa")
+    assert sink is not None
+    index = sink.index
     first = index.first_after(BASE + 25, BASE + 100)
     assert first is not None
     shutil.rmtree(index.root)
@@ -506,7 +523,9 @@ def test_обрыв_на_одном_месте_дважды_пропускает
             await client.close()
 
     listed = asyncio.run(scenario())
-    index = world.recorder.cameras["onvif-aa"].index
+    sink = world.recorder.sink("onvif-aa")
+    assert sink is not None
+    index = sink.index
     after = index.first_after(BASE + 20, BASE + 100, started=True)  # кусок после битого [20, 30)
     assert after is not None and after[0] == BASE + 30
     assert listed[1] == f"file '{after[2]}'" and "inpoint" not in listed[2]
@@ -527,7 +546,9 @@ def test_конец_списка_у_живого_края_ждёт_новых_к
             world.procs[0].kill()  # ffmpeg дошёл до конца списка: новых кусков ещё нет
             await asyncio.sleep(0.2)
             waiting = len(world.procs)
-            world.recorder.cameras["onvif-aa"].index.add(BASE + 300, 10.0)
+            sink = world.recorder.sink("onvif-aa")
+            assert sink is not None
+            sink.index.add(BASE + 300, 10.0)
             await _until(lambda: len(world.procs) == 2)
             listed = Path(_value(world.procs[1].argv, "-i")).read_text()
             return waiting, listed
@@ -537,7 +558,9 @@ def test_конец_списка_у_живого_края_ждёт_новых_к
 
     waiting, listed = asyncio.run(scenario())
     assert waiting == 1  # пока новых кусков нет, ffmpeg не перезапускается вхолостую
-    fresh = world.recorder.cameras["onvif-aa"].index.root / rec.day_of(BASE + 300) / segment_name(BASE + 300, 10000)
+    sink = world.recorder.sink("onvif-aa")
+    assert sink is not None
+    fresh = sink.index.root / rec.day_of(BASE + 300) / segment_name(BASE + 300, 10000)
     assert listed.splitlines()[1] == f"file '{fresh}'"  # продолжение — с нового куска
     assert "inpoint" not in listed  # и с его начала
 
@@ -595,7 +618,9 @@ def test_закрытие_снимает_поток_go2rtc_и_список(tmp_p
 
 def test_нет_записи_у_метки(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     world = _World(tmp_path, monkeypatch)
-    world.recorder.cameras["onvif-aa"].index._days.clear()  # noqa: SLF001
+    sink = world.recorder.sink("onvif-aa")
+    assert sink is not None
+    sink.index._days.clear()  # noqa: SLF001
     with pytest.raises(LookupError):
         asyncio.run(world.sessions.open("onvif-aa", BASE + 25))
 
@@ -625,7 +650,9 @@ def test_перемотка_не_отдаёт_место_прежней_пода
             await client.close()
 
     count, listed, answered = asyncio.run(scenario())
-    index = world.recorder.cameras["onvif-aa"].index
+    sink = world.recorder.sink("onvif-aa")
+    assert sink is not None
+    index = sink.index
     assert count == 2
     assert listed.splitlines()[1] == f"file '{index.root / rec.day_of(BASE + 120) / segment_name(BASE + 120, 10000)}'"
     assert answered < 1.0  # ответ — по первым байтам нового места, а не по сроку `FIRST_BYTES_S`
@@ -669,7 +696,9 @@ def test_метка_далеко_после_последней_записи_за
     """Объект .90.250 (2026-10-28): камера перестала писать, сессия на событие через сутки вставала на вчерашний
     последний кусок, и жилец смотрел вчерашнее. Назад годится только кусок у самой метки (живой край)."""
     world = _World(tmp_path, monkeypatch)
-    index = world.recorder.cameras["onvif-aa"].index
+    sink = world.recorder.sink("onvif-aa")
+    assert sink is not None
+    index = sink.index
     end = BASE + 300  # 30 кусков по 10 с
     assert rs.playlist_from(index, end + 2 * 3600) is None
     with pytest.raises(LookupError):
@@ -709,3 +738,108 @@ def test_перемотка_выталкивает_кадр_прежнего_м�
     offset, closing = asyncio.run(scenario())
     assert offset == "10.040"
     assert closing[:4] == bytes([0x47, 0x41, 0x00, 0x34]) and closing[-9:-6] == b"\x00\x00\x01"
+
+
+def test_ошибка_go2rtc_при_открытии_чистит_сессию_и_даёт_503(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mega_home.core import services
+    from mega_home.core.recorder_api import start_api
+
+    class _FailAnswer:
+        status = 502
+
+        async def __aenter__(self) -> _FailAnswer:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    world = _World(tmp_path, monkeypatch)
+    world.go2rtc.put = lambda _url: _FailAnswer()  # type: ignore[method-assign]
+    world.recorder.sessions = world.sessions
+
+    async def scenario() -> tuple[int, int]:
+        runner = await start_api(world.recorder)
+        try:
+            async with TestClient(TestServer(runner.app)) as client:
+                resp = await client.post(f"/sessions?camera=onvif-aa&at={int((BASE + 25) * 1000)}")
+                return resp.status, len(world.sessions.sessions)
+        finally:
+            await runner.cleanup()
+            services.unregister(rec.SERVICE)
+
+    status, left = asyncio.run(scenario())
+    assert status == 503 and left == 0
+
+
+def test_переход_на_другой_кусок_пересчитывает_звук(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    world = _World(tmp_path, monkeypatch)
+    seen: list[str] = []
+
+    async def audio_by_path(_rec: Any, path: Path) -> bool:
+        seen.append(path.name)
+        return path.name == segment_name(BASE + 220, 10_000)
+
+    world.sessions.audio = audio_by_path
+
+    async def scenario() -> tuple[bool | None, bool | None]:
+        sid, _stream, _start = await world.sessions.open("onvif-aa", BASE + 25)
+        first_audio = world.sessions.sessions[sid].audio
+        # Повтор внутри того же первого куска не переспрашивает звук.
+        await world.sessions.seek(sid, BASE + 26)
+        # Перемотка за следующий сегмент — заново спрашивает звук нового куска.
+        await world.sessions.seek(sid, BASE + 225)
+        second_audio = world.sessions.sessions[sid].audio
+        await world.sessions.close_all()
+        return first_audio, second_audio
+
+    first_audio, second_audio = asyncio.run(scenario())
+    assert first_audio != second_audio and len(seen) == 2
+
+
+def test_ушедший_читатель_снимает_подачу_сессии(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    world = _World(tmp_path, monkeypatch)
+
+    async def scenario() -> bool:
+        sid, _stream, _start = await world.sessions.open("onvif-aa", BASE + 25)
+        client, response = await _serve(world, sid)
+        try:
+            await _until(lambda: world.procs)
+            pump = world.sessions.sessions[sid].pump
+            assert pump is not None
+            world.procs[0].stdout.feed_data(b"A" * 188)
+            await response.content.readexactly(188)
+        finally:
+            await client.close()
+        await _until(lambda: pump.done())
+        await world.sessions.close_all()
+        return pump.done()
+
+    assert asyncio.run(scenario()) is True
+
+
+def test_параллельные_перемотки_сериализованы_замком(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    world = _World(tmp_path, monkeypatch)
+    order: list[str] = []
+
+    async def tracked_keyframe(_rec: Any, _path: Path, offset: float) -> float:
+        order.append("start")
+        await asyncio.sleep(0.05)
+        order.append("end")
+        return offset
+
+    world.sessions.keyframe = tracked_keyframe
+
+    async def scenario() -> None:
+        sid, _stream, _start = await world.sessions.open("onvif-aa", BASE + 25)
+        order.clear()
+        await asyncio.gather(
+            world.sessions.seek(sid, BASE + 45),
+            world.sessions.seek(sid, BASE + 85),
+        )
+        await world.sessions.close_all()
+
+    asyncio.run(scenario())
+    # Второй _plan не начинается, пока первый seek не завершил сборку под замком.
+    assert order == ["start", "end", "start", "end"]

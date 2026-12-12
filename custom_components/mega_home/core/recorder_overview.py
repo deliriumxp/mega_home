@@ -79,6 +79,15 @@ class Overviews:
 
     async def step(self, sinks: list[Any]) -> None:
         """Один проход сторожа: недостающие кадры сетки (не больше `PASS_FRAMES`) и пересборка изменившихся суток."""
+        all_cams = {sink.spec.id for sink in sinks}
+        loaded_cams = {sink.spec.id for sink in sinks if sink.previews.loaded}
+        loaded_days = {
+            (sink.spec.id, day)
+            for sink in sinks if sink.previews.loaded
+            for day in sink.previews.day_names()
+        }
+        for key in [k for k in self._days if k[0] not in all_cams or (k[0] in loaded_cams and k not in loaded_days)]:
+            del self._days[key]
         binary, nice = await self.env.run(lambda: (shutil.which("ffmpeg"), shutil.which("nice")))
         if not binary:
             return
@@ -88,21 +97,19 @@ class Overviews:
                 continue
             for day in sink.previews.day_names():
                 state = await self._state(sink, day)
-                todo = (await self.env.run(_todo, sink.previews, day, state))[: max(budget, 0)]
+                if budget <= 0:
+                    continue
+                todo = (await self.env.run(_todo, sink.previews, day, state))[:budget]
                 budget -= len(todo)
-                added = 0
                 for k, piece, offset in todo:
                     size = await self._extract(binary, nice or "", sink, piece, offset, _folder(sink, day) / OVERVIEW_DIR / f"{k}.jpg")
                     if size:
                         state.done.add(k)
                         sink.index.account(day_start(day), size)
-                        added += 1
                     else:
                         state.failed.add(k)
                 if state.done and len(state.done) != state.attempted:
                     await self._build(binary, nice or "", sink, day, state)
-            if budget <= 0:
-                return
 
     async def _state(self, sink: Any, day: str) -> _Day:
         key = (sink.spec.id, day)
@@ -140,7 +147,8 @@ class Overviews:
             lines = ["ffconcat version 1.0"]
             for at, k in enumerate(frames):
                 # Кадр держится до следующего по сетке: секунда видео — клетка сетки.
-                lines += [f"file '{folder / OVERVIEW_DIR / f'{k}.jpg'}'", f"duration {(frames[at + 1] if at + 1 < len(frames) else k + 1) - k}"]
+                escaped = str(folder / OVERVIEW_DIR / f"{k}.jpg").replace("'", r"'\''")
+                lines += [f"file '{escaped}'", f"duration {(frames[at + 1] if at + 1 < len(frames) else k + 1) - k}"]
             LIST_DIR.mkdir(parents=True, exist_ok=True)
             listing.write_text("\n".join(lines) + "\n", encoding="utf-8")
             return frames, target.stat().st_size if target.is_file() else 0

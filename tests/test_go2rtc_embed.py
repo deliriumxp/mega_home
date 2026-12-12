@@ -215,7 +215,6 @@ def test_смерть_во_время_работы_снимает_службу_�
     assert "go2rtc" not in host_load._owners  # noqa: SLF001
     assert "(2)" in embed.state()["why"] and "WRN something" in embed.state()["why"]
     assert env.spawned == [
-        "mega_home go2rtc: сторож продюсеров",
         "mega_home go2rtc: сторож API",
         "mega_home go2rtc: перезапуск после падения",
     ]

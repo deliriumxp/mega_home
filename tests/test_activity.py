@@ -10,16 +10,15 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from fake_host import FakeHost
-from mega_home.core import activity, services, storage
+from mega_home.core import activity, services, storage, video_spec
 from mega_home.core import recorder as rec
 from mega_home.core.recorder_api import start_api
+from mega_home.core.video_pipeline import CameraPipeline
 
-SECTION = {
-    "storage": "/media/video",
-    "cameras": [{
-        "id": "cam", "stream": "cam_main", "source": "rtsp://u:p@10.0.0.5/main",
-        "motion": {"access": "onvif-aa", "source": "motion", "on": ['"state":"start"']},
-    }],
+CAMERA = {
+    "id": "cam",
+    "streams": {"main": {"name": "cam_main", "source": "rtsp://u:p@10.0.0.5/main"}},
+    "record": {"stream": "main", "mode": "motion"},
 }
 T0 = 1_792_836_000  # 2026-10-24 10:00 UTC — ровно на корзине
 
@@ -27,23 +26,24 @@ T0 = 1_792_836_000  # 2026-10-24 10:00 UTC — ровно на корзине
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(storage, "mounted", lambda: {"/": ("/dev/sda1", "ext4"), "/proc": ("proc", "proc")})
-    activity._live.clear()  # noqa: SLF001
 
 
 def test_корзина_держит_максимум_и_отдаётся_закрытой() -> None:
+    buckets = activity.ActivityBuckets()
     for at, share in ((T0 + 1, 0.02), (T0 + 4, 0.3), (T0 + 9, 0.1), (T0 + 12, 0.05)):
-        activity.note("onvif-aa", at, share)
-    assert activity.pending("onvif-aa", T0, T0 + 20) == [(T0, 0.3), (T0 + 10, 0.05)]
+        buckets.note(at, share)
+    assert buckets.pending(T0, T0 + 20) == [(T0, 0.3), (T0 + 10, 0.05)]
     # Идущая корзина остаётся в памяти до своего конца.
-    assert activity.take("onvif-aa", T0 + 15) == [(T0, 0.3)]
-    assert activity.take("onvif-aa", T0 + 15) == []
-    assert activity.take("onvif-aa", T0 + 20) == [(T0 + 10, 0.05)]
+    assert buckets.take(T0 + 15) == [(T0, 0.3)]
+    assert buckets.take(T0 + 15) == []
+    assert buckets.take(T0 + 20) == [(T0 + 10, 0.05)]
 
 
 def test_память_камеры_ограничена() -> None:
+    buckets = activity.ActivityBuckets()
     for i in range(activity.MAX_BUCKETS + 50):
-        activity.note("onvif-aa", T0 + i * activity.STEP_S, 0.1)
-    kept = activity.pending("onvif-aa", 0, 1e12)
+        buckets.note(T0 + i * activity.STEP_S, 0.1)
+    kept = buckets.pending(0, 1e12)
     assert len(kept) == activity.MAX_BUCKETS and kept[0][0] == T0 + 50 * activity.STEP_S
 
 
@@ -55,25 +55,28 @@ def test_ряд_суток_дописывается_и_читается_по_о�
     assert activity.read(tmp_path / "2026-10-25", 0, 1e12) == []
 
 
-def _camera(root: Path) -> rec._Camera:  # noqa: SLF001
+def _pipeline(root: Path) -> CameraPipeline:
     recorder = rec.Recorder(FakeHost(root), lambda _listener: (lambda: None))
     recorder.storage = root
     recorder.local, recorder.limit = True, 1024**3
-    camera = rec._Camera(recorder, rec.camera_specs(SECTION)[0], root / ".cache")  # noqa: SLF001
-    recorder.cameras = {"cam": camera}
-    return camera
+    section = video_spec.video_section({"video": {"storage": str(root), "local": True, "limitGb": 1, "cameras": [CAMERA]}})
+    assert section is not None
+    pipeline = CameraPipeline(recorder, section.cameras[0], root / ".cache")
+    recorder.pipelines = {"cam": pipeline}
+    return pipeline
 
 
 def test_запись_кладёт_ряд_в_каталог_дня_а_служба_отдаёт_с_идущей_корзиной() -> None:
     root = Path(tempfile.mkdtemp(prefix="act-"))
-    camera = _camera(root)
-    camera.store_activity([(T0, 0.3), (T0 + 86_400, 0.2)])
+    pipeline = _pipeline(root)
+    assert pipeline.record is not None
+    pipeline.record.store_activity([(T0, 0.3), (T0 + 86_400, 0.2)])
     assert (root / "cam" / "2026-10-24" / activity.FILE).read_text() == f"{T0},0.3000\n"
     assert (root / "cam" / "2026-10-25" / activity.FILE).is_file()
-    activity.note("onvif-aa", T0 + 30, 0.07)
+    pipeline.share(T0 + 30, 0.07)
 
     async def scenario() -> dict:
-        runner = await start_api(camera.rec)
+        runner = await start_api(pipeline.record.rec)
         try:
             async with TestClient(TestServer(runner.app)) as client:
                 return await (await client.get(f"/activity?camera=cam&from={T0 - 60}&to={T0 + 3600}")).json()
@@ -87,9 +90,10 @@ def test_запись_кладёт_ряд_в_каталог_дня_а_служб
 
 def test_без_хранилища_ряд_не_ложится_на_флеш() -> None:
     root = Path(tempfile.mkdtemp(prefix="act-"))
-    camera = _camera(root)
-    camera.rec.local = False
-    camera.store_activity([(T0, 0.3)])
+    pipeline = _pipeline(root)
+    assert pipeline.record is not None
+    pipeline.record.rec.local = False
+    pipeline.record.store_activity([(T0, 0.3)])
     assert not (root / "cam").exists()
 
 

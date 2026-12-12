@@ -49,7 +49,10 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
         path = None if sink is None else await recorder.env.run(recorder_events.picture, sink.index.root, request.query.get("id", ""))
         if path is None:
             return web.json_response({"error": "кадра нет"}, status=404)
-        body = await recorder.env.run(path.read_bytes)
+        try:
+            body = await recorder.env.run(path.read_bytes)
+        except OSError:
+            return web.json_response({"error": "кадра нет"}, status=404)
         return web.Response(body=body, content_type="image/jpeg", headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
     app.router.add_get("/events", events)

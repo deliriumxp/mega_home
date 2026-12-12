@@ -1,4 +1,4 @@
-"""Своя детекция движения камеры — источник событий `motion` слушателя (`listeners.py`).
+"""Своя детекция движения камеры: алгоритм и разбор кадров (`MotionLoop`).
 
 Зачем. У большинства камер объекта детектора нет или он не отдаётся наружу (решение заказчика
 2026-10-23: «свою детекцию — в дом»). Что смотреть и насколько чувствительно — данные описания
@@ -6,7 +6,7 @@
 
 Как — по образцу Frigate (`frigate/motion/improved_motion.py`, `ImprovedMotionDetector`, его
 умолчания), но дешевле на слабом контроллере:
-  * декодирует ffmpeg ДОПОЛНИТЕЛЬНЫЙ поток у СВОЕГО go2rtc (RTSP на петле — подключение к камере
+  * декодирует ffmpeg дополнительный поток у своего go2rtc (RTSP на петле — подключение к камере
     одно на всех): `-skip_loop_filter all` (деблокинг движению не нужен, замер −15…25 % процессора),
     один поток декодера, приоритет ниже HA (`nice`). Замер 2026-10-23, Tapo 640×360: 1,2 % ядра x86;
     основной поток 1080p — 3,5 %, поэтому описание даёт дополнительный;
@@ -20,8 +20,8 @@
 и движения не объявляет; доля выше `lightning` (смена ИК-режима, вспышка) — снова калибровка.
 ⚠ История контраста стартует с первого кадра, а не с 0/255, как у Frigate: иначе первые 10 секунд
 растяжка «плывёт», и тишина видится движением (замер на кадрах Tapo: 34 ложных кадра из 100).
-⚠ Отступление от Frigate — «живость»: движение объявляется только в окне, которое менялось ОТ
-КАДРА К КАДРУ в 2 из 3 последних кадров. Часы, которые камера впечатывает в кадр (есть почти у
+⚠ Отступление от Frigate — «живость»: движение объявляется только в окне, которое менялось от
+кадра к кадру в 2 из 3 последних кадров. Часы, которые камера впечатывает в кадр (есть почти у
 всех), меняются раз в секунду — у Frigate их закрывают маской руками, иначе секунды — вечное
 движение. Замер 2026-10-23, Tapo, минута пустой комнаты: без живости 77 кадров «движения» из
 300, все в окне секунд; с ней — 0. Живой объект при 5 кадрах в секунду меняет кадр почти всегда.
@@ -30,18 +30,13 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
 import os
-import shutil
 import time
 from collections import deque
 from typing import Any, Callable, NamedTuple
 
-import aiohttp
-
-from . import activity, go2rtc_streams, host_load, person
+from . import host_load, person
 from .const import LOGGER
-from .go2rtc_embed import API_PORT, RTSP_PORT
 
 WIDTH, HEIGHT, CELL = 176, 96, 8
 # Умолчания раздела `person` описания (менеджер шлёт их данными — подстройка без релиза дома). Ширина
@@ -50,10 +45,6 @@ WIDTH, HEIGHT, CELL = 176, 96, 8
 PERSON_WIDTH = 640
 SHOT_WIDTH = 480
 FRAME = WIDTH * HEIGHT
-# Кадров нет дольше — поток встал: перезапуск источника (`listeners._forever`). Первый кадр ждём
-# дольше: go2rtc сперва поднимает подключение к камере, ffmpeg разбирает поток.
-IDLE_S = 30.0
-FIRST_FRAME_S = 60.0
 # Окно живое, если оно менялось от кадра к кадру в 2 из 3 последних кадров (см. шапку).
 LIVELY_OF, LIVELY_NEED = 3, 2
 
@@ -196,97 +187,8 @@ def _number(spec: dict[str, Any], key: str, default: float, low: float, high: fl
         return default
 
 
-async def motion(ctx: Any, descriptor: Any, source: str, spec: dict[str, Any]) -> None:
-    """Источник `motion`: поток `stream` у своего go2rtc → события `motion` `{state, share}`."""
-    stream = str(spec.get("stream") or "")
-    if not stream:
-        raise ValueError("у источника motion не задан поток")
-    loop = asyncio.get_running_loop()
-    np = await loop.run_in_executor(None, importlib.import_module, "numpy")
-    if spec.get("source"):
-        # Тот же источник под тем же именем, что у бандла (`<плитка>_sub`): без регистрации go2rtc не знал бы
-        # потока, пока его никто не смотрит; идущий — не перезаводить (`go2rtc_streams.py`).
-        async with aiohttp.ClientSession() as session:
-            await go2rtc_streams.ensure(session, f"http://127.0.0.1:{API_PORT}", stream, str(spec["source"]))
-    fps = _number(spec, "fps", 5, 1, 10)
-    ffmpeg, nice = await loop.run_in_executor(None, lambda: (shutil.which("ffmpeg"), shutil.which("nice")))
-    if not ffmpeg:
-        raise RuntimeError("в системе нет ffmpeg")
-    watch, model, tune = await _person_setup(loop, np, spec)
-    # Нагрузка (`host_load`): ffmpeg детекции, счёт кадра и сети «человек» — одна строка камеры.
-    load_key = f"motion:{descriptor.id}"
-    run = MotionLoop(
-        np, spec,
-        emit=lambda event, data, file: ctx.emit(descriptor, source, spec, event, data, file=file),
-        on_share=lambda at, share: activity.note(descriptor.id, at, share),
-        load_key=load_key,
-        person=(watch, model, tune) if watch is not None else None,
-    )
-    ffmpeg_args = [
-        ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-rtsp_transport", "tcp",
-        "-threads", "1", "-skip_loop_filter", "all", "-flags2", "+fast",
-        "-i", f"rtsp://127.0.0.1:{RTSP_PORT}/{stream}", "-an", "-sn", "-dn",
-    ]
-    small = f"fps={fps:g},scale={WIDTH}:{HEIGHT}:flags=area,format=gray,gblur=sigma=1:steps=1"
-    pipe_out = -1
-    # Крупный кадр — каждый `ratio`-й маленький: оба режет `fps` от одного начала (`_person_pairs`).
-    ratio = run.ratio
-    if watch is None:
-        ffmpeg_args += ["-vf", small, "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]
-    else:
-        # Кадр для выреза — вторым выходом того же декодера: подключение и декод одни. Цветной (сеть
-        # учена на RGB), крупнее кадра движения (человек в 176×96 — десятки пикселей) и в своих
-        # пропорциях; BMP — потому что размер кадра камеры заранее не известен, а заголовок его несёт.
-        pipe_in, pipe_out = os.pipe()
-        ffmpeg_args += [
-            "-filter_complex",
-            f"[0:v]split=2[m][p];[m]{small}[small];[p]fps={fps / ratio:g},scale={tune.width}:-2:flags=area[big]",
-            "-map", "[small]", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
-            # ⚠ Номер дескриптора в ffmpeg — тот же, что у нас: `pass_fds` его сохраняет.
-            "-map", "[big]", "-f", "image2pipe", "-c:v", "bmp", "-pix_fmt", "bgr24", f"pipe:{pipe_out}",
-        ]
-    proc = await asyncio.create_subprocess_exec(
-        *([nice, "-n", "10"] if nice else []), *ffmpeg_args,
-        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        **({"pass_fds": (pipe_out,)} if watch is not None else {}),
-    )
-    frames_task: asyncio.Future[None] | None = None
-    if watch is not None:
-        os.close(pipe_out)
-        frames_task = asyncio.ensure_future(_person_frames(loop, np, pipe_in, run.big))
-    tail: deque[str] = deque(maxlen=6)
-    drain = asyncio.ensure_future(_drain(proc, tail))
-    # `nice` исполняет ffmpeg на своём pid.
-    host_load.track(load_key, proc.pid)
-    try:
-        assert proc.stdout is not None
-        while True:
-            wait = IDLE_S if run.detector.previous is not None else FIRST_FRAME_S
-            try:
-                raw = await asyncio.wait_for(proc.stdout.readexactly(FRAME), wait)
-            except asyncio.IncompleteReadError as err:
-                raise RuntimeError(f"ffmpeg закончил поток: {' | '.join(tail) or 'без слов'}") from err
-            except asyncio.TimeoutError as err:
-                raise ConnectionError(f"нет кадров дольше {wait:g} с") from err
-            await run.frame(raw)
-    finally:
-        run.close()
-        if frames_task is not None:
-            frames_task.cancel()
-        drain.cancel()
-        host_load.untrack(load_key, proc.pid)
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
-
-
 class MotionLoop:
-    """Кадры детекции одной камеры → «началось/кончилось», сила движения, люди.
-
-    Один разбор у двух хозяев: источник `motion` слушателя (раздел `recorder`, `motion()` выше) и читатель
-    конвейера камеры (`video_pipeline.py`, раздел `video`). Конвейер получает смены движения ВЫЗОВОМ
-    (`on_motion`) — запись по движению своей камеры больше не ловит их подстрокой в событии.
-    """
+    """Кадры детекции одной камеры -> «началось/кончилось», сила движения, люди."""
 
     def __init__(
         self,
@@ -359,8 +261,7 @@ class MotionLoop:
                 # Снимок события — крупный участок ТОГО кадра, где сеть увидела человека (заказчик
                 # 2026-10-24): снимок камеры правилом вложения пришёл бы секундами позже.
                 picture = await loop.run_in_executor(None, _person_shot, frame, box, self.tune)
-                # ⚠ Своё имя события и свой ключ данных (`person`, а не `state`): запись по движению
-                # раздела `recorder` и лента ловят движение подстрокой `"state":"start"`.
+                # ⚠ Своё имя события и свой ключ данных (`person`, а не `state`).
                 self.emit("person", {"person": "start", "score": round(value, 3)}, ("image/jpeg", picture) if picture else None)
         if watch is not None and watch.gone(now):
             self.emit("person", {"person": "stop"}, None)
@@ -475,11 +376,3 @@ def _person_shot(frame: Any, box: tuple[int, int, int, int], tune: PersonTune) -
     except (OSError, ValueError) as err:
         LOGGER.warning("Снимок «человек» не сжался: %s", err)
         return None
-
-
-async def _drain(proc: asyncio.subprocess.Process, tail: deque[str]) -> None:
-    assert proc.stderr is not None
-    async for line in proc.stderr:
-        text = line.decode(errors="ignore").strip()
-        if text:
-            tail.append(text)
