@@ -49,8 +49,15 @@ def _vint(f: BinaryIO, keep_marker: bool = False, max_len: int = 8) -> tuple[int
     return val, (False if keep_marker else val == (1 << (7 * length)) - 1), length
 
 
-def _uint(f: BinaryIO, size: int) -> int | None:
-    return int.from_bytes(f.read(size), "big") if 1 <= size <= 8 else None
+def _uint(f: BinaryIO, size: int) -> int:
+    if size == 0:
+        return 0
+    if size > 8:
+        raise _BadMkv
+    raw = f.read(size)
+    if len(raw) != size:
+        raise _BadMkv
+    return int.from_bytes(raw, "big")
 
 
 def _children(
@@ -60,7 +67,7 @@ def _children(
         pos = f.tell()
         er = _vint(f, True, 4)
         if er is None:
-            return
+            raise _BadMkv
         eid = er[0]
         if stop_ids is not None and eid in stop_ids:
             f.seek(pos)
@@ -121,8 +128,13 @@ def parse_mkv(path: Path, av_skew_s: float = 5.0) -> SegmentProbe | None:
 
             for eid, _sz, unk, cend in _children(f, seg_end, allow_unk=(0x1F43B675,)):
                 if eid == 0x1549A966:  # Info
+                    if v_min is not None:
+                        return None
                     for iid, isz, _u, icend in _children(f, cend):
-                        timescale = (_uint(f, isz) or timescale) if iid == 0x2AD7B1 else (f.seek(icend) and timescale or timescale)
+                        if iid == 0x2AD7B1:
+                            timescale = _uint(f, isz) or timescale
+                        else:
+                            f.seek(icend)
                 elif eid == 0x1654AE6B:  # Tracks
                     for tid, _ts, _u, tcend in _children(f, cend):
                         if tid != 0xAE:

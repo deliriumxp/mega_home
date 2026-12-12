@@ -217,3 +217,30 @@ def test_петля_детекции_зовёт_запись_напрямую() 
     assert shares and all(0 < share <= 1 for share in shares)
     assert host_load._inside["cam:x:sub"] > 0  # noqa: SLF001
     host_load._inside.clear()  # noqa: SLF001
+
+
+def test_битый_jpeg_кадр_не_роняет_детекцию_людей() -> None:
+    from mega_home.core import person
+
+    model = person.load(np)
+    score, _spent = mo._person_score(np, model, b"not-a-valid-jpeg", (10, 10, 80, 80), 0.2)  # noqa: SLF001
+    assert score == 0.0
+
+    watch = person.PersonWatch(every=0.2, threshold=0.5, frames=2, hold=10.0)
+    emitted: list[str] = []
+
+    async def scenario() -> None:
+        loop = mo.MotionLoop(
+            np, {"fps": 5, "offDelay": 30, "person": {"every": 0.2}},
+            emit=lambda event, _data, _file: emitted.append(event),
+            person=(watch, model, mo.PersonTune()),
+        )
+        for _ in range(60):
+            await loop.frame(_frame())
+        for i in range(6):
+            loop.big.append((60 + i, b"broken-jpeg-bytes"))
+            await loop.frame(_frame(spot_x=10 + i * 3))
+        loop.close()
+
+    asyncio.run(scenario())
+    assert "motion" in emitted and "person" not in emitted

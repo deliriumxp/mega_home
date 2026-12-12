@@ -76,7 +76,6 @@ class RecordSink:
         # Превью-видео камеры (`recorder_preview.py`): индекс — у хранилища, куски кладёт хозяин превью.
         self.previews = PreviewIndex(recorder.storage / spec.id)
         self.preview: PreviewSink | None = None
-        self._last_probe: tuple[str, Any] | None = None
         self._last_day_dir: Path | None = None
 
     def restart_list(self) -> None:
@@ -207,7 +206,10 @@ class RecordSink:
             if self.in_ram:
                 self._measure(size, length)
             if not self.spec.motion_mode or self.wanted(start, start + length, now):
-                if not await self._readable(path):
+                if self._saving is not None and not self._saving.done():
+                    return
+                readable = await self._readable(path)
+                if not readable:
                     # Не читается — в архив не кладётся, на его месте отметка (`recorder_damage.py`).
                     self._listed.pop(path.name, None)
                     self.damaged, self.damaged_at = self.damaged + 1, time.time()
@@ -215,7 +217,8 @@ class RecordSink:
                     await self.rec.env.run(path.unlink, True)
                     await self.rec.env.run(self._mark_damaged, start, start + length)
                     continue
-                if not await self._save_bounded(path, start, length):
+                probe = None if isinstance(readable, bool) else readable
+                if not await self._save_bounded(path, start, length, probe):
                     return  # хранилище не отвечает: остальные ждут в кэше, пределом их держит `guard_once`
                 self.events.recorded(start, start + length, self.spec.pre_s, self.spec.post_s)
             elif start + length + self.spec.pre_s < now - SEGMENT_S or final:
@@ -225,7 +228,7 @@ class RecordSink:
                 continue
             self._listed.pop(path.name, None)
 
-    async def _readable(self, path: Path) -> bool:
+    async def _readable(self, path: Path) -> Any:
         """В куске есть хоть один пакет видео (`recorder_api.probe_segment`). Нет ffprobe — читается: так было."""
         from .recorder_api import probe_segment  # noqa: PLC0415 — служба импортирует запись, не наоборот
 
@@ -233,10 +236,7 @@ class RecordSink:
             probe = await probe_segment(self.rec, path, write=True, cache=False)
         except OSError as err:
             return str(err) == "нет ffprobe"
-        if probe.has_video:
-            self._last_probe = (path.name, probe)
-            return True
-        return False
+        return probe if probe.has_video else False
 
     def _measure(self, size: int, length: float) -> None:
         """Поток камеры по её куску, байт/с: от него зависит, сколько памяти нужно кэшу."""
@@ -245,7 +245,7 @@ class RecordSink:
         rate = size / length
         self.rate = rate if not self.rate else 0.8 * self.rate + 0.2 * rate
 
-    async def _save_bounded(self, path: Path, start: float, length: float) -> bool:
+    async def _save_bounded(self, path: Path, start: float, length: float, probe: Any = None) -> bool:
         """Перенос куска не дольше `SAVE_TIMEOUT_S`; `False` — хранилище не ответило, кусок остаётся в кэше.
 
         ⚠ Поток исполнителя, повисший на сети, не снять: пока он не вернулся, второго переноса не
@@ -254,7 +254,7 @@ class RecordSink:
         if self._saving is not None and not self._saving.done():
             return False
         self.busy = path.name
-        self._saving = asyncio.ensure_future(self.rec.env.run(self._save, path, start, length))
+        self._saving = asyncio.ensure_future(self.rec.env.run(self._save, path, start, length, probe))
         # Результат опоздавшего переноса никто не ждёт: прочесть, чтобы цикл не жаловался.
         self._saving.add_done_callback(self._saved)
         try:
@@ -280,7 +280,7 @@ class RecordSink:
         if not done.cancelled():
             done.exception()
 
-    def _save(self, path: Path, start: float, length: float) -> None:
+    def _save(self, path: Path, start: float, length: float, probe: Any = None) -> None:
         # ⚠ Перед КАЖДЫМ куском: отвалившийся диск оставляет пустой каталог на флеше контроллера.
         problem = self.rec.problem()
         if problem:
@@ -298,11 +298,10 @@ class RecordSink:
             target.parent.mkdir(parents=True, exist_ok=True)
             self._last_day_dir = target.parent
             atomic_move(path, target)
-        last_probe, self._last_probe = self._last_probe, None
-        if last_probe is not None and last_probe[0] == path.name:
+        if probe is not None:
             from .recorder_api import cache_probe  # noqa: PLC0415 — служба импортирует запись, не наоборот
 
-            cache_probe(target, last_probe[1])
+            cache_probe(target, probe)
         # В индекс — после переноса: сорвавшийся перенос не оставляет в нём куска, которого нет.
         self.index.add(start, length, size)
         self.saved += 1

@@ -401,10 +401,14 @@ def _scaled(frame: Any, box: tuple[int, int, int, int]) -> tuple[float, float, f
 def _person_score(np: Any, model: Any, frame: Any, box: tuple[int, int, int, int], margin: float) -> tuple[float, float]:
     """Уверенность сети и время потока (в исполнителе)."""
     began = time.thread_time()
-    if isinstance(frame, (bytes, bytearray)):
-        value = person.score(np, model, frame, box, margin, scale_from=(WIDTH, HEIGHT))
-    else:
-        value = person.score(np, model, frame, _scaled(frame, box), margin)
+    try:
+        if isinstance(frame, (bytes, bytearray)):
+            value = person.score(np, model, frame, box, margin, scale_from=(WIDTH, HEIGHT))
+        else:
+            value = person.score(np, model, frame, _scaled(frame, box), margin)
+    except (OSError, ValueError) as err:
+        LOGGER.debug("Кадр «человек» не разобрался: %s", err)
+        value = 0.0
     return value, time.thread_time() - began
 
 

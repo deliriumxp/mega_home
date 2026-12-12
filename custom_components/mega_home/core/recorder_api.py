@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
@@ -49,6 +50,7 @@ PROBE_CACHE_MAX = 512
 
 
 _PROBE_CACHE: OrderedDict[tuple[str, int, int], SegmentProbe] = OrderedDict()
+_PROBE_LOCK = threading.Lock()
 
 
 async def start_api(recorder: Recorder) -> web.AppRunner:
@@ -206,10 +208,11 @@ def cache_probe(path: Any, probe: SegmentProbe) -> None:
     key = _stat_key(path)
     if key is None:
         return
-    _PROBE_CACHE[key] = probe
-    _PROBE_CACHE.move_to_end(key)
-    if len(_PROBE_CACHE) > PROBE_CACHE_MAX:
-        _PROBE_CACHE.popitem(last=False)
+    with _PROBE_LOCK:
+        _PROBE_CACHE[key] = probe
+        _PROBE_CACHE.move_to_end(key)
+        if len(_PROBE_CACHE) > PROBE_CACHE_MAX:
+            _PROBE_CACHE.popitem(last=False)
 
 
 async def probe_segment(
@@ -217,9 +220,12 @@ async def probe_segment(
 ) -> SegmentProbe:
     """Разбор пакетов куска: быстрый MKV по заголовкам, при отказе — ffprobe; LRU-кэш по `(путь, mtime_ns, size)`."""
     key = await recorder.env.run(_stat_key, path)
-    if cache and key is not None and key in _PROBE_CACHE:
-        _PROBE_CACHE.move_to_end(key)
-        return _PROBE_CACHE[key]
+    if cache and key is not None:
+        with _PROBE_LOCK:
+            cached = _PROBE_CACHE.get(key)
+            if cached is not None:
+                _PROBE_CACHE.move_to_end(key)
+                return cached
     probe = await recorder.env.run(parse_mkv, path, AV_SKEW_S)
     if probe is None:
         binary = await _which(recorder, "ffprobe")
@@ -245,10 +251,11 @@ async def probe_segment(
             raise OSError("ffprobe не прочитал кусок") from err
         probe = _parse_probe(answer)
     if cache and key is not None:
-        _PROBE_CACHE[key] = probe
-        _PROBE_CACHE.move_to_end(key)
-        if len(_PROBE_CACHE) > PROBE_CACHE_MAX:
-            _PROBE_CACHE.popitem(last=False)
+        with _PROBE_LOCK:
+            _PROBE_CACHE[key] = probe
+            _PROBE_CACHE.move_to_end(key)
+            if len(_PROBE_CACHE) > PROBE_CACHE_MAX:
+                _PROBE_CACHE.popitem(last=False)
     return probe
 
 

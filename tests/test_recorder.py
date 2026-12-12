@@ -1127,3 +1127,39 @@ def test_кэш_закрытых_суток_и_очистка_временных
     monkeypatch.setattr(recorder_index, "PLAY_DIR", play_dir)
     rec.clean(tmp_path, [], now)
     assert not old_pl.exists() and fresh_pl.exists()
+
+
+def test_конкурентный_кэш_проб_потокобезопасен(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from mega_home.core import recorder_api
+    from mega_home.core.mkv_probe import SegmentProbe
+
+    files = []
+    for i in range(20):
+        f = tmp_path / f"seg_{i}.mkv"
+        f.write_bytes(b"x")
+        files.append(f)
+    sample = SegmentProbe(True, 0.0, False, (0.0,), True)
+    recorder = rec.Recorder(FakeHost(tmp_path), lambda _l: (lambda: None))
+    monkeypatch.setattr(recorder_api, "parse_mkv", lambda *_a: sample)
+    errors: list[BaseException] = []
+
+    def worker(idx: int) -> None:
+        try:
+            for j in range(50):
+                p = files[(idx + j) % len(files)]
+                recorder_api.cache_probe(p, sample)
+        except BaseException as err:  # noqa: BLE001
+            errors.append(err)
+
+    async def scenario() -> None:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(worker, i) for i in range(4)]
+            for i in range(60):
+                got = await recorder_api.probe_segment(recorder, files[i % len(files)])
+                assert got.has_video is True
+            for fut in futs:
+                fut.result()
+
+    asyncio.run(scenario())
+    assert errors == []

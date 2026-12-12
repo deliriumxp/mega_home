@@ -97,8 +97,7 @@ class Recorder:
         # Обзор суток превью (`recorder_overview.py`): проход сторожа — фоном, не под замком записи, один за раз.
         self.overviews = Overviews(self.env)
         self._overview: asyncio.Future[None] | None = None
-        self._problem_ok: tuple[Any, ...] | None = None
-        self._problem_at = 0.0
+        self._problem_cache: tuple[tuple[Any, ...], float] | None = None
 
     def sinks(self) -> list[RecordSink]:
         """Запись всех камер — делят память кэша (`RecordSink.guard_once`) и уборку."""
@@ -193,7 +192,7 @@ class Recorder:
     def problem(self) -> str:
         """Почему писать в хранилище нельзя сейчас; пусто — можно (в исполнителе: файловая система)."""
         if self.local and not self.limit:
-            self._problem_ok = None
+            self._problem_cache = None
             return "запись на системный диск — только с лимитом объёма"
         mounted_at = storage.MOUNT_POINT if self.mount else None
         try:
@@ -206,13 +205,11 @@ class Recorder:
         except OSError:
             key = None
         now = time.monotonic()
-        if key is not None and self._problem_ok == key and now - self._problem_at < 30.0:
+        cached = self._problem_cache
+        if key is not None and cached is not None and cached[0] == key and now - cached[1] < 30.0:
             return ""
         res = storage_problem(self.storage, self.env.path(), self.local, mounted_at)
-        if not res and key is not None:
-            self._problem_ok, self._problem_at = key, now
-        else:
-            self._problem_ok = None
+        self._problem_cache = (key, now) if (not res and key is not None) else None
         return res
 
     async def _supervise(self) -> None:

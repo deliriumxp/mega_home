@@ -72,6 +72,17 @@ def test_разбор_mkv_совпадает_с_ffprobe_на_разных_пот
     truncated = tmp_path / "trunc.mkv"
     truncated.write_bytes((tmp_path / "mute.mkv").read_bytes()[:40])
     assert mkv_probe.parse_mkv(truncated) is None
+    live_tail = tmp_path / "live_tail.mkv"
+    with live_tail.open("wb") as fh:
+        subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=10", "-t", "1", "-c:v", "libx264", "-f", "matroska", "pipe:1"], stdout=fh, check=True)
+    raw_live = live_tail.read_bytes()
+    assert mkv_probe.parse_mkv(live_tail) is not None
+    corrupt_tail = tmp_path / "corrupt_tail.mkv"
+    corrupt_tail.write_bytes(raw_live + b"\x00")
+    assert mkv_probe.parse_mkv(corrupt_tail) is None
+    cut_id = tmp_path / "cut_id.mkv"
+    cut_id.write_bytes(raw_live + b"\x40")
+    assert mkv_probe.parse_mkv(cut_id) is None
 
 
 @pytest.mark.real_readable
