@@ -51,8 +51,16 @@ def fade_out(pcm: bytes) -> bytes:
     samples = array("h")
     samples.frombytes(pcm[: frames * FRAME_BYTES])
     channels = FRAME_BYTES // 2
-    for index in range(len(samples)):
-        samples[index] = samples[index] * (frames - index // channels) // frames
+    if channels == 2:
+        offset = 0
+        for frame in range(frames):
+            remain = frames - frame
+            samples[offset] = samples[offset] * remain // frames
+            samples[offset + 1] = samples[offset + 1] * remain // frames
+            offset += 2
+    else:
+        for index in range(len(samples)):
+            samples[index] = samples[index] * (frames - index // channels) // frames
     return samples.tobytes()
 
 
@@ -116,10 +124,10 @@ async def read_head(process: FlowProcess, size: int) -> bytes:
     """Первые `size` байт элемента: с ними микшуется придержанный хвост прежнего."""
     if size <= 0:
         return b""
-    head = b""
+    head = bytearray()
     while len(head) < size:
         chunk = await process.read(size - len(head))
         if not chunk:
             break
-        head += chunk
-    return head
+        head.extend(chunk)
+    return bytes(head)

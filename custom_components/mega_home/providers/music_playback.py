@@ -57,6 +57,7 @@ class MusicPlayback:
         self.assistant: Callable[[bool, dict], Awaitable[dict | None]] | None = None
         self._players: dict[str, PlayerQueue] = {}
         self._profiles: dict[str, tuple[str, dict]] = {}
+        self._tile_index: tuple[list[dict], int, dict[str, dict]] | None = None
         self._changed()
 
     @property
@@ -105,7 +106,7 @@ class MusicPlayback:
                 self._latency.interrupt(entity)
                 # Выбор музыки у участника меняет общий источник группы через её ведущего:
                 # открытый поток остаётся тем же, разъединение — только явный `unjoin`.
-                owner = self.multiroom.owner(entity) if entity else None
+                owner = self.multiroom.group_leader(entity) if entity else None
                 if owner is not None and owner != entity:
                     owner_tile = self._tile_of(owner)
                     if owner_tile is None:
@@ -123,13 +124,13 @@ class MusicPlayback:
             async with self._group_lock:
                 # У участника своей очереди нет: общий поток ведёт владелец группы, поэтому
                 # «назад/вперёд/стоп/перемотка» переводим на его очередь, а не шлём напрямую в HA.
-                owner = self.multiroom.owner(entity) if entity else None
-                queue = self._players.get(owner or entity) if entity else None
+                leader = self.multiroom.group_leader(entity) if entity else None
+                queue = self._players.get(leader or entity) if entity else None
                 handled = await queue.control(command, position) if queue else False
                 # «Стоп» очереди кончает сессию: отметки группы больше не о чем держать —
                 # иначе приложение показывало «играют вместе» над молчащими колонками
                 # (ревью 2026-11-24). Пауза группу НЕ разъединяет: это делает только стоп.
-                if handled and command == "stop" and owner is not None:
+                if handled and command == "stop" and (owner := self.multiroom.owner(entity) if entity else None) is not None:
                     await self.multiroom.leave(owner)
                 return {"handled": handled}
         if action == "track_details":
@@ -305,7 +306,16 @@ class MusicPlayback:
         await call(self._home.source, "media_player", "play_media", {"entity_id": entity, **fields})
 
     def _tile_of(self, entity: str) -> dict | None:
-        return next((tile for tile in self._tiles() if self._entity(tile) == entity), None)
+        tiles = self._tiles()
+        cached = self._tile_index
+        if cached is None or cached[0] is not tiles or cached[1] != len(tiles):
+            index: dict[str, dict] = {}
+            for tile in tiles:
+                tile_entity = self._entity(tile)
+                if tile_entity and tile_entity not in index:
+                    index[tile_entity] = tile
+            cached = self._tile_index = (tiles, len(tiles), index)
+        return cached[2].get(entity)
 
     async def _play_station(self, request: dict) -> None:
         """Станция каталога на плеере — элемент очереди дома, как трек Яндекса.
@@ -451,6 +461,7 @@ class MusicPlayback:
         # await'ами `join`/воспроизведения, и без блокировки он снимал очередь или ведущего
         # группы посреди операции — `KeyError` → 500 жильцу (ревью 2026-11-24).
         async with self._group_lock:
+            self._tile_index = None
             current = {(self._entity(tile), tile["id"]): tile for tile in self._tiles() if self._entity(tile)}
             self.multiroom.reconcile({entity for entity, _ in current})
             for entity, (tile_id, profile) in list(self._profiles.items()):
@@ -475,6 +486,7 @@ class MusicPlayback:
             queue.close()
         self._players.clear()
         self._profiles.clear()
+        self._tile_index = None
         self.multiroom.clear()
         self._flow.close()
 

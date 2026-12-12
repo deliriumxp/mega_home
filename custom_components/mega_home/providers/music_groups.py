@@ -6,6 +6,7 @@ import asyncio
 
 from typing import TYPE_CHECKING, Any
 
+from ..core.const import DOMAIN, URL_PREFIX
 from ..core.ops import call
 from ..core.ops_base import OpError
 from ..core.topics import MEDIA_GROUPS
@@ -40,7 +41,6 @@ class MusicGroups:
                 continue
             live = [member for member in members if self._available(member)]
             if live:
-                groups[leader] = live
                 for entity in (leader, *live):
                     groups[entity] = [leader, *live]
         return groups
@@ -53,15 +53,18 @@ class MusicGroups:
         молча блокировал ранний возврат HA для односистемной группы (`existing is None` уже
         ложь) — «сонос+сонос» собирался нашим потоком вместо вендора (ревью 2026-11-24).
         """
+        changed = False
         for leader, members in list(self.groups.items()):
             if leader not in alive:
                 self.groups.pop(leader, None)
+                changed = True
                 for member in members:
                     self._vendor.pop(member, None)
                     self._served.pop(member, None)
                 continue
             live = [member for member in members if member in alive]
             if live != members:
+                changed = True
                 if live:
                     self.groups[leader] = live
                 else:
@@ -70,6 +73,8 @@ class MusicGroups:
                     if member not in alive:
                         self._vendor.pop(member, None)
                         self._served.pop(member, None)
+        if changed:
+            self.playback._home.topics.bump(MEDIA_GROUPS)
 
     def _available(self, entity: str) -> bool:
         tile = self.playback._tile_of(entity)
@@ -91,11 +96,15 @@ class MusicGroups:
             owner = self.owner(entity)
             if owner is not None:
                 return await self.transport(owner, name, by)
-            # Одиночный плеер нашего потока — та же группа из одной колонки. Пауза мимо дома
-            # останавливала только плеер, а поток шёл дальше: через секунды читателя снимали по
-            # переполнению, дорожка гасла, и «пуск» возобновлять было уже нечего.
-            if name != "stop" and self._streaming(tile, entity):
-                return await self.transport(entity, name, by)
+            leader = self.group_leader(entity) or entity
+            leader_tile = tile if leader == entity else self.playback._tile_of(leader)
+            # Одиночный плеер нашего потока (или ведущий вендорской группы на нём) — та же сессия.
+            # Пауза мимо дома останавливала только плеер, а поток шёл дальше: через секунды читателя
+            # снимали по переполнению, дорожка гасла, и «пуск» возобновлять было уже нечего.
+            if name != "stop" and leader_tile is not None and self._streaming(leader_tile, leader):
+                return await self.transport(leader, name, by)
+            if name in ("play", "play_pause") and self._dead_home_stream(leader):
+                raise OpError("Прежнее воспроизведение завершилось — выберите музыку или радиостанцию", 409)
             return None
         if name != "join":
             return None
@@ -106,6 +115,25 @@ class MusicGroups:
         session = self.playback._flow.current(tile["id"])
         queue = self.playback._players.get(entity)
         return session is not None and session.current is not None and queue is not None and queue.flow is session
+
+    def _dead_home_stream(self, entity: str) -> bool:
+        """На выходе остался адрес мёртвого потока или устаревшего трека дома (перезапуск дома, выход из группы)."""
+        state = self.playback._home.source.get(entity)
+        if state is None or state.state in ("playing", "buffering"):
+            return False
+        content = state.attributes.get("media_content_id")
+        if not isinstance(content, str) or not content:
+            return False
+        for marker in (f"{URL_PREFIX}/stream/", f"media-source://{DOMAIN}/track/"):
+            if marker in content:
+                token = content.split(marker, 1)[1].split("?", 1)[0].split("#", 1)[0].strip("/")
+                if not token:
+                    return True
+                found = self.playback.flow.find(token)
+                if found is not None:
+                    return found[0].current is None
+                return self.playback._links.track(token) is None
+        return False
 
     async def _join_group(self, tile: dict, leader: str, requested: list[str]) -> dict | None:
         owner = self.owner(leader)
@@ -121,6 +149,9 @@ class MusicGroups:
         target = list(dict.fromkeys([*(existing or native), *requested]))
         target = [member for member in target if member != leader]
         if existing is None and self._same_system(leader, target):
+            for member in target:
+                if self.contains(member):
+                    await self.leave(member)
             return None
         for member in target:
             member_tile = self.playback._tile_of(member)
@@ -159,6 +190,7 @@ class MusicGroups:
                 self.groups.pop(leader, None)
                 for member in confirmed:
                     self._vendor.pop(member, None)
+                    self._served.pop(member, None)
             self.playback._home.topics.bump(MEDIA_GROUPS)
         return {"accepted": True, "group": [leader, *self.groups.get(leader, [])]}
 
@@ -196,6 +228,18 @@ class MusicGroups:
 
     def owner(self, entity: str) -> str | None:
         return next((leader for leader, members in self.groups.items() if entity == leader or entity in members), None)
+
+    def group_leader(self, entity: str) -> str | None:
+        """Ведущий группы выхода: нашей смешанной или штатной вендорской HA."""
+        if (owner := self.owner(entity)) is not None:
+            return owner
+        state = self.playback._home.source.get(entity)
+        members = state.attributes.get("group_members") if state is not None else None
+        if isinstance(members, (list, tuple)) and len(members) > 1 and entity in members:
+            head = members[0]
+            if isinstance(head, str) and head and self.playback._tile_of(head) is not None:
+                return head
+        return None
 
     def contains(self, entity: str) -> bool:
         return self.owner(entity) is not None
@@ -247,6 +291,7 @@ class MusicGroups:
                 self.groups.pop(leader, None)
                 for member in members:
                     self._vendor.pop(member, None)
+                    self._served.pop(member, None)
             self.playback._home.topics.bump(MEDIA_GROUPS)
         return {"accepted": True}
 

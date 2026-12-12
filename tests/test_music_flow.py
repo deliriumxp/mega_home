@@ -1747,3 +1747,75 @@ def test_станции_группа_без_возврата_к_своему_и_
         assert service._players["media_player.a"].flow is None
 
     asyncio.run(run())
+
+
+def test_перенос_колонки_из_смешанной_группы_в_односистемную_снимает_её_с_нашей_группы(tmp_path):
+    """Перевод Sonos из смешанной группы (Echo + Sonos 2) к одиночному Sonos 1 сначала выводит его из нашей группы."""
+
+    async def run():
+        service, home, _catalog, _streams = setup(tmp_path)
+        sonos_1 = vendor_tile("media_player.sonos_1", "s1", "sync:sonos")
+        sonos_2 = vendor_tile("media_player.sonos_2", "s2", "sync:sonos")
+        home.data["tiles"] += [sonos_1, sonos_2]
+        source = home.source
+        source.states["media_player.sonos_1"] = PlainState("idle")
+        source.states["media_player.sonos_2"] = PlainState("idle")
+
+        await service.call(False, {"action": "play_queue", "player": "echo", "ids": ["1"], "index": 0})
+        await service.group_command(home.data["tiles"][0], "join", {"group_members": ["media_player.sonos_2"]}, None)
+        assert service.multiroom.contains("media_player.sonos_2")
+
+        delegated = await service.group_command(sonos_1, "join", {"group_members": ["media_player.sonos_2"]}, None)
+        assert delegated is None
+        assert not service.multiroom.contains("media_player.sonos_2")
+        assert "media_player.sonos_2" not in service.state_groups()
+        service.close()
+
+    asyncio.run(run())
+
+
+def test_пуск_мёртвого_потока_дома_отклоняется_с_409_а_живой_трек_идёт_в_ha(tmp_path):
+    """Пуск колонки со старым `/mega-home/stream/<токен>` после перезапуска дома даёт 409 вместо немого успеха HA."""
+
+    async def run():
+        service, home, _catalog, _streams = setup(tmp_path, flow=False)
+        station = station_tile("media_player.st")
+        sonos = vendor_tile("media_player.sonos", "s1", "sync:sonos")
+        home.data["tiles"] = [station, sonos]
+        source = home.source
+        source.states["media_player.st"] = PlainState(
+            "paused", {"media_content_id": "http://192.168.88.10:8123/mega-home/stream/dead_token"}
+        )
+        with pytest.raises(OpError) as err:
+            await service.group_command(station, "play_pause", {}, None)
+        assert err.value.status == 409
+
+        live_url = service._links.address("1", ".mp3")
+        source.states["media_player.sonos"] = PlainState("paused", {"media_content_id": live_url})
+        assert await service.group_command(sonos, "play", {}, None) is None
+        service.close()
+
+    asyncio.run(run())
+
+
+def test_ведомая_колонка_вендорской_группы_управляет_очередью_ведущего(tmp_path):
+    """В штатной группе HA (Sonos + Sonos) переходы и выбор трека с ведомой колонки идут в очередь ведущего."""
+
+    async def run():
+        service, home, _catalog, _streams = setup(tmp_path, flow=False)
+        lead = vendor_tile("media_player.sonos_1", "s1", "sync:sonos")
+        follow = vendor_tile("media_player.sonos_2", "s2", "sync:sonos")
+        home.data["tiles"] = [lead, follow]
+        members = ["media_player.sonos_1", "media_player.sonos_2"]
+        home.source.states["media_player.sonos_1"] = PlainState("playing", {"group_members": members})
+        home.source.states["media_player.sonos_2"] = PlainState("playing", {"group_members": members})
+
+        await service.call(False, {"action": "play_queue", "player": "s2", "ids": ["1", "2"], "index": 0})
+        assert "media_player.sonos_1" in service._players
+        assert "media_player.sonos_2" not in service._players
+        moved = await service.call(False, {"action": "queue_control", "player": "s2", "command": "next"})
+        assert moved == {"handled": True}
+        assert service._views()["s1"]["track"]["id"] == "2"
+        service.close()
+
+    asyncio.run(run())
