@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
-from mega_home.core.latest_frame import MAX_BYTES, LatestFrame, pump
+from mega_home.core.latest_frame import MAX_BYTES, LatestFrame, pump, read_jpeg
 
 JPEG_A = b"\xff\xd8" + b"A" * 50 + b"\xff\xd9"
 JPEG_B = b"\xff\xd8" + b"B" * 70 + b"\xff\xd9"
@@ -49,3 +49,29 @@ def test_труба_читается_до_конца() -> None:
     count, last = asyncio.run(scenario())
     # `on_frame` — знак прогресса читателя («есть свежий кадр»), а не счётчик кадров.
     assert count >= 1 and last == JPEG_B
+
+
+def test_read_jpeg_и_put() -> None:
+    import pytest
+
+    async def scenario() -> tuple[bytes, bytes, bool]:
+        reader = asyncio.StreamReader()
+        reader.feed_data(JPEG_A[:8])
+        reader.feed_data(JPEG_A[8:] + JPEG_B)
+        reader.feed_eof()
+        buf = bytearray()
+        first = await read_jpeg(reader, buf)
+        second = await read_jpeg(reader, buf)
+        ended = False
+        try:
+            await read_jpeg(reader, buf)
+        except asyncio.IncompleteReadError:
+            ended = True
+        return first, second, ended
+
+    first, second, ended = asyncio.run(scenario())
+    assert (first, second, ended) == (JPEG_A, JPEG_B, True)
+    frame = LatestFrame()
+    frame.put(JPEG_A)
+    shot = frame.jpeg()
+    assert shot is not None and shot[0] == JPEG_A and pytest.approx(shot[1], abs=5.0) == shot[1]

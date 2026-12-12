@@ -174,3 +174,63 @@ def test_обзор_подхватывает_готовый_на_старте_и
     sink.previews.drop_day(DAY)
     asyncio.run(overviews.step([sink]))
     assert ("cam", DAY) not in overviews._days  # noqa: SLF001
+
+
+def test_быстрая_проверка_whole_jpeg(tmp_path: Path) -> None:
+    valid = tmp_path / "ok.jpg"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x36", "-frames:v", "1", "-y", str(valid)], check=True)
+    raw = valid.read_bytes()
+    bad_tail = tmp_path / "tail.jpg"
+    bad_tail.write_bytes(raw[:-1])
+    bad_head = tmp_path / "head.jpg"
+    bad_head.write_bytes(b"xx" + raw[2:])
+    assert ov._whole_jpeg(valid) is True  # noqa: SLF001
+    assert ov._whole_jpeg(bad_tail) is False  # noqa: SLF001
+    assert ov._whole_jpeg(bad_head) is False  # noqa: SLF001
+    assert ov._whole_jpeg(tmp_path / "missing.jpg") is False  # noqa: SLF001
+
+
+def test_инкрементальная_доклейка_сохраняет_pts_с_пропуском_и_откатывается(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    start = epoch_of("20261020T000000")
+    assert start is not None
+    # Стартовые куски покрывают k=1 (00:15) и k=2 (00:30).
+    for minutes in (10, 30):
+        _piece(tmp_path, start + minutes * 60)
+    sink = _Sink(tmp_path)
+    sink.previews.load()
+    monkeypatch.setattr(ov, "PASS_FRAMES", 24)
+    overviews = ov.Overviews(_Env())
+    asyncio.run(overviews.step([sink]))
+    built = tmp_path / "cam" / DAY / PREVIEW_DIR / ov.OVERVIEW_FILE
+    assert _pts(built) == [0.0, 1.0]
+    assert overviews._days[("cam", DAY)].built_frames == (1, 2)  # noqa: SLF001
+
+    # Добавляем кусок с пропуском k=3 -> k=4 (01:00): должен доклеиться инкрементально через `-c copy`.
+    _piece(tmp_path, start + 60 * 60)
+    sink.previews.load()
+    full_calls: list[list[int]] = []
+    real_encode = ov.Overviews._encode_frames  # noqa: SLF001
+
+    async def spy_encode(self: ov.Overviews, binary: str, nice: str, s: Any, folder: Path, frames: list[int], listing: Path, out: Path) -> str | None:
+        full_calls.append(list(frames))
+        return await real_encode(self, binary, nice, s, folder, frames, listing, out)
+
+    monkeypatch.setattr(ov.Overviews, "_encode_frames", spy_encode)
+    asyncio.run(overviews.step([sink]))
+    assert full_calls == [[4]]
+    assert _pts(built) == [0.0, 1.0, 3.0]
+
+    # При сбое инкрементальной склейки (`_append_tail`) — откат на полную пересборку.
+    _piece(tmp_path, start + 75 * 60)
+    sink.previews.load()
+    full_calls.clear()
+
+    async def fail_append(*_args: Any) -> str:
+        return "concat copy failed"
+
+    monkeypatch.setattr(ov.Overviews, "_append_tail", fail_append)
+    asyncio.run(overviews.step([sink]))
+    assert full_calls == [[1, 2, 4, 5]]
+    assert _pts(built) == [0.0, 1.0, 3.0, 4.0]

@@ -34,6 +34,7 @@ from .latest_frame import LatestFrame, pump
 from .proc_runner import ProcessRunner, Refused
 from .recorder_preview import PreviewSink
 from .recorder_sink import RAM_DIR, RecordSink
+from .recorder_spec import cached_which
 from .video_reader import ReaderFds, ReaderSpec, reader_command, reader_plan
 from .video_spec import CameraPlan, record_spec
 
@@ -191,11 +192,12 @@ class CameraPipeline:
         await self._settle(spec)
         await self._restore()
         loop = asyncio.get_running_loop()
-        binary, nice = await self.rec.env.run(lambda: (shutil.which("ffmpeg"), shutil.which("nice")))
+        binary = await cached_which(self.rec.env, "ffmpeg")
         if not binary:
             raise RuntimeError("в системе нет ffmpeg")
+        nice = await cached_which(self.rec.env, "nice")
         person_r, person_w = os.pipe() if spec.person_width is not None else (None, None)
-        latest_r, latest_w = os.pipe() if spec.latest else (None, None)
+        latest_r, latest_w = os.pipe() if spec.latest and not (spec.share_latest and person_w is not None) else (None, None)
         argv = reader_command(binary, nice or "", spec, self.rec.preview, ReaderFds(person_w, latest_w))
         writers = tuple(fd for fd in (person_w, latest_w) if fd is not None)
         readers = [fd for fd in (person_r, latest_r) if fd is not None]
@@ -255,8 +257,24 @@ class CameraPipeline:
         self.rec.running(self.plan.id, SOURCE, True)
         tasks: list[Any] = [asyncio.ensure_future(self._frames(proc, run, spec.key))]
         if person_r is not None:
+            on_latest = None
+            if spec.share_latest:
+                last_at = 0.0
+
+                def _keep_latest(jpg: bytes) -> None:
+                    nonlocal last_at
+                    now = time.monotonic()
+                    self._mark(spec.key)
+                    if now - last_at >= 1.9 or self.frame.jpeg() is None:
+                        last_at = now
+                        self.frame.put(jpg)
+
+                on_latest = _keep_latest
             if watch is not None:
-                tasks.append(asyncio.ensure_future(motion._person_frames(loop, np, person_r, run.big)))  # noqa: SLF001
+                tasks.append(asyncio.ensure_future(motion._person_frames(loop, np, person_r, run.big, jpeg=spec.person_jpeg, on_frame=on_latest)))  # noqa: SLF001
+            elif spec.share_latest and spec.person_jpeg:
+                reader, transport = await _pipe_reader(loop, person_r)
+                tasks += [transport, asyncio.ensure_future(pump(reader, self.frame, lambda: self._mark(spec.key)))]
             else:
                 # Сеть «человек» не загрузилась — трубу всё равно читать: непрочитанная остановила бы ffmpeg.
                 reader, transport = await _pipe_reader(loop, person_r)

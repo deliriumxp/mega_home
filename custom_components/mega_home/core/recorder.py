@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -38,7 +39,7 @@ from .recorder_overview import Overviews
 from .recorder_preview import PreviewTune
 from .recorder_sink import MAX_MOTION_S, RAM_DIR, SEGMENT_LIST, SEGMENT_S, RecordSink  # noqa: F401
 # Годность хранилища — `recorder_spec.py`; здесь под прежними именами для службы и спек.
-from .recorder_spec import CameraSpec, storage_problem  # noqa: F401
+from .recorder_spec import CameraSpec, cached_which, storage_problem  # noqa: F401
 from .recorder_session import PlaybackSessions
 from .video_pipeline import CameraPipeline
 from .video_spec import video_section
@@ -96,6 +97,8 @@ class Recorder:
         # Обзор суток превью (`recorder_overview.py`): проход сторожа — фоном, не под замком записи, один за раз.
         self.overviews = Overviews(self.env)
         self._overview: asyncio.Future[None] | None = None
+        self._problem_ok: tuple[Any, ...] | None = None
+        self._problem_at = 0.0
 
     def sinks(self) -> list[RecordSink]:
         """Запись всех камер — делят память кэша (`RecordSink.guard_once`) и уборку."""
@@ -190,8 +193,27 @@ class Recorder:
     def problem(self) -> str:
         """Почему писать в хранилище нельзя сейчас; пусто — можно (в исполнителе: файловая система)."""
         if self.local and not self.limit:
+            self._problem_ok = None
             return "запись на системный диск — только с лимитом объёма"
-        return storage_problem(self.storage, self.env.path(), self.local, storage.MOUNT_POINT if self.mount else None)
+        mounted_at = storage.MOUNT_POINT if self.mount else None
+        try:
+            st_dev = os.stat(self.storage).st_dev
+            ref_dev = os.stat(self.env.path()).st_dev
+            ismount_ok = True if mounted_at is None else os.path.ismount(mounted_at)
+            key: tuple[Any, ...] | None = (
+                self.storage, self.env.path(), self.local, mounted_at, storage.mounted, st_dev, ref_dev, ismount_ok,
+            )
+        except OSError:
+            key = None
+        now = time.monotonic()
+        if key is not None and self._problem_ok == key and now - self._problem_at < 30.0:
+            return ""
+        res = storage_problem(self.storage, self.env.path(), self.local, mounted_at)
+        if not res and key is not None:
+            self._problem_ok, self._problem_at = key, now
+        else:
+            self._problem_ok = None
+        return res
 
     async def _supervise(self) -> None:
         """Сторож записи: раз в минуту — хранилище, камеры и уборка.
@@ -333,7 +355,7 @@ class Recorder:
     async def probe(self, path: Path) -> float:
         """Длительность куска по ffprobe — только у куска, который ffmpeg не закрыл в список
         (остановлен посреди); не прочитался — 0 (кусок битый)."""
-        binary = await self.env.run(shutil.which, "ffprobe")
+        binary = await cached_which(self.env, "ffprobe")
         if not binary:
             return float(SEGMENT_S)
         proc = await asyncio.create_subprocess_exec(

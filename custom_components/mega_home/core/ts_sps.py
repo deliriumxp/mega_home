@@ -38,22 +38,36 @@ class TsTrack:
         self.last_pts: float | None = None
 
     def scan(self, block: bytes) -> None:
-        for at in range(0, len(block) - PACKET + 1, PACKET):
-            if block[at] != SYNC:
+        whole = len(block) - len(block) % PACKET
+        if not whole or block[0] != SYNC:
+            return
+        if self.pid is None:
+            for at in range(0, whole, PACKET):
+                if block[at] != SYNC:
+                    return
+                if block[at + 1] & 0x40 and (block[at + 3] >> 4) & 0x1:
+                    pes = _pes_at(block, at, (block[at + 3] >> 4) & 0x3)
+                    if pes is not None and 0xE0 <= block[pes + 3] <= 0xEF:
+                        self.pid = ((block[at + 1] & 0x1F) << 8) | block[at + 2]
+                        break
+            if self.pid is None:
                 return
-            pid = ((block[at + 1] & 0x1F) << 8) | block[at + 2]
-            control = (block[at + 3] >> 4) & 0x3
-            if self.pid is None and block[at + 1] & 0x40 and control & 0x1:
-                pes = _pes_at(block, at, control)
-                if pes is not None and 0xE0 <= block[pes + 3] <= 0xEF:
-                    self.pid = pid
-            if pid != self.pid or not control & 0x1:
+        pid_hi, pid_lo = self.pid >> 8, self.pid & 0xFF
+        need_cc = True
+        for at in range(whole - PACKET, -1, -PACKET):
+            if block[at] != SYNC or block[at + 2] != pid_lo or (block[at + 1] & 0x1F) != pid_hi:
                 continue
-            self.cc = block[at + 3] & 0x0F
+            control = (block[at + 3] >> 4) & 0x3
+            if not control & 0x1:
+                continue
+            if need_cc:
+                self.cc = block[at + 3] & 0x0F
+                need_cc = False
             if block[at + 1] & 0x40:
                 pes = _pes_at(block, at, control)
                 if pes is not None and block[pes + 7] & 0x80 and pes + 14 <= at + PACKET:
                     self.last_pts = _pts(block[pes + 9 : pes + 14]) / PTS_HZ
+                    return
 
 
 def _pes_at(block: bytes, at: int, control: int) -> int | None:
@@ -112,31 +126,42 @@ class SpsFix:
             self._track.scan(block)
         if SUSPECT not in block:
             return block
-        buf = bytearray(block)
-        for at in range(0, whole, PACKET):
-            if buf[at] != SYNC:
+        buf: bytearray | None = None
+        checked, search = -1, 0
+        while (hit := block.find(SUSPECT, search)) >= 0:
+            at = (hit // PACKET) * PACKET
+            search = at + PACKET
+            if at == checked:
+                continue
+            checked = at
+            if block[at] != SYNC:
                 break
-            _patch(buf, at)
-        return bytes(buf)
+            for target in _patch_targets(block, at):
+                if buf is None:
+                    buf = bytearray(block)
+                buf[target] = SPS_REF3
+        return bytes(buf) if buf is not None else block
 
     def flush(self) -> bytes:
         out, self._rest = self._rest, b""
         return out
 
 
-def _patch(buf: bytearray, at: int) -> None:
-    """Первый пакет PES видео: заголовки NAL после заголовка PES."""
-    if not buf[at + 1] & 0x40:
-        return
-    control = (buf[at + 3] >> 4) & 0x3
+def _patch_targets(block: bytes, at: int) -> list[int]:
+    """Смещения `SPS_REF2` в первом пакете PES видео."""
+    if not block[at + 1] & 0x40:
+        return []
+    control = (block[at + 3] >> 4) & 0x3
     if not control & 0x1:
-        return
-    pos = at + 4 + (1 + buf[at + 4] if control & 0x2 else 0)
+        return []
+    pos = at + 4 + (1 + block[at + 4] if control & 0x2 else 0)
     end = at + PACKET
-    if pos + 9 > end or buf[pos : pos + 3] != START or not 0xE0 <= buf[pos + 3] <= 0xEF:
-        return
-    pos += 9 + buf[pos + 8]
-    while (found := buf.find(START, pos, end)) >= 0 and found + 3 < end:
+    if pos + 9 > end or block[pos : pos + 3] != START or not 0xE0 <= block[pos + 3] <= 0xEF:
+        return []
+    pos += 9 + block[pos + 8]
+    targets: list[int] = []
+    while (found := block.find(START, pos, end)) >= 0 and found + 3 < end:
         pos = found + 3
-        if buf[pos] == SPS_REF2:
-            buf[pos] = SPS_REF3
+        if block[pos] == SPS_REF2:
+            targets.append(pos)
+    return targets

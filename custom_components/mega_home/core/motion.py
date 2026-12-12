@@ -35,7 +35,7 @@ import time
 from collections import deque
 from typing import Any, Callable, NamedTuple
 
-from . import host_load, person
+from . import host_load, latest_frame, person
 from .const import LOGGER
 
 WIDTH, HEIGHT, CELL = 176, 96, 8
@@ -70,11 +70,15 @@ class Detector:
         # кадр обнуляется, и ни фон, ни живость изменений не видят.
         self.masked = masked_area(np, mask)
         self.background = np.zeros((HEIGHT, WIDTH), np.float32)
+        self._cur = np.empty((HEIGHT, WIDTH), np.float32)
+        self._prev_f = np.empty((HEIGHT, WIDTH), np.float32)
+        self._diff = np.empty((HEIGHT, WIDTH), np.float32)
+        self._prev_raw: Any = None
+        self._has_prev = False
         self.contrast = np.zeros((50, 2), np.float32)
         self.contrast_at = -1
         self.calibrating = True
         self.moving_frames = 0
-        self.previous: Any = None
         self.lively: deque[Any] = deque(maxlen=LIVELY_OF)
         # Рамка живого движения последнего кадра (пиксели кадра 176×96); None — движения нет. Из неё
         # вырезается кусок для сети «человек» (`person.py`).
@@ -92,11 +96,12 @@ class Detector:
         вторым кадром движения."""
         np = self.np
         pixels = np.frombuffer(raw, np.uint8).reshape(HEIGHT, WIDTH)
-        if self.previous is not None and np.array_equal(pixels, self.previous[1]):
+        if self._prev_raw is not None and np.array_equal(pixels, self._prev_raw):
             return None
         counts = np.cumsum(np.bincount(pixels[::2, ::2].ravel(), minlength=256))
         low, high = np.searchsorted(counts, counts[-1] * 0.04), np.searchsorted(counts, counts[-1] * 0.96)
-        frame = pixels.astype(np.float32)
+        frame = self._cur
+        np.copyto(frame, pixels)
         if low < high:
             if self.contrast_at < 0:
                 self.contrast[:] = (low, high)
@@ -109,15 +114,27 @@ class Detector:
                 frame *= 255.0 / (ceiling - floor)
         if self.masked is not None:
             frame[self.masked] = 0
-        changed =np.abs(frame - self.background) > self.threshold
+        np.subtract(frame, self.background, out=self._diff)
+        np.abs(self._diff, out=self._diff)
+        changed = self._diff > self.threshold
         dilated = _grow(changed, np.bitwise_or)
         found = self._windows(_grow(dilated, np.bitwise_and))
         spots = int(np.count_nonzero(found))
         share = np.count_nonzero(dilated) / dilated.size
-        if self.previous is not None:
-            self.lively.append(self._windows(np.abs(frame - self.previous[0]) > self.threshold))
-        self.previous = (frame, pixels)
-        live = found & (sum(self.lively) >= LIVELY_NEED) if len(self.lively) == LIVELY_OF else None
+        if self._has_prev:
+            np.subtract(frame, self._prev_f, out=self._diff)
+            np.abs(self._diff, out=self._diff)
+            self.lively.append(self._windows(self._diff > self.threshold))
+        self._prev_raw = pixels
+        self._cur, self._prev_f = self._prev_f, self._cur
+        self._has_prev = True
+        if len(self.lively) == LIVELY_OF:
+            lively_sum = self.lively[0].astype(np.uint8)
+            for item in list(self.lively)[1:]:
+                lively_sum += item
+            live = found & (lively_sum >= LIVELY_NEED)
+        else:
+            live = None
         self.box = _live_box(np, live) if live is not None else None
         alive = self.box is not None
         if share < 0.05 and spots <= 4:
@@ -129,7 +146,9 @@ class Detector:
         # оставленная машина за полминуту становится фоном, а идущий человек — нет.
         self.moving_frames = self.moving_frames + 1 if spots else 0
         if not spots or self.moving_frames >= 10:
-            self.background += (frame - self.background) * rate
+            np.subtract(self._prev_f, self.background, out=self._diff)
+            self._diff *= rate
+            self.background += self._diff
         if self.calibrating:
             self.box = None
         return 0.0 if self.calibrating or not alive else float(share)
@@ -324,15 +343,30 @@ async def _person_setup(loop: asyncio.AbstractEventLoop, np: Any, spec: dict[str
     return watch, model, tune
 
 
-async def _person_frames(loop: asyncio.AbstractEventLoop, np: Any, fd: int, big: deque[tuple[int, Any]]) -> None:
+async def _person_frames(
+    loop: asyncio.AbstractEventLoop,
+    np: Any,
+    fd: int,
+    big: deque[tuple[int, Any]],
+    *,
+    jpeg: bool = False,
+    on_frame: Callable[[bytes], None] | None = None,
+) -> None:
     """Кадры для выреза из второй трубы ffmpeg с их номерами. ⚠ Читать ВСЕГДА: кадр крупнее буфера трубы,
     и непрочитанная труба остановила бы ffmpeg, а с ним и движение."""
     reader = asyncio.StreamReader(limit=2**24)
     transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), os.fdopen(fd, "rb", 0))
+    buf = bytearray()
     try:
         number = 0
         while True:
-            big.append((number, await person.read_bmp(np, reader)))
+            if jpeg:
+                frame: Any = await latest_frame.read_jpeg(reader, buf)
+                if on_frame is not None:
+                    on_frame(frame)
+            else:
+                frame = await person.read_bmp(np, reader)
+            big.append((number, frame))
             number += 1
     except (asyncio.IncompleteReadError, ValueError):
         return
@@ -347,6 +381,8 @@ def _person_pairs(big: deque[tuple[int, Any]], boxes: deque[tuple[int, Any]], ra
     крупный разом, проба 2026-10-24), а идущий человек за секунду уходит на сотню пикселей — вырез из
     кадра другого момента мимо (0,13 вместо 0,9). Оба выхода режет `fps` от первого кадра: крупный № j —
     тот же момент, что маленький № j·ratio."""
+    if not big or big[0][0] * ratio > index:
+        return []
     known = dict(boxes)
     out = []
     while big and big[0][0] * ratio <= index:
@@ -365,13 +401,18 @@ def _scaled(frame: Any, box: tuple[int, int, int, int]) -> tuple[float, float, f
 def _person_score(np: Any, model: Any, frame: Any, box: tuple[int, int, int, int], margin: float) -> tuple[float, float]:
     """Уверенность сети и время потока (в исполнителе)."""
     began = time.thread_time()
-    value = person.score(np, model, frame, _scaled(frame, box), margin)
+    if isinstance(frame, (bytes, bytearray)):
+        value = person.score(np, model, frame, box, margin, scale_from=(WIDTH, HEIGHT))
+    else:
+        value = person.score(np, model, frame, _scaled(frame, box), margin)
     return value, time.thread_time() - began
 
 
 def _person_shot(frame: Any, box: tuple[int, int, int, int], tune: PersonTune) -> bytes | None:
     """JPEG снимка события (в исполнителе); не вышло — None, событие уходит без своего снимка."""
     try:
+        if isinstance(frame, (bytes, bytearray)):
+            return person.shot(frame, box, tune.margin, tune.shot, scale_from=(WIDTH, HEIGHT))
         return person.shot(frame, _scaled(frame, box), tune.margin, tune.shot)
     except (OSError, ValueError) as err:
         LOGGER.warning("Снимок «человек» не сжался: %s", err)

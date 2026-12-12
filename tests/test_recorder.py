@@ -1031,3 +1031,99 @@ def test_последний_кадр_камеры(tmp_path: Path) -> None:
     assert (before, status, body) == (404, 200, b"\xff\xd8jpeg\xff\xd9")
     assert cache == "private, max-age=2"
     assert stale == 404
+
+
+def test_spans_совпадает_со_склейкой_between(tmp_path: Path) -> None:
+    """`SegmentIndex.spans()` даёт тот же результат, что обход `between()`, не создавая `Path`."""
+    base = rec.epoch_of("20261023T235930")
+    assert base is not None
+    index = SegmentIndex(tmp_path / "cam")
+    for offset, dur in ((0, 10.0), (10, 10.0), (20, 11.0), (45, 10.0), (80, 10.0)):
+        index.add(base + offset, dur, 100)
+    found = index.between(base + 5, base + 90)
+    expected: list[list[int]] = []
+    for b, n, _p in found:
+        if expected and b * 1000 - expected[-1][1] <= 1500:
+            expected[-1][1] = max(expected[-1][1], int((b + n) * 1000))
+        else:
+            expected.append([int(b * 1000), int((b + n) * 1000)])
+    assert index.spans(base + 5, base + 90, 1.5) == expected
+
+
+def test_atomic_move_и_перенос_через_разные_фс(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno
+    from mega_home.core import recorder_index
+
+    src, dst = tmp_path / "a.mkv", tmp_path / "dir" / "b.mkv"
+    dst.parent.mkdir(parents=True)
+    src.write_bytes(b"same-fs")
+    recorder_index.atomic_move(src, dst)
+    assert not src.exists() and dst.read_bytes() == b"same-fs"
+
+    src2, dst2 = tmp_path / "c.mkv", tmp_path / "dir" / "d.mkv"
+    src2.write_bytes(b"cross-fs")
+    real_replace = recorder_index.os.replace
+    calls = 0
+
+    def flaky_replace(a: Any, b: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        real_replace(a, b)
+
+    monkeypatch.setattr(recorder_index.os, "replace", flaky_replace)
+    recorder_index.atomic_move(src2, dst2)
+    assert not src2.exists() and dst2.read_bytes() == b"cross-fs"
+    assert not list(dst2.parent.glob(".*.tmp"))
+
+
+def test_collect_пропускает_обход_кэша_без_новых_строк(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = Path(tempfile.mkdtemp(prefix="rec-skip-"))
+    camera = _camera(folder, motion_mode=False)
+    camera.rec.local, camera.rec.limit = True, 1024**3
+    camera.cache.mkdir(parents=True)
+    scans = 0
+    real_scan = camera._scan_cache  # noqa: SLF001
+
+    def counted() -> list:
+        nonlocal scans
+        scans += 1
+        return real_scan()
+
+    monkeypatch.setattr(camera, "_scan_cache", counted)
+    asyncio.run(camera.collect())
+    assert scans == 0
+    piece = camera.cache / "20261023T120000.mkv"
+    piece.write_bytes(b"x")
+    (camera.cache / rec.SEGMENT_LIST).write_text(f"{piece},0.0,10.0\n")
+    asyncio.run(camera.collect())
+    assert scans == 1 and camera.saved == 1
+
+
+def test_кэш_закрытых_суток_и_очистка_временных_списков(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mega_home.core import activity, recorder_index
+
+    day = tmp_path / "cam" / "2020-01-01"
+    recorder_damage.append(day, 1577836800.0, 1577836810.0)
+    activity.append(day, [(1577836800, 0.5)])
+    assert recorder_damage.read([day], 0, 2e9) == [[1577836800000, 1577836810000]]
+    assert activity.read(day, 0, 2e9) == [(1577836800, 0.5)]
+    # Повторное чтение закрытых суток берётся из кэша даже при промахе чтения с диска.
+    monkeypatch.setattr(Path, "read_text", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("ожидался кэш суток")))
+    assert recorder_damage.read([day], 0, 2e9) == [[1577836800000, 1577836810000]]
+    assert activity.read(day, 0, 2e9) == [(1577836800, 0.5)]
+    monkeypatch.undo()
+    recorder_index.invalidate_day(day)
+    # Чистка PLAY_DIR внутри clean(): старый ffconcat уходит, свежий остаётся.
+    play_dir = tmp_path / "play_tmp"
+    play_dir.mkdir()
+    old_pl, fresh_pl = play_dir / "old.ffconcat", play_dir / "fresh.ffconcat"
+    old_pl.write_text("x")
+    fresh_pl.write_text("y")
+    now = rec.epoch_of("20261023T120000") or 0.0
+    os.utime(old_pl, (now - 7 * 3600, now - 7 * 3600))
+    os.utime(fresh_pl, (now - 60, now - 60))
+    monkeypatch.setattr(recorder_index, "PLAY_DIR", play_dir)
+    rec.clean(tmp_path, [], now)
+    assert not old_pl.exists() and fresh_pl.exists()

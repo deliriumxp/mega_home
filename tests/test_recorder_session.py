@@ -843,3 +843,78 @@ def test_параллельные_перемотки_сериализованы_
     asyncio.run(scenario())
     # Второй _plan не начинается, пока первый seek не завершил сборку под замком.
     assert order == ["start", "end", "start", "end"]
+
+
+def test_быстрая_серия_перемоток_берёт_последнюю(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`latest-wins`: пока идёт первый `_plan`, средняя перемотка не планирует список вовсе, первая не стартует ffmpeg, играет последняя."""
+    world = _World(tmp_path, monkeypatch)
+    planned: list[float] = []
+    in_plan, gate = asyncio.Event(), asyncio.Event()
+
+    async def slow_keyframe(_rec: Any, _path: Path, offset: float) -> float:
+        planned.append(offset)
+        if len(planned) == 1:
+            in_plan.set()
+            await gate.wait()
+        return offset
+
+    async def scenario() -> tuple[list[float], int, str]:
+        sid, _stream, _start = await world.sessions.open("onvif-aa", BASE + 25)
+        client, response = await _serve(world, sid)
+        try:
+            await _until(lambda: world.procs)
+            world.procs[0].stdout.feed_data(b"A" * 188)
+            await response.content.readexactly(188)
+            world.sessions.keyframe = slow_keyframe
+            t1 = asyncio.ensure_future(world.sessions.seek(sid, BASE + 45))
+            await in_plan.wait()
+            t2 = asyncio.ensure_future(world.sessions.seek(sid, BASE + 125))
+            t3 = asyncio.ensure_future(world.sessions.seek(sid, BASE + 205))
+            await asyncio.sleep(0.01)
+            gate.set()
+            await _until(lambda: len(world.procs) == 2)
+            world.procs[1].stdout.feed_data(b"Z" * 188)
+            await asyncio.gather(t1, t2, t3)
+            return list(planned), len(world.procs), Path(_value(world.procs[1].argv, "-i")).read_text()
+        finally:
+            await world.sessions.close_all()
+            await client.close()
+
+    seen_plans, proc_count, final_list = asyncio.run(asyncio.wait_for(scenario(), 10))
+    assert len(seen_plans) == 2 and proc_count == 2
+    sink = world.recorder.sink("onvif-aa")
+    assert sink is not None
+    expected_seg = sink.index.root / rec.day_of(BASE + 200) / segment_name(BASE + 200, 10000)
+    assert final_list.splitlines()[1] == f"file '{expected_seg}'"
+
+
+def test_пауза_отменяет_ждущую_перемотку(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    world = _World(tmp_path, monkeypatch)
+    in_plan, gate = asyncio.Event(), asyncio.Event()
+
+    async def slow_keyframe(_rec: Any, _path: Path, offset: float) -> float:
+        in_plan.set()
+        await gate.wait()
+        return offset
+
+    async def scenario() -> tuple[int, bool]:
+        sid, _stream, _start = await world.sessions.open("onvif-aa", BASE + 25)
+        client, response = await _serve(world, sid)
+        try:
+            await _until(lambda: world.procs)
+            world.procs[0].stdout.feed_data(b"A" * 188)
+            await response.content.readexactly(188)
+            world.sessions.keyframe = slow_keyframe
+            seeking = asyncio.ensure_future(world.sessions.seek(sid, BASE + 125))
+            await in_plan.wait()
+            pausing = asyncio.ensure_future(world.sessions.pause(sid))
+            await asyncio.sleep(0.01)
+            gate.set()
+            await asyncio.gather(seeking, pausing)
+            return len(world.procs), world.sessions.sessions[sid].paused
+        finally:
+            await world.sessions.close_all()
+            await client.close()
+
+    count, paused = asyncio.run(asyncio.wait_for(scenario(), 10))
+    assert count == 1 and paused is True

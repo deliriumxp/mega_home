@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import io
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,11 @@ _BMP_HEAD = 14
 _cache: dict[str, Any] = {}
 
 
+def has_pillow() -> bool:
+    """Доступен ли Pillow для ленивого декода JPEG в исполнителе."""
+    return importlib.util.find_spec("PIL") is not None
+
+
 def load(np: Any, path: Path = MODEL) -> dict[str, Any]:
     """Слои сети из `.npz` — один раз на процесс (в исполнителе)."""
     key = str(path)
@@ -35,12 +41,18 @@ def load(np: Any, path: Path = MODEL) -> dict[str, Any]:
         with np.load(path) as data:
             layers = []
             for i, kind in enumerate(data["kinds"]):
-                layers.append({
-                    "kind": str(kind), "stride": int(data["strides"][i]), "same": bool(data["same"][i]),
-                    "act": int(data["acts"][i]),
-                    "w": data[f"w{i}"].astype(np.float32) if f"w{i}" in data else None,
+                kname = str(kind)
+                w = data[f"w{i}"].astype(np.float32) if f"w{i}" in data else None
+                layer: dict[str, Any] = {
+                    "kind": kname, "stride": int(data["strides"][i]), "same": bool(data["same"][i]),
+                    "act": int(data["acts"][i]), "w": w,
                     "b": data[f"b{i}"].astype(np.float32) if f"b{i}" in data else None,
-                })
+                }
+                if w is not None and kname == "conv":
+                    layer["wt"] = np.ascontiguousarray(w.reshape(w.shape[0], -1).T)
+                elif w is not None and kname == "dw":
+                    layer["dw_w"] = np.ascontiguousarray(w[0])
+                layers.append(layer)
             _cache[key] = {"layers": layers, "size": int(data["size"]), "person": int(data["person"])}
     return _cache[key]
 
@@ -54,17 +66,30 @@ def _pad_same(np: Any, x: Any, k: int, s: int) -> Any:
 
 def forward(np: Any, layers: list[dict[str, Any]], x: Any) -> Any:
     """Прямой проход, раскладка NHWC без N (как у TFLite)."""
+    x = np.array(x, dtype=np.float32, copy=True)
     for layer in layers:
         kind, w = layer["kind"], layer["w"]
-        if kind in ("conv", "dw"):
+        if kind == "conv":
+            k, s = w.shape[1], layer["stride"]
+            wt = layer.get("wt")
+            if wt is None:
+                wt = np.ascontiguousarray(w.reshape(w.shape[0], -1).T)
+            if k == 1 and s == 1:
+                x = x @ wt
+            else:
+                src = _pad_same(np, x, k, s) if layer["same"] else x
+                win = np.lib.stride_tricks.sliding_window_view(src, (k, k), axis=(0, 1))[::s, ::s]
+                x = (win.transpose(0, 1, 3, 4, 2).reshape(win.shape[0] * win.shape[1], -1) @ wt).reshape(win.shape[0], win.shape[1], -1)
+        elif kind == "dw":
             k, s = w.shape[1], layer["stride"]
             src = _pad_same(np, x, k, s) if layer["same"] else x
-            win = np.lib.stride_tricks.sliding_window_view(src, (k, k), axis=(0, 1))[::s, ::s]
-            if kind == "conv":
-                rows, cols = win.shape[:2]
-                x = (win.transpose(0, 1, 3, 4, 2).reshape(rows * cols, -1) @ w.reshape(w.shape[0], -1).T).reshape(rows, cols, -1)
-            else:
-                x = np.einsum("hwcij,ijc->hwc", win, w[0], optimize=True)
+            oh, ow = (src.shape[0] - k) // s + 1, (src.shape[1] - k) // s + 1
+            dw = layer["dw_w"] if "dw_w" in layer else np.ascontiguousarray(w[0])
+            out = np.zeros((oh, ow, src.shape[2]), dtype=np.float32)
+            for dy in range(k):
+                for dx in range(k):
+                    out += src[dy : dy + oh * s : s, dx : dx + ow * s : s] * dw[dy, dx]
+            x = out
         elif kind == "pool":
             x = x.mean(axis=(0, 1), keepdims=True)
         elif kind == "fc":
@@ -73,12 +98,11 @@ def forward(np: Any, layers: list[dict[str, Any]], x: Any) -> Any:
             e = np.exp(x - x.max())
             x = e / e.sum()
         if layer["b"] is not None:
-            x = x + layer["b"]
+            x += layer["b"]
         if layer["act"] == 2:
-            x = np.clip(x, 0, 6)
+            np.clip(x, 0.0, 6.0, out=x)
         elif layer["act"] == 1:
-            x = np.maximum(x, 0)
-        x = np.ascontiguousarray(x, dtype=np.float32)
+            np.maximum(x, 0.0, out=x)
     return x
 
 
@@ -102,19 +126,42 @@ def wide(box: tuple[int, int, int, int], width: int, height: int, aspect: float 
     return int(left), int(top), int(left + w), int(top + h)
 
 
-def shot(frame: Any, box: tuple[float, float, float, float], margin: float, width: int, quality: int = 80) -> bytes | None:
+def _scale_box(box: tuple[float, float, float, float], w_px: int, h_px: int, scale_from: tuple[int, int] | None) -> tuple[float, float, float, float]:
+    return box if scale_from is None else (box[0] * w_px / scale_from[0], box[1] * h_px / scale_from[1], box[2] * w_px / scale_from[0], box[3] * h_px / scale_from[1])
+
+
+def _prep_image(frame: Any, box: tuple[float, float, float, float], scale_from: tuple[int, int] | None) -> tuple[Any, int, int, tuple[float, float, float, float]]:
+    if isinstance(frame, (bytes, bytearray)):
+        from PIL import Image  # noqa: PLC0415
+
+        with Image.open(io.BytesIO(frame)) as opened:
+            rgb = opened.convert("RGB")
+        return rgb, rgb.width, rgb.height, _scale_box(box, rgb.width, rgb.height, scale_from)
+    h, w = frame.shape[:2]
+    return frame, w, h, _scale_box(box, w, h, scale_from)
+
+
+def decode_jpeg(np: Any, raw: bytes) -> Any:
+    """Декодировать JPEG в HxWx3 RGB uint8 (в исполнителе)."""
+    return np.asarray(_prep_image(raw, (0.0, 0.0, 0.0, 0.0), None)[0], dtype=np.uint8)
+
+
+def shot(
+    frame: Any, box: tuple[float, float, float, float], margin: float, width: int, quality: int = 80,
+    scale_from: tuple[int, int] | None = None,
+) -> bytes | None:
     """JPEG крупного участка, где сеть увидела человека (в исполнителе); Pillow нет — None, и к событию
     приложится снимок камеры правилом вложения."""
     try:
         from PIL import Image  # noqa: PLC0415 — Pillow есть у HA, ядру без HA не обещан
     except ImportError:
         return None
-    height_px, width_px = frame.shape[:2]
-    left, top, right, bottom = wide(square(box, width_px, height_px, margin), width_px, height_px)
+    src, w_px, h_px, scaled = _prep_image(frame, box, scale_from)
+    left, top, right, bottom = wide(square(scaled, w_px, h_px, margin), w_px, h_px)
     if right - left < 2 or bottom - top < 2:
         return None
     # Копия — непрерывная: кадр из BMP перевёрнут видом (`read_bmp`).
-    image = Image.fromarray(frame[top:bottom, left:right].copy())
+    image = src.crop((left, top, right, bottom)) if isinstance(frame, (bytes, bytearray)) else Image.fromarray(src[top:bottom, left:right].copy())
     if image.width > width:
         image = image.resize((width, round(width * image.height / image.width)), Image.Resampling.BILINEAR)
     out = io.BytesIO()
@@ -125,25 +172,32 @@ def shot(frame: Any, box: tuple[float, float, float, float], margin: float, widt
 def resize(np: Any, image: Any, size: int) -> Any:
     """Билинейное уменьшение HxWx3 до size×size (без Pillow: ядру он не гарантирован)."""
     h, w = image.shape[:2]
-    ys = np.clip((np.arange(size) + 0.5) * h / size - 0.5, 0, h - 1)
-    xs = np.clip((np.arange(size) + 0.5) * w / size - 0.5, 0, w - 1)
+    ys = np.clip((np.arange(size, dtype=np.float32) + 0.5) * h / size - 0.5, 0, h - 1)
+    xs = np.clip((np.arange(size, dtype=np.float32) + 0.5) * w / size - 0.5, 0, w - 1)
     y0, x0 = ys.astype(int), xs.astype(int)
     y1, x1 = np.minimum(y0 + 1, h - 1), np.minimum(x0 + 1, w - 1)
     fy, fx = (ys - y0)[:, None, None], (xs - x0)[None, :, None]
-    img = image.astype(np.float32)
-    top = img[y0][:, x0] * (1 - fx) + img[y0][:, x1] * fx
-    bottom = img[y1][:, x0] * (1 - fx) + img[y1][:, x1] * fx
-    return top * (1 - fy) + bottom * fy
+    r0, r1 = image[y0].astype(np.float32), image[y1].astype(np.float32)
+    return (r0[:, x0] * (1.0 - fx) + r0[:, x1] * fx) * (1.0 - fy) + (r1[:, x0] * (1.0 - fx) + r1[:, x1] * fx) * fy
 
 
-def score(np: Any, model: dict[str, Any], frame: Any, box: tuple[float, float, float, float], margin: float = MARGIN) -> float:
-    """Уверенность «человек» в квадрате вокруг `box` (пиксели кадра `frame`, HxWx3 RGB)."""
-    height, width = frame.shape[:2]
-    left, top, right, bottom = square(box, width, height, margin)
+def score(
+    np: Any, model: dict[str, Any], frame: Any, box: tuple[float, float, float, float], margin: float = MARGIN,
+    scale_from: tuple[int, int] | None = None,
+) -> float:
+    """Уверенность «человек» в квадрате вокруг `box` (пиксели кадра `frame`, HxWx3 RGB или JPEG-байты)."""
+    src, w_px, h_px, scaled = _prep_image(frame, box, scale_from)
+    left, top, right, bottom = square(scaled, w_px, h_px, margin)
     if right - left < 2 or bottom - top < 2:
         return 0.0
-    crop = resize(np, frame[top:bottom, left:right], model["size"]) / 255.0
-    return float(forward(np, model["layers"], crop.astype(np.float32))[model["person"]])
+    if isinstance(frame, (bytes, bytearray)):
+        from PIL import Image  # noqa: PLC0415
+
+        resized = src.crop((left, top, right, bottom)).resize((model["size"], model["size"]), Image.Resampling.BILINEAR)
+        crop = np.asarray(resized, dtype=np.float32) * (1.0 / 255.0)
+    else:
+        crop = resize(np, src[top:bottom, left:right], model["size"]) * (1.0 / 255.0)
+    return float(forward(np, model["layers"], crop)[model["person"]])
 
 
 async def read_bmp(np: Any, reader: asyncio.StreamReader) -> Any:

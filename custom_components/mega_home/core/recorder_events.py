@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .recorder_index import day_of
+from .recorder_index import closed_day_get, closed_day_put, day_of, invalidate_day
 
 FILE = "events.jsonl"
 FRAMES = "events"
@@ -104,6 +104,7 @@ class EventMarks:
 def write(items: list[tuple[Path, dict[str, Any], bytes | None]]) -> None:
     """Дописать строки меток и их кадры (исполнитель). Строка — с признаком кадра на диске."""
     for day, row, picture in items:
+        invalidate_day(day, "events")
         frame = day / FRAMES / f"{row['id']}.jpg"
         if picture is not None:
             frame.parent.mkdir(parents=True, exist_ok=True)
@@ -117,18 +118,29 @@ def read(root: Path, start: float, stop: float, labels: set[str] | None = None) 
     """Записанные метки с началом в `[start, stop)` (секунды), новые первыми; `labels` — только с одним из ярлыков."""
     days = sorted({day_of(start), day_of(stop)} | {day_of(at) for at in range(int(start), int(stop), 86400)})
     rows: dict[str, dict[str, Any]] = {}
+    start_ms, stop_ms = start * 1000, stop * 1000
     for day in days:
-        try:
-            lines = (root / day / FILE).read_text(encoding="utf-8").splitlines()
-        except OSError:
-            continue
-        for line in lines:
+        day_dir = root / day
+        parsed = closed_day_get("events", day_dir)
+        if parsed is None:
             try:
-                row = json.loads(line)
-            except ValueError:
+                lines = (day_dir / FILE).read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeDecodeError):
                 continue
-            if isinstance(row, dict) and start * 1000 <= int(row.get("start") or 0) < stop * 1000 and (not labels or labels & set(row.get("labels") or [])):
-                rows[str(row.get("id"))] = row
+            parsed = {}
+            for line in lines:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    row_start = int(row.get("start") or 0)
+                    row_labels = frozenset(row.get("labels") or ())
+                    parsed[str(row.get("id"))] = (row_start, row, row_labels)
+            closed_day_put("events", day_dir, parsed)
+        for key, (row_start, row, row_labels) in parsed.items():
+            if start_ms <= row_start < stop_ms and (not labels or bool(labels & row_labels)):
+                rows[key] = row
     return sorted(rows.values(), key=lambda row: -int(row["start"]))
 
 

@@ -582,6 +582,12 @@ def test_размер_ядра_не_растёт_прикладной_логик
     ⚠ 13 008 → 12 637 (0.6.81): убрано легаси записи и просмотра до 0.6.0 (`go2rtc_guard.py`, `recorder` раздел
     с `_Camera`/`PreviewWriter`, `/playlist`, источник `motion` слушателя, словарь модульных корзин `activity.py`),
     пробы кусков сведены в один прогон с LRU-кэшем и замками сессии/индекса. Замер — 12 597; планка — замер плюс 40.
+    ⚠ 12 637 → 13 306 (0.6.82), п. 2 закрытого списка — оптимизация конвейеров записи и чтения видео:
+    быстрый разбор заголовков MKV без ffprobe (`mkv_probe.py`, ~155), `SegmentIndex.spans`/пакетная уборка/атомарный
+    перенос/кэш закрытых суток (`recorder_index.py` и др.), кэш `problem()` и пропуск лишнего `scandir`, инкрементальный
+    `-c copy` обзора (`recorder_overview.py`), каскад декодера с общим MJPEG (`video_reader.py`, `latest_frame.py`, `motion.py`,
+    `person.py` без `einsum`), обратный скан `TsTrack`/нулевое копирование `ts_sps.py`, `FileResponse` и `latest-wins`
+    перемотки сессий. Замер — 13 266; планка — замер плюс 40.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 12637
+    assert total <= 13306

@@ -19,6 +19,7 @@ from pathlib import Path
 
 from .go2rtc_embed import RTSP_PORT
 from .motion import HEIGHT, PERSON_WIDTH, WIDTH
+from .person import has_pillow
 from .recorder_preview import PREVIEW_DIR, PreviewTune, preview_output_args
 from .video_spec import CameraPlan
 
@@ -48,6 +49,8 @@ class ReaderSpec:
     # Аргументы входа и звук записи — данными потока (`video_spec.StreamPlan`).
     input: tuple[str, ...] = ()
     audio: bool = True
+    person_jpeg: bool = True
+    share_latest: bool = False
 
 
 @dataclass(frozen=True)
@@ -86,23 +89,84 @@ def reader_plan(camera: CameraPlan, cache: Path, record_on: bool, preview_root: 
     person = params.get("person") if params else None
     fps = _bounded(params.get("fps", 5), 5.0, 1.0, 10.0) if params is not None else None
     every = _bounded(person.get("every", 1.0), 1.0, 0.2, 10.0) if isinstance(person, dict) else 1.0
+    person_width = (
+        int(_bounded(person.get("width", PERSON_WIDTH), PERSON_WIDTH, 320, 1920)) // 2 * 2
+        if isinstance(person, dict)
+        else None
+    )
+    ratio = max(round((fps or 1.0) * every), 1)
+    p_jpeg = has_pillow() if person_width is not None else False
+    big_fps = (fps / ratio) if (fps is not None and person_width is not None) else 0.0
     out.append(
         ReaderSpec(
             key=decoder,
             stream=camera.streams[decoder].name,
             record_dir=None,
             detect_fps=fps,
-            person_width=int(_bounded(person.get("width", PERSON_WIDTH), PERSON_WIDTH, 320, 1920)) // 2 * 2
-            if isinstance(person, dict)
-            else None,
-            person_ratio=max(round((fps or 1.0) * every), 1),
+            person_width=person_width,
+            person_ratio=ratio,
             preview_dir=(preview_root or cache) / PREVIEW_DIR if record else None,
             latest=True,
             keyframes_only=params is None,
             input=camera.streams[decoder].input,
+            person_jpeg=p_jpeg,
+            share_latest=bool(person_width == LATEST_WIDTH and p_jpeg and big_fps >= LATEST_FPS),
         )
     )
     return out
+
+
+def _cascade_branches(
+    spec: ReaderSpec, tune: PreviewTune, fds: ReaderFds, full: bool,
+) -> tuple[list[tuple[str, str]], list[str], list[tuple[str, list[str]]]]:
+    nodes: list[tuple[str, str]] = []
+    extra: list[str] = []
+    maps: list[tuple[str, list[str]]] = []
+    if spec.detect_fps is not None:
+        small = f"fps={spec.detect_fps:g},format=gray,scale={WIDTH}:{HEIGHT}:flags=area,gblur=sigma=1:steps=1"
+        nodes.append(("det", f"{small}[det]"))
+        maps.append(("[det]", ["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]))
+    has_big = spec.detect_fps is not None and spec.person_width is not None and fds.person is not None
+    has_pv = spec.preview_dir is not None
+    has_lf = spec.latest and fds.latest is not None and not (spec.share_latest and has_big)
+    if has_big:
+        assert spec.detect_fps is not None and spec.person_width is not None and fds.person is not None
+        big_fps = spec.detect_fps / spec.person_ratio
+        big_out = (
+            ["-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "4", f"pipe:{fds.person}"]
+            if spec.person_jpeg
+            else ["-f", "image2pipe", "-c:v", "bmp", "-pix_fmt", "bgr24", f"pipe:{fds.person}"]
+        )
+        if spec.share_latest and has_pv:
+            assert spec.preview_dir is not None
+            nodes.append(("hi", f"fps={big_fps:g},scale={spec.person_width}:-2:flags=area,split=2[big][pv_in]"))
+            pv_rate = f"fps={PREVIEW_FPS:g}," if big_fps > PREVIEW_FPS else ""
+            extra.append(f"[pv_in]{pv_rate}scale=-2:{tune.height},format=yuv420p[pv]")
+            maps.append(("[big]", big_out))
+            maps.append(("[pv]", preview_output_args(tune, spec.preview_dir.parent)))
+            has_pv = False
+        else:
+            nodes.append(("big", f"fps={big_fps:g},scale={spec.person_width}:-2:flags=area[big]"))
+            maps.append(("[big]", big_out))
+    lf_out = ([] if full else ["-fps_mode", "passthrough"]) + [
+        "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5", f"pipe:{fds.latest}",
+    ] if has_lf else []
+    if has_lf and has_pv:
+        assert spec.preview_dir is not None
+        rate = f"fps={LATEST_FPS:g}," if full else ""
+        nodes.append(("hi", f"{rate}scale={LATEST_WIDTH}:-2,split=2[lf][pv_in]"))
+        extra.append(f"[pv_in]scale=-2:{tune.height},format=yuv420p[pv]")
+        maps += [("[lf]", lf_out), ("[pv]", preview_output_args(tune, spec.preview_dir.parent))]
+    elif has_lf:
+        rate = f"fps={LATEST_FPS:g}," if full else ""
+        nodes.append(("lf", f"{rate}scale={LATEST_WIDTH}:-2[lf]"))
+        maps.append(("[lf]", lf_out))
+    elif has_pv:
+        assert spec.preview_dir is not None
+        rate = f"fps={PREVIEW_FPS:g}," if full else ""
+        nodes.append(("pv", f"{rate}scale=-2:{tune.height},format=yuv420p[pv]"))
+        maps.append(("[pv]", preview_output_args(tune, spec.preview_dir.parent)))
+    return nodes, extra, maps
 
 
 def reader_command(binary: str, nice: str, spec: ReaderSpec, tune: PreviewTune, fds: ReaderFds) -> list[str]:
@@ -125,22 +189,15 @@ def reader_command(binary: str, nice: str, spec: ReaderSpec, tune: PreviewTune, 
         ]
     if not decode:
         return argv
-    branches: list[tuple[str, str, list[str]]] = []
-    if spec.detect_fps is not None:
-        small = f"fps={spec.detect_fps:g},scale={WIDTH}:{HEIGHT}:flags=area,format=gray,gblur=sigma=1:steps=1"
-        branches.append(("det", small, ["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]))
-        if spec.person_width is not None and fds.person is not None:
-            big = f"fps={spec.detect_fps / spec.person_ratio:g},scale={spec.person_width}:-2:flags=area"
-            branches.append(("big", big, ["-f", "image2pipe", "-c:v", "bmp", "-pix_fmt", "bgr24", f"pipe:{fds.person}"]))
-    if spec.preview_dir is not None:
-        rate = f"fps={PREVIEW_FPS:g}," if full else ""
-        branches.append(("pv", f"{rate}scale=-2:{tune.height},format=yuv420p", preview_output_args(tune, spec.preview_dir.parent)))
-    if spec.latest and fds.latest is not None:
-        lf = f"fps={LATEST_FPS:g},scale={LATEST_WIDTH}:-2"
-        branches.append(("lf", lf, ["-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5", f"pipe:{fds.latest}"]))
-    labels = "".join(f"[{name}_in]" for name, _f, _o in branches)
-    graph = [f"[0:v]split={len(branches)}{labels}"] + [f"[{name}_in]{chain}[{name}]" for name, chain, _o in branches]
+    nodes, extra, maps = _cascade_branches(spec, tune, fds, full)
+    if not maps:
+        return argv
+    if len(nodes) == 1:
+        graph = [f"[0:v]{nodes[0][1]}", *extra]
+    else:
+        labels = "".join(f"[{name}_in]" for name, _body in nodes)
+        graph = [f"[0:v]split={len(nodes)}{labels}", *(f"[{name}_in]{body}" for name, body in nodes), *extra]
     argv += ["-filter_complex", ";".join(graph)]
-    for name, _chain, output in branches:
-        argv += ["-map", f"[{name}]", *output]
+    for label, output in maps:
+        argv += ["-map", label, *output]
     return argv

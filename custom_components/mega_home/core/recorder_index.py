@@ -13,18 +13,23 @@
 
 from __future__ import annotations
 
+import errno
+import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 from array import array
 from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 SEGMENT_NAME = re.compile(r"^(\d{6})-(\d+)\.mkv$")
 _DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+PLAY_DIR = Path(tempfile.gettempdir()) / "mega_home_play"
 # Кусок длиннее этого не бывает (срок куска плюс группа кадров): докуда искать назад от начала окна.
 MAX_SEGMENT_S = 60.0
 # Меньше свободного — удаляются самые старые куски всех камер, не дожидаясь срока. У системного
@@ -62,14 +67,84 @@ def segment_name(begin: float, length_ms: int) -> str:
     return f"{time.strftime('%H%M%S', time.gmtime(begin))}-{length_ms}.mkv"
 
 
+def atomic_move(src: Path, dst: Path) -> None:
+    """Перенести файл в хранилище атомарно (rename на одной ФС, при EXDEV — через `.tmp` и `os.replace`)."""
+    try:
+        os.replace(src, dst)
+        return
+    except OSError as err:
+        if err.errno != errno.EXDEV:
+            raise
+    tmp = dst.with_name(f".{dst.name}.tmp")
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    src.unlink(missing_ok=True)
+
+
+_CLOSED_DAYS_MAX = 256
+_closed_days: OrderedDict[tuple[str, str], Any] = OrderedDict()
+_closed_lock = threading.Lock()
+
+
+def _is_closed_day(day_dir: Path) -> bool:
+    return bool(_DAY.match(day_dir.name)) and day_dir.name < day_of(time.time() - 600)
+
+
+def closed_day_get(kind: str, day_dir: Path) -> Any:
+    if not _is_closed_day(day_dir):
+        return None
+    key = (kind, str(day_dir))
+    with _closed_lock:
+        val = _closed_days.get(key)
+        if val is not None:
+            _closed_days.move_to_end(key)
+        return val
+
+
+def closed_day_put(kind: str, day_dir: Path, value: Any) -> None:
+    if not _is_closed_day(day_dir):
+        return
+    key = (kind, str(day_dir))
+    with _closed_lock:
+        _closed_days[key] = value
+        _closed_days.move_to_end(key)
+        if len(_closed_days) > _CLOSED_DAYS_MAX:
+            _closed_days.popitem(last=False)
+
+
+def invalidate_day(day_dir: Path, kind: str | None = None) -> None:
+    target = str(day_dir)
+    with _closed_lock:
+        if kind is not None:
+            _closed_days.pop((kind, target), None)
+        else:
+            for key in [k for k in _closed_days if k[1] == target]:
+                del _closed_days[key]
+
+
 def scan_day(folder: Path) -> list[Segment]:
     """Куски каталога дня по именам — только при загрузке индекса."""
+    day_epoch = epoch_of(f"{folder.name.replace('-', '')}T000000")
+    if day_epoch is None:
+        return []
     out: list[Segment] = []
-    for item in folder.iterdir():
-        match = SEGMENT_NAME.match(item.name)
-        begin = epoch_of(f"{folder.name.replace('-', '')}T{match.group(1)}") if match else None
-        if begin is not None:
-            out.append((begin, int(match.group(2)) / 1000, item))
+    try:
+        it = os.scandir(folder)
+    except OSError:
+        return out
+    with it:
+        for entry in it:
+            match = SEGMENT_NAME.match(entry.name)
+            if not match:
+                continue
+            hms = match.group(1)
+            hh, mm, ss = int(hms[0:2]), int(hms[2:4]), int(hms[4:6])
+            if hh < 24 and mm < 60 and ss < 60:
+                out.append((day_epoch + hh * 3600 + mm * 60 + ss, int(match.group(2)) / 1000, Path(entry.path)))
     return sorted(out)
 
 
@@ -117,7 +192,14 @@ class SegmentIndex:
             if sizes and len(day.begins):
                 # Превью-видео дня (`recorder_preview.py`) и его обзор с кадрами (`recorder_overview.py`) — тоже
                 # объём: лимит считает всё, что лежит.
-                day.size += sum(item.stat().st_size for item in (folder / "preview").rglob("*") if item.is_file())
+                preview_dir = folder / "preview"
+                if preview_dir.is_dir():
+                    for root, _dirs, filenames in os.walk(preview_dir):
+                        for fname in filenames:
+                            try:
+                                day.size += os.stat(os.path.join(root, fname)).st_size
+                            except OSError:
+                                continue
             if len(day.begins):
                 days[folder.name] = day
         with self._lock:
@@ -175,6 +257,28 @@ class SegmentIndex:
                         out.append((begin, length_ms / 1000, self._path(name, begin, length_ms)))
         return out
 
+    def spans(self, start: float, stop: float, join_gap_s: float) -> list[list[int]]:
+        """Склеенные участки `[начало мс, конец мс]` в `[start, stop]` без создания объектов `Path`."""
+        first, last, gap_ms = day_of(start - MAX_SEGMENT_S), day_of(stop), join_gap_s * 1000
+        merged: list[list[int]] = []
+        with self._lock:
+            for name in sorted(self._days):
+                if name < first or name > last:
+                    continue
+                day = self._days[name]
+                lo, hi = bisect_left(day.begins, start - MAX_SEGMENT_S), bisect_right(day.begins, stop)
+                for index in range(lo, hi):
+                    begin, lms = day.begins[index], day.lengths[index]
+                    if begin + lms / 1000 < start:
+                        continue
+                    b_ms, e_ms = int(begin * 1000), int((begin + lms / 1000) * 1000)
+                    if merged and b_ms - merged[-1][1] <= gap_ms:
+                        if e_ms > merged[-1][1]:
+                            merged[-1][1] = e_ms
+                    else:
+                        merged.append([b_ms, e_ms])
+        return merged
+
     def first_after(self, at: float, until: float, started: bool = False) -> Segment | None:
         """Первый кусок, который идёт после `at` (кончается позже; `started` — начинается позже) и
         начинается раньше `until`; нет — `None`. Без сборки списка: окно бывает сутками кусков."""
@@ -231,6 +335,35 @@ class SegmentIndex:
             del self._days[name]
             return name
 
+    def forget_batch(self, items: list[tuple[float, int]]) -> list[str]:
+        """Удалить пачку кусков за один захват замка; вернуть имена опустевших дней."""
+        emptied: list[str] = []
+        by_day: dict[str, list[tuple[float, int]]] = {}
+        for begin, size in items:
+            by_day.setdefault(day_of(begin), []).append((begin, size))
+        with self._lock:
+            for name, pairs in by_day.items():
+                day = self._days.get(name)
+                if day is None:
+                    continue
+                begins = [b for b, _ in pairs]
+                n = len(begins)
+                if n <= len(day.begins) and list(day.begins[:n]) == begins:
+                    del day.begins[:n]
+                    del day.lengths[:n]
+                    day.size = max(day.size - sum(s for _, s in pairs), 0)
+                else:
+                    for begin, size in pairs:
+                        at = bisect_left(day.begins, begin)
+                        if at < len(day.begins) and day.begins[at] == begin:
+                            del day.begins[at]
+                            del day.lengths[at]
+                            day.size = max(day.size - size, 0)
+                if not len(day.begins):
+                    del self._days[name]
+                    emptied.append(name)
+        return emptied
+
     def drop_day(self, name: str) -> None:
         with self._lock:
             self._days.pop(name, None)
@@ -256,6 +389,7 @@ def clean(storage: Path, cameras: list[Any], now: float, limit: int = 0) -> None
         for name in sorted(set(camera.index.day_names()) | set(on_disk)):
             if name < cutoff:
                 shutil.rmtree(camera.index.root / name, ignore_errors=True)
+                invalidate_day(camera.index.root / name)
                 camera.index.drop_day(name)
                 camera.previews.drop_day(name)
     # Шагами по 60 кусков (10 минут записи), не больше полусотни шагов за проход.
@@ -270,15 +404,22 @@ def clean(storage: Path, cameras: list[Any], now: float, limit: int = 0) -> None
         if not heads:
             break
         camera = min(heads, key=lambda item: item[:2])[2]
+        gone: list[tuple[float, int]] = []
         for begin, _length, path in camera.index.oldest(60):
-            size = path.stat().st_size if path.is_file() else 0
+            try:
+                size = path.stat().st_size if path.is_file() else 0
+            except OSError:
+                size = 0
             path.unlink(missing_ok=True)
-            emptied = camera.index.forget(begin, size)
-            if emptied is not None:
-                # Сутки без кусков — и без их превью: каталог уходит целиком.
-                shutil.rmtree(camera.index.root / emptied, ignore_errors=True)
-                camera.previews.drop_day(emptied)
-    plays = storage / ".cache" / "play"
-    for item in plays.iterdir() if plays.is_dir() else []:
-        if now - item.stat().st_mtime > 6 * 3600:
-            item.unlink(missing_ok=True)
+            gone.append((begin, size))
+        for emptied in camera.index.forget_batch(gone):
+            # Сутки без кусков — и без их превью: каталог уходит целиком.
+            shutil.rmtree(camera.index.root / emptied, ignore_errors=True)
+            invalidate_day(camera.index.root / emptied)
+            camera.previews.drop_day(emptied)
+    for item in PLAY_DIR.iterdir() if PLAY_DIR.is_dir() else []:
+        try:
+            if item.is_file() and now - item.stat().st_mtime > 6 * 3600:
+                item.unlink(missing_ok=True)
+        except OSError:
+            continue

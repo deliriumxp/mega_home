@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import asyncio
-import shutil
+import os
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -22,7 +22,7 @@ from .const import LOGGER
 from . import recorder_damage, recorder_events
 from .recorder_cache import cap_bytes, memory_available, shed
 from .recorder_events import EventMarks
-from .recorder_index import MAX_SEGMENT_S, SegmentIndex, day_of, epoch_of, length_ms, segment_name
+from .recorder_index import MAX_SEGMENT_S, SegmentIndex, atomic_move, day_of, epoch_of, length_ms, segment_name
 from .recorder_preview import PreviewIndex
 from .recorder_spec import CameraSpec
 
@@ -76,6 +76,8 @@ class RecordSink:
         # Превью-видео камеры (`recorder_preview.py`): индекс — у хранилища, куски кладёт хозяин превью.
         self.previews = PreviewIndex(recorder.storage / spec.id)
         self.preview: PreviewSink | None = None
+        self._last_probe: tuple[str, Any] | None = None
+        self._last_day_dir: Path | None = None
 
     def restart_list(self) -> None:
         """Новый ffmpeg начинает список заново."""
@@ -101,29 +103,52 @@ class RecordSink:
                     self.spec.id, cap // 1024**2, removed,
                 )
 
-    def _read_list(self) -> None:
+    def _read_list(self) -> bool:
         """Дочитать список ffmpeg с прошлого места: строка `файл,начало,конец` на готовый кусок."""
         path = self.cache / SEGMENT_LIST
         try:
             size = path.stat().st_size
         except OSError:
-            return
+            return False
         if size < self._list_offset:
             self._list_offset = 0
         if size == self._list_offset:
-            return
+            return False
         with path.open("rb") as handle:
             handle.seek(self._list_offset)
             chunk = handle.read(size - self._list_offset)
         # Неполная последняя строка дочитается следующим разом.
         cut = chunk.rfind(b"\n") + 1
+        if cut <= 0:
+            return False
         self._list_offset += cut
+        added = False
         for line in chunk[:cut].decode(errors="ignore").splitlines():
             parts = line.rsplit(",", 2)
             try:
                 self._listed[Path(parts[0]).name] = max(float(parts[2]) - float(parts[1]), 0.0)
+                added = True
             except (IndexError, ValueError):
                 continue
+        return added
+
+    def _scan_cache(self) -> list[tuple[Path, int]]:
+        out: list[tuple[Path, int]] = []
+        try:
+            it = os.scandir(self.cache)
+        except OSError:
+            return out
+        with it:
+            for entry in it:
+                if not entry.name.endswith(".mkv"):
+                    continue
+                try:
+                    size = entry.stat().st_size if self.in_ram else 0
+                except OSError:
+                    size = 0
+                out.append((Path(entry.path), size))
+        out.sort(key=lambda item: item[0].name)
+        return out
 
     async def collect(self, final: bool = False) -> float:
         """Разобрать готовое; ответ — монотонное время последнего готового куска (прогресс читателя)."""
@@ -146,18 +171,21 @@ class RecordSink:
         ffmpeg не успел закрыть в список (остановлен): длительность у него спрашивает ffprobe."""
         if self._saving is not None and self._saving.done() and self.why.startswith("хранилище не отвечает"):
             self.why = ""  # опоздавший перенос вернулся — хранилище снова отвечает
-        await self.rec.env.run(self._read_list)
-        files = sorted(await self.rec.env.run(lambda: list(self.cache.glob("*.mkv"))))
-        ready = files if final else [path for path in files if path.name in self._listed]
+        changed = await self.rec.env.run(self._read_list)
+        if not final and not changed and not self._listed:
+            return
+        entries = await self.rec.env.run(self._scan_cache)
+        ready = entries if final else [(path, size) for path, size in entries if path.name in self._listed]
         if ready:
             self._last_ready = time.monotonic()
         now = time.time()
-        names = {path.name for path in files}
+        names = {path.name for path, _size in entries}
         for stale in [name for name in self._listed if name not in names]:
             del self._listed[stale]
-        for path in ready:
+        for path, size in ready:
             start = epoch_of(path.stem)
             if start is None:
+                self._listed.pop(path.name, None)
                 await self.rec.env.run(path.unlink, True)
                 continue
             length = self._listed.get(path.name, 0.0) or await self.rec.probe(path)
@@ -177,7 +205,7 @@ class RecordSink:
                 await self.rec.env.run(path.unlink, True)
                 continue
             if self.in_ram:
-                self._measure(path, length)
+                self._measure(size, length)
             if not self.spec.motion_mode or self.wanted(start, start + length, now):
                 if not await self._readable(path):
                     # Не читается — в архив не кладётся, на его месте отметка (`recorder_damage.py`).
@@ -198,20 +226,23 @@ class RecordSink:
             self._listed.pop(path.name, None)
 
     async def _readable(self, path: Path) -> bool:
-        """В куске есть хоть один пакет видео (`recorder_api.has_video`, ~60 мс). Нет ffprobe — читается: так было."""
-        from .recorder_api import has_video  # noqa: PLC0415 — служба импортирует запись, не наоборот
+        """В куске есть хоть один пакет видео (`recorder_api.probe_segment`). Нет ffprobe — читается: так было."""
+        from .recorder_api import probe_segment  # noqa: PLC0415 — служба импортирует запись, не наоборот
 
         try:
-            return await has_video(self.rec, path)
+            probe = await probe_segment(self.rec, path, write=True, cache=False)
         except OSError as err:
             return str(err) == "нет ffprobe"
+        if probe.has_video:
+            self._last_probe = (path.name, probe)
+            return True
+        return False
 
-    def _measure(self, path: Path, length: float) -> None:
+    def _measure(self, size: int, length: float) -> None:
         """Поток камеры по её куску, байт/с: от него зависит, сколько памяти нужно кэшу."""
-        try:
-            rate = path.stat().st_size / length
-        except OSError:
+        if size <= 0 or length <= 0:
             return
+        rate = size / length
         self.rate = rate if not self.rate else 0.8 * self.rate + 0.2 * rate
 
     async def _save_bounded(self, path: Path, start: float, length: float) -> bool:
@@ -256,8 +287,22 @@ class RecordSink:
             raise OSError(problem)
         size = path.stat().st_size
         target = self.index.root / day_of(start) / segment_name(start, length_ms(length))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(path), str(target))
+        if target.parent != self._last_day_dir:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self._last_day_dir = target.parent
+        try:
+            atomic_move(path, target)
+        except FileNotFoundError:
+            if not path.is_file():
+                raise
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self._last_day_dir = target.parent
+            atomic_move(path, target)
+        last_probe, self._last_probe = self._last_probe, None
+        if last_probe is not None and last_probe[0] == path.name:
+            from .recorder_api import cache_probe  # noqa: PLC0415 — служба импортирует запись, не наоборот
+
+            cache_probe(target, last_probe[1])
         # В индекс — после переноса: сорвавшийся перенос не оставляет в нём куска, которого нет.
         self.index.add(start, length, size)
         self.saved += 1

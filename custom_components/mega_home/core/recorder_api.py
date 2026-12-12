@@ -10,20 +10,20 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
 from . import activity, recorder_damage, services, storage
+from .mkv_probe import SegmentProbe, parse_mkv
 from .recorder import SERVICE, day_of
 from .recorder_events_api import add_routes as add_event_routes
 from .recorder_play_api import add_routes
 from .recorder_probe import add_routes as add_probe_routes
 from .recorder_preview import whole_fragments
+from .recorder_spec import cached_which
 
 if TYPE_CHECKING:
     from .recorder import Recorder
@@ -36,6 +36,7 @@ _RECORDER: web.AppKey[Any] = web.AppKey("recorder")
 # ⚠ Две разных очереди: просмотр не стоит за кадрами под пальцем.
 _FRAMES = asyncio.Semaphore(2)
 _PROBES = asyncio.Semaphore(2)
+_WRITE_PROBES = asyncio.Semaphore(1)
 # Сколько до метки смотрим назад в поисках ключевого кадра: больше типичного GOP камеры.
 KEYFRAME_LOOKBACK_S = 12.0
 KEYFRAME_TIMEOUT_S = 5
@@ -45,17 +46,6 @@ IMMUTABLE = "private, max-age=31536000, immutable"
 # Кадр записи старше этого — прошлое: куски у метки уже легли.
 SETTLED_S = 120.0
 PROBE_CACHE_MAX = 512
-
-
-@dataclass(frozen=True)
-class SegmentProbe:
-    """Метаданные видеокуска за один вызов ffprobe (по пакетам, без декода)."""
-
-    has_video: bool
-    video_start: float | None
-    has_audio: bool | None
-    keyframes: tuple[float, ...]
-    codec_known: bool = True
 
 
 _PROBE_CACHE: OrderedDict[tuple[str, int, int], SegmentProbe] = OrderedDict()
@@ -151,30 +141,15 @@ async def _segments(request: web.Request) -> web.Response:
     """Участки записи в окне `from`..`to` (секунды): `[[начало мс, конец мс], …]`."""
     _camera_id, index = await _index(request)
     start, stop = _number(request, "from"), _number(request, "to")
-    found = index.between(start, stop)
-    merged: list[list[int]] = []
-    for begin, length, _path in found:
-        if merged and begin * 1000 - merged[-1][1] <= JOIN_GAP_S * 1000:
-            merged[-1][1] = max(merged[-1][1], int((begin + length) * 1000))
-        else:
-            merged.append([int(begin * 1000), int((begin + length) * 1000)])
+    merged = index.spans(start, stop, JOIN_GAP_S)
     # Повреждённые участки (дом 0.6.14+, `recorder_damage.py`): лента жильца красит их, просмотр туда не встаёт.
-    days = [index.root / day_of(at) for at in range(int(start), int(stop) + 86400, 86400)]
+    day_names = sorted({day_of(start), day_of(stop)} | {day_of(at) for at in range(int(start), int(stop), 86400)})
+    days = [index.root / d for d in day_names]
     return web.json_response({"segments": merged, "damaged": await request.app[_RECORDER].env.run(recorder_damage.read, days, start, stop)})
 
 
 async def _which(recorder: Recorder, name: str) -> str | None:
-    which_fn = shutil.which
-    cache = getattr(recorder, "_bins", None)
-    if not isinstance(cache, dict) or cache.get("_fn") is not which_fn:
-        cache = {"_fn": which_fn}
-        recorder._bins = cache
-    if name not in cache:
-        found = await recorder.env.run(which_fn, name)
-        if not found:
-            return None
-        cache[name] = found
-    return cache[name]
+    return await cached_which(recorder.env, name)
 
 
 def _parse_probe(answer: dict[str, Any]) -> SegmentProbe:
@@ -226,35 +201,50 @@ def _stat_key(path: Any) -> tuple[str, int, int] | None:
     return (str(path), st.st_mtime_ns, st.st_size)
 
 
-async def probe_segment(recorder: Recorder, path: Any) -> SegmentProbe:
-    """Один разбор пакетов куска ffprobe с LRU-кэшем по `(путь, mtime_ns, size)`."""
+def cache_probe(path: Any, probe: SegmentProbe) -> None:
+    """Положить результат пробы куска в LRU-кэш под конечным путём после переноса."""
+    key = _stat_key(path)
+    if key is None:
+        return
+    _PROBE_CACHE[key] = probe
+    _PROBE_CACHE.move_to_end(key)
+    if len(_PROBE_CACHE) > PROBE_CACHE_MAX:
+        _PROBE_CACHE.popitem(last=False)
+
+
+async def probe_segment(
+    recorder: Recorder, path: Any, *, write: bool = False, cache: bool = True,
+) -> SegmentProbe:
+    """Разбор пакетов куска: быстрый MKV по заголовкам, при отказе — ffprobe; LRU-кэш по `(путь, mtime_ns, size)`."""
     key = await recorder.env.run(_stat_key, path)
-    if key is not None and key in _PROBE_CACHE:
+    if cache and key is not None and key in _PROBE_CACHE:
         _PROBE_CACHE.move_to_end(key)
         return _PROBE_CACHE[key]
-    binary = await _which(recorder, "ffprobe")
-    if not binary:
-        raise OSError("нет ffprobe")
-    async with _PROBES:
-        proc = await asyncio.create_subprocess_exec(
-            binary, "-v", "error", "-show_entries", "packet=codec_type,pts_time,flags", "-of", "json", str(path),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-        )
+    probe = await recorder.env.run(parse_mkv, path, AV_SKEW_S)
+    if probe is None:
+        binary = await _which(recorder, "ffprobe")
+        if not binary:
+            raise OSError("нет ffprobe")
+        async with (_WRITE_PROBES if write else _PROBES):
+            proc = await asyncio.create_subprocess_exec(
+                binary, "-v", "error", "-show_entries", "packet=codec_type,pts_time,flags", "-of", "json", str(path),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), KEYFRAME_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                raise OSError("ffprobe не ответил") from None
+        if proc.returncode != 0:
+            raise OSError("ffprobe не прочитал кусок")
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), KEYFRAME_TIMEOUT_S)
-        except asyncio.TimeoutError:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-            raise OSError("ffprobe не ответил") from None
-    if proc.returncode != 0:
-        raise OSError("ffprobe не прочитал кусок")
-    try:
-        answer = json.loads(out.decode() or "{}")
-    except ValueError as err:
-        raise OSError("ffprobe не прочитал кусок") from err
-    probe = _parse_probe(answer)
-    if key is not None:
+            answer = json.loads(out.decode() or "{}")
+        except ValueError as err:
+            raise OSError("ffprobe не прочитал кусок") from err
+        probe = _parse_probe(answer)
+    if cache and key is not None:
         _PROBE_CACHE[key] = probe
         _PROBE_CACHE.move_to_end(key)
         if len(_PROBE_CACHE) > PROBE_CACHE_MAX:
@@ -376,8 +366,8 @@ async def _frame(request: web.Request) -> web.Response:
     base = await video_start(recorder, path)
     async with _FRAMES:
         proc = await asyncio.create_subprocess_exec(
-            binary, "-hide_banner", "-loglevel", "error", "-ss", f"{max(at - begin, 0) + base:.3f}", "-i", str(path),
-            "-frames:v", "1", "-vf", f"scale={width}:-2", "-f", "image2", "-c:v", "mjpeg", "pipe:1",
+            binary, "-hide_banner", "-loglevel", "error", "-threads", "1", "-ss", f"{max(at - begin, 0) + base:.3f}",
+            "-i", str(path), "-frames:v", "1", "-vf", f"scale={width}:-2", "-f", "image2", "-c:v", "mjpeg", "pipe:1",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
         try:
@@ -422,16 +412,16 @@ async def _previews(request: web.Request) -> web.Response:
     return web.json_response({"previews": pieces, "live": live, "overview": overview})
 
 
-async def _overview(request: web.Request) -> web.Response:
-    """Обзор суток превью с первым кадром `start` (мс) — mp4 целиком; идущие сутки растут — `no-store`."""
+async def _overview(request: web.Request) -> web.StreamResponse:
+    """Обзор суток превью с первым кадром `start` (мс) — mp4 потоком с Range; идущие сутки растут — `no-store`."""
     camera = await _preview_index(request)
     start = _number(request, "start") / 1000
     path = camera.rec.overviews.path(camera, start)
-    data = await camera.rec.env.run(_read, path) if path else b""
-    if not data:
+    size = await camera.rec.env.run(_file_size, path) if path else 0
+    if not path or size <= 0:
         raise web.HTTPNotFound(text='{"error": "обзора нет"}', content_type="application/json")
     cache = "no-store" if day_of(start) == day_of(time.time()) else IMMUTABLE
-    return web.Response(body=data, content_type="video/mp4", headers={"Cache-Control": cache})
+    return web.FileResponse(path, headers={"Cache-Control": cache, "Content-Type": "video/mp4"})
 
 
 async def _state(request: web.Request) -> web.Response:
@@ -456,32 +446,29 @@ async def _activity(request: web.Request) -> web.Response:
     return web.json_response({"step": activity.STEP_S, "activity": [[b * 1000, round(v, 4)] for b, v in sorted(rows.items())]})
 
 
-async def _preview(request: web.Request) -> web.Response:
-    """Кусок превью-видео с началом `start` (мс) — mp4 целиком. Закрытый не меняется — навсегда (`IMMUTABLE`);
+async def _preview(request: web.Request) -> web.StreamResponse:
+    """Кусок превью-видео с началом `start` (мс) — mp4 с Range. Закрытый не меняется — навсегда (`IMMUTABLE`);
     идущий — до последнего целого фрагмента (`whole_fragments`) и `no-store`."""
     camera = await _preview_index(request)
     start = _number(request, "start") / 1000
     path = camera.previews.path(start)
-    data = b""
-    cache = IMMUTABLE
     if path is None and camera.preview is not None:
         current = await camera.rec.env.run(camera.preview.current)
         if current is not None and int(current[0]) == int(start):
             try:
                 data = whole_fragments(await camera.rec.env.run(current[1].read_bytes))
-                cache = "no-store"
             except OSError:
                 path = camera.previews.path(start)
-    if path is not None:
-        data = await camera.rec.env.run(_read, path)
-        cache = IMMUTABLE
-    if not data:
-        raise web.HTTPNotFound(text='{"error": "превью нет"}', content_type="application/json")
-    return web.Response(body=data, content_type="video/mp4", headers={"Cache-Control": cache})
+            else:
+                if data:
+                    return web.Response(body=data, content_type="video/mp4", headers={"Cache-Control": "no-store"})
+    if path is not None and await camera.rec.env.run(_file_size, path) > 0:
+        return web.FileResponse(path, headers={"Cache-Control": IMMUTABLE, "Content-Type": "video/mp4"})
+    raise web.HTTPNotFound(text='{"error": "превью нет"}', content_type="application/json")
 
 
-def _read(path: Any) -> bytes:
+def _file_size(path: Any) -> int:
     try:
-        return path.read_bytes()
+        return path.stat().st_size
     except OSError:
-        return b""
+        return 0

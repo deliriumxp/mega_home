@@ -20,33 +20,56 @@ SOI, EOI = b"\xff\xd8", b"\xff\xd9"
 MAX_BYTES = 4 * 1024**2
 
 
+def pop_frame(buf: bytearray) -> bytes | None:
+    """Вырезать следующий целый JPEG из буфера; нет целого — None (сверх `MAX_BYTES` сбрасывает)."""
+    start = buf.find(SOI)
+    if start < 0:
+        buf.clear()
+        return None
+    if start:
+        del buf[:start]
+    end = buf.find(EOI, 2)
+    if end < 0:
+        if len(buf) > MAX_BYTES:
+            buf.clear()
+        return None
+    frame = bytes(buf[: end + 2])
+    del buf[: end + 2]
+    return frame
+
+
 class LatestFrame:
     def __init__(self) -> None:
         self._buffer = bytearray()
         self._last: tuple[bytes, float] | None = None
 
+    def put(self, jpeg: bytes) -> None:
+        """Записать готовый кадр без повторного поиска маркеров."""
+        self._last = (jpeg, time.time())
+
     def feed(self, chunk: bytes) -> bool:
         """Дописать байты трубы; True — собран хотя бы один новый кадр."""
         self._buffer += chunk
         found = False
-        while True:
-            start = self._buffer.find(SOI)
-            if start < 0:
-                self._buffer.clear()
-                return found
-            del self._buffer[:start]
-            end = self._buffer.find(EOI, 2)
-            if end < 0:
-                if len(self._buffer) > MAX_BYTES:
-                    self._buffer.clear()
-                return found
-            self._last = (bytes(self._buffer[: end + 2]), time.time())
-            del self._buffer[: end + 2]
+        while (frame := pop_frame(self._buffer)) is not None:
+            self._last = (frame, time.time())
             found = True
+        return found
 
     def jpeg(self) -> tuple[bytes, float] | None:
         """Последний кадр и его время (`time.time()`); None — кадра ещё не было."""
         return self._last
+
+
+async def read_jpeg(reader: asyncio.StreamReader, buf: bytearray) -> bytes:
+    """Следующий целый JPEG из трубы (`image2pipe -c:v mjpeg`); конец трубы — `IncompleteReadError`."""
+    while True:
+        if (frame := pop_frame(buf)) is not None:
+            return frame
+        chunk = await reader.read(65536)
+        if not chunk:
+            raise asyncio.IncompleteReadError(bytes(buf), None)
+        buf += chunk
 
 
 async def pump(reader: asyncio.StreamReader, frame: LatestFrame, on_frame: Callable[[], None]) -> None:

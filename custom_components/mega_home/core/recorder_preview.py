@@ -17,14 +17,13 @@
 from __future__ import annotations
 
 import re
-import shutil
 import threading
 import time
 from bisect import bisect_right
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from .recorder_index import day_of, epoch_of, length_ms
+from .recorder_index import atomic_move, day_of, epoch_of, length_ms
 
 if TYPE_CHECKING:
     from .recorder_sink import RecordSink
@@ -65,7 +64,7 @@ def tune_of(raw: Any) -> PreviewTune:
 def preview_output_args(tune: PreviewTune, cache: Path) -> list[str]:
     """Кодировщик и куски превью для выхода читателя конвейера (`video_reader.py`)."""
     return [
-        "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+        "-c:v", "libx264", "-threads", "1", "-preset", "veryfast", "-tune", "zerolatency",
         "-crf", str(tune.crf), "-g", str(tune.gop), "-bf", "0", "-fps_mode", "passthrough",
         "-f", "segment", "-segment_time", str(PREVIEW_S), "-segment_atclocktime", "1", "-reset_timestamps", "1",
         "-strftime", "1", "-segment_format", "mp4",
@@ -83,13 +82,14 @@ def whole_fragments(data: bytes) -> bytes:
     """Начало файла до конца последнего целого фрагмента (`moof` + `mdat`): хвост, который ffmpeg ещё
     дописывает, телефон не получит. Ни одного целого фрагмента — пусто (ISO/IEC 14496-12, 4.2: размер
     поля 1 — 64-битный следом, 0 — «до конца файла», то есть недописан)."""
-    at, cut = 0, 0
-    while at + 8 <= len(data):
-        size, kind = int.from_bytes(data[at : at + 4], "big"), data[at + 4 : at + 8]
+    mv = memoryview(data)
+    at, cut, total = 0, 0, len(mv)
+    while at + 8 <= total:
+        size, kind = int.from_bytes(mv[at : at + 4], "big"), bytes(mv[at + 4 : at + 8])
         head = 8
-        if size == 1 and at + 16 <= len(data):
-            size, head = int.from_bytes(data[at + 8 : at + 16], "big"), 16
-        if size < head or at + size > len(data):
+        if size == 1 and at + 16 <= total:
+            size, head = int.from_bytes(mv[at + 8 : at + 16], "big"), 16
+        if size < head or at + size > total:
             break
         at += size
         if kind == b"mdat":
@@ -153,6 +153,10 @@ class PreviewIndex:
         with self._lock:
             return sorted(self._days)
 
+    def day_count(self, name: str) -> int:
+        with self._lock:
+            return len(self._days.get(name, ()))
+
 
 class PreviewSink:
     """Куски превью из кэша камеры — в хранилище, в индекс и в объём дня (выход `video_reader.py`)."""
@@ -163,6 +167,7 @@ class PreviewSink:
         self.cache = (root or camera.cache) / PREVIEW_DIR
         self.why = ""
         self._offset = 0
+        self._last_day_dir: Path | None = None
 
     def restart_list(self) -> None:
         """Новый ffmpeg начинает список заново."""
@@ -265,9 +270,18 @@ class PreviewSink:
             path.unlink(missing_ok=True)
             return
         target = camera.previews.root / day_of(begin) / PREVIEW_DIR / piece_name(begin, length)
-        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.parent != self._last_day_dir:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self._last_day_dir = target.parent
         size = path.stat().st_size
-        shutil.move(str(path), str(target))
+        try:
+            atomic_move(path, target)
+        except FileNotFoundError:
+            if not path.is_file():
+                raise
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self._last_day_dir = target.parent
+            atomic_move(path, target)
         camera.previews.add(begin, length)
         # Объём дня — с превью: лимит «локального диска» считает всё, что лежит.
         camera.index.account(begin, size)

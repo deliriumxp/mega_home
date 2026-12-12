@@ -26,8 +26,7 @@ WebRTC-потребитель, и серия перемоток копила и�
 from __future__ import annotations
 
 import asyncio
-import shutil
-import tempfile
+import contextlib
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,7 +39,8 @@ from aiohttp import web
 from . import host_load
 from .const import LOGGER
 from .go2rtc_embed import API_PORT
-from .recorder_index import Segment, SegmentIndex
+from .recorder_index import PLAY_DIR, Segment, SegmentIndex
+from .recorder_spec import cached_which
 from .ts_sps import SpsFix, TsTrack, closing_packet
 
 if TYPE_CHECKING:
@@ -70,7 +70,6 @@ RETRY_S = 10.0
 FIRST_BYTES_S = 2.0
 AUDIO = ["-c:a", "libopus", "-b:a", "24k", "-ac", "1"]
 CHUNK = 64 * 1024
-PLAY_DIR = Path(tempfile.gettempdir()) / "mega_home_play"
 
 def clock() -> float:
     """Часы сроков сессий; шов спек — подменять `time.monotonic` нельзя: им живёт цикл событий."""
@@ -116,9 +115,11 @@ def session_command(binary: str, playlist: Path, offset_s: float, audio: bool = 
     sound = ["-map", "0:a:0?", *AUDIO] if audio else ["-an"]
     return [
         binary, "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-probesize", "1000000", "-analyzeduration", "1000000",
         "-re", "-f", "concat", "-safe", "0", "-i", str(playlist),
         "-map", "0:v:0", "-c:v", "copy", *sound,
-        "-f", "mpegts", "-output_ts_offset", f"{offset_s:.3f}", "-muxdelay", "0", "-muxpreload", "0", "pipe:1",
+        "-f", "mpegts", "-output_ts_offset", f"{offset_s:.3f}", "-muxdelay", "0", "-muxpreload", "0",
+        "-flush_packets", "1", "pipe:1",
     ]
 
 
@@ -141,13 +142,11 @@ def next_offset(session: PlaybackSession) -> float:
 
 async def _default_keyframe(recorder: Any, path: Path, offset: float) -> float:
     from .recorder_api import keyframe_before  # noqa: PLC0415 — служба импортирует запись, не наоборот
-
     return await keyframe_before(recorder, path, offset)
 
 
 async def _default_start(recorder: Any, path: Path) -> float:
     from .recorder_api import video_start  # noqa: PLC0415 — служба импортирует запись, не наоборот
-
     return await video_start(recorder, path)
 
 
@@ -163,7 +162,6 @@ async def _drain(proc: Any, errors: list[str]) -> None:
 
 async def _default_audio(recorder: Any, path: Path) -> bool:
     from .recorder_api import has_audio  # noqa: PLC0415 — служба импортирует запись, не наоборот
-
     return await has_audio(recorder, path)
 
 
@@ -199,6 +197,8 @@ class PlaybackSession:
     # Видео-PID, счётчик и последняя метка потока зрителю — через все ffmpeg сессии (`ts_sps.TsTrack`).
     track: TsTrack = field(default_factory=TsTrack)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    seek_seq: int = 0
+    done: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass(frozen=True)
@@ -244,45 +244,52 @@ class PlaybackSessions:
 
     async def seek(self, sid: str, at_s: float) -> float:
         session = self._get(sid)
-        waiter: asyncio.Event | None = None
+        session.seek_seq += 1
+        seq, waiter = session.seek_seq, None
         async with session.lock:
             if session.closed:
                 raise KeyError(sid)
-            session.touched = clock()
+            if seq != session.seek_seq:
+                return at_s
             planned = await self._plan(session, at_s, started=False)
             if planned is None:
+                if seq != session.seek_seq:
+                    return at_s
                 raise LookupError("записи у этого момента нет")
+            if seq != session.seek_seq:
+                await self.rec.env.run(planned.playlist.unlink, True)
+                return planned.at_s
             # ⚠ Прежняя подача становится чужой и только потом гаснет её ffmpeg: иначе она видит его смерть
             # обрывом посреди списка, переписывает список СТАРЫМ местом и заводит свой процесс поверх нового
             # (живой прогон 2026-10-26: картинка нового места через 3 с вместо 0,5).
             await self._retire(session)
+            session.touched, session.paused = clock(), False
             start = await self._commit(session, planned)
-            session.paused = False
             if session.reader is not None:
                 session.fresh.clear()
                 waiter = session.fresh
                 session.pump = asyncio.ensure_future(self._feed(session, session.gen))
         if waiter is not None:
-            try:
+            with contextlib.suppress(asyncio.TimeoutError):
                 # Ответ — когда новые байты пошли зрителю: по нему бандл снимает прикрытие превью.
                 await asyncio.wait_for(waiter.wait(), FIRST_BYTES_S)
-            except asyncio.TimeoutError:
-                pass
         return start
 
     async def pause(self, sid: str) -> None:
         session = self._get(sid)
+        session.seek_seq += 1
         async with session.lock:
             if session.closed:
                 raise KeyError(sid)
-            session.touched = clock()
-            session.paused = True
+            session.touched, session.paused = clock(), True
             await self._retire(session)
 
     async def close(self, sid: str) -> None:
         session = self.sessions.pop(sid, None)
         if session is None:
             return
+        session.seek_seq += 1
+        session.done.set()
         async with session.lock:
             session.closed = True
             await self._retire(session)
@@ -315,7 +322,8 @@ class PlaybackSessions:
                         await self._prepare(session, self._position(session), started=False)
                     await self._restart(session)
             while not session.closed and request.transport is not None and not request.transport.is_closing():
-                await asyncio.sleep(0.5)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(session.done.wait(), 0.5)
         finally:
             async with session.lock:
                 if session.reader is response:
@@ -372,11 +380,7 @@ class PlaybackSessions:
         if found is None:
             return None
         run, inpoint = found
-        audio_on = (
-            await self.audio(self.rec, run[0][2])
-            if session.audio is None or run[0][2] != session.audio_path
-            else session.audio
-        )
+        audio_on = session.audio if session.audio is not None and run[0][2] == session.audio_path else await self.audio(self.rec, run[0][2])
         if inpoint > 0:
             inpoint = await self.keyframe(self.rec, run[0][2], inpoint)
         # ⚠ Видео куска не с начала файла (застывшие метки звука, `has_audio`): ffconcat отсчитывает кусок от начала
@@ -399,16 +403,8 @@ class PlaybackSessions:
                 lines.append(f"inpoint {skip:.3f}")
         session.lists += 1
         target = PLAY_DIR / f"{session.id}-{session.lists}.ffconcat"
-
-        def write() -> None:
-            PLAY_DIR.mkdir(parents=True, exist_ok=True)
-            target.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-        await self.rec.env.run(write)
-        return _Planned(
-            target, run[0][0] + inpoint, run[-1][0], [(begin, length) for begin, length, _path in run],
-            inpoint, run[0][2], audio_on,
-        )
+        await self.rec.env.run(lambda: (PLAY_DIR.mkdir(parents=True, exist_ok=True), target.write_text("\n".join(lines) + "\n", encoding="utf-8")))
+        return _Planned(target, run[0][0] + inpoint, run[-1][0], [(begin, length) for begin, length, _path in run], inpoint, run[0][2], audio_on)
 
     async def _commit(self, session: PlaybackSession, planned: _Planned) -> float:
         old, session.playlist = session.playlist, planned.playlist
@@ -450,7 +446,7 @@ class PlaybackSessions:
         stuck, stuck_at = 0, None
         while not session.closed and session.reader is not None and not session.paused and gen == session.gen:
             offset = next_offset(session)
-            binary = await self.rec.env.run(shutil.which, "ffmpeg") or "ffmpeg"
+            binary = await cached_which(self.rec.env, "ffmpeg") or "ffmpeg"
             proc = await self.spawn(
                 *session_command(binary, session.playlist, offset, session.audio is not False),
                 stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shutil
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -28,6 +27,7 @@ from typing import Any
 from . import host_load
 from .const import LOGGER
 from .recorder_index import day_of, epoch_of
+from .recorder_spec import cached_which
 
 STEP_S = 900
 FRAMES = 86400 // STEP_S
@@ -50,6 +50,8 @@ class _Day:
     built: tuple[int, int] | None = None
     # Сколько кадров было при последней попытке сборки (удачной или нет); −1 — не собирали.
     attempted: int = -1
+    built_frames: tuple[int, ...] = ()
+    checked_pieces: int = -1
 
 
 def day_start(day: str) -> float:
@@ -88,9 +90,11 @@ class Overviews:
         }
         for key in [k for k in self._days if k[0] not in all_cams or (k[0] in loaded_cams and k not in loaded_days)]:
             del self._days[key]
-        binary, nice = await self.env.run(lambda: (shutil.which("ffmpeg"), shutil.which("nice")))
+        binary = await cached_which(self.env, "ffmpeg")
         if not binary:
             return
+        nice = (await cached_which(self.env, "nice")) or ""
+        today = day_of(time.time())
         budget = PASS_FRAMES
         for sink in sinks:
             if not sink.previews.loaded:
@@ -99,17 +103,23 @@ class Overviews:
                 state = await self._state(sink, day)
                 if budget <= 0:
                     continue
-                todo = (await self.env.run(_todo, sink.previews, day, state))[:budget]
+                pieces_count = sink.previews.day_count(day)
+                if day != today and state.checked_pieces == pieces_count and state.attempted == len(state.done):
+                    continue
+                all_todo = await self.env.run(_todo, sink.previews, day, state)
+                todo = all_todo[:budget]
+                if len(all_todo) <= budget:
+                    state.checked_pieces = pieces_count
                 budget -= len(todo)
                 for k, piece, offset in todo:
-                    size = await self._extract(binary, nice or "", sink, piece, offset, _folder(sink, day) / OVERVIEW_DIR / f"{k}.jpg")
+                    size = await self._extract(binary, nice, sink, piece, offset, _folder(sink, day) / OVERVIEW_DIR / f"{k}.jpg")
                     if size:
                         state.done.add(k)
                         sink.index.account(day_start(day), size)
                     else:
                         state.failed.add(k)
                 if state.done and len(state.done) != state.attempted:
-                    await self._build(binary, nice or "", sink, day, state)
+                    await self._build(binary, nice, sink, day, state)
 
     async def _state(self, sink: Any, day: str) -> _Day:
         key = (sink.spec.id, day)
@@ -119,8 +129,8 @@ class Overviews:
 
     async def _extract(self, binary: str, nice: str, sink: Any, piece: Path, offset: float, target: Path) -> int:
         await self.env.run(lambda: target.parent.mkdir(parents=True, exist_ok=True))
-        argv = [binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", f"{offset:.3f}", "-i", str(piece),
-                "-frames:v", "1", "-q:v", "4", "-y", str(target)]
+        argv = [binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1", "-ss", f"{offset:.3f}",
+                "-i", str(piece), "-frames:v", "1", "-q:v", "4", "-y", str(target)]
         failure = await self._ffmpeg(nice, argv, f"overview:{sink.spec.id}")
 
         def check() -> int:
@@ -135,15 +145,10 @@ class Overviews:
             LOGGER.debug("Кадр обзора %s из %s не извлёкся: %s", sink.spec.id, piece.name, failure or "битый jpg")
         return size
 
-    async def _build(self, binary: str, nice: str, sink: Any, day: str, state: _Day) -> None:
-        folder = _folder(sink, day)
-        listing = LIST_DIR / f"{sink.spec.id}-{day}.ffconcat"
-        target, partial = folder / OVERVIEW_FILE, folder / f".{OVERVIEW_FILE}"
-
-        def write() -> tuple[list[int], int]:
-            # Пропавший с диска кадр выпадает из суток: в списке concat он рушит всю сборку.
-            state.done -= {k for k in state.done if not (folder / OVERVIEW_DIR / f"{k}.jpg").is_file()}
-            frames = sorted(state.done)
+    async def _encode_frames(
+        self, binary: str, nice: str, sink: Any, folder: Path, frames: list[int], listing: Path, out: Path,
+    ) -> str | None:
+        def write_list() -> None:
             lines = ["ffconcat version 1.0"]
             for at, k in enumerate(frames):
                 # Кадр держится до следующего по сетке: секунда видео — клетка сетки.
@@ -151,17 +156,75 @@ class Overviews:
                 lines += [f"file '{escaped}'", f"duration {(frames[at + 1] if at + 1 < len(frames) else k + 1) - k}"]
             LIST_DIR.mkdir(parents=True, exist_ok=True)
             listing.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            return frames, target.stat().st_size if target.is_file() else 0
 
-        frames, before = await self.env.run(write)
+        await self.env.run(write_list)
+        argv = [
+            binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "concat", "-safe", "0", "-i", str(listing),
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p", "-fps_mode", "vfr", "-c:v", "libx264",
+            "-threads", "1", "-preset", "veryfast", "-crf", "30", "-g", "1", "-bf", "0", "-an",
+            "-video_track_timescale", "15360", "-movflags", "+faststart", "-f", "mp4", "-y", str(out),
+        ]
+        return await self._ffmpeg(nice, argv, f"overview:{sink.spec.id}")
+
+    async def _append_tail(
+        self, binary: str, nice: str, sink: Any, folder: Path, head_frames: tuple[int, ...], tail: list[int], target: Path, partial: Path,
+    ) -> str | None:
+        tail_listing = LIST_DIR / f"{sink.spec.id}-{folder.parent.name}.tail.ffconcat"
+        merge_listing = LIST_DIR / f"{sink.spec.id}-{folder.parent.name}.ffconcat"
+        tail_mp4 = folder / f".{OVERVIEW_FILE}.tail.mp4"
+        try:
+            failure = await self._encode_frames(binary, nice, sink, folder, tail, tail_listing, tail_mp4)
+            if failure is not None or not await self.env.run(tail_mp4.is_file):
+                return failure or "хвост не собрался"
+
+            def write_merge() -> None:
+                t_esc = str(target).replace("'", r"'\''")
+                m_esc = str(tail_mp4).replace("'", r"'\''")
+                lines = [
+                    "ffconcat version 1.0",
+                    f"file '{t_esc}'", f"duration {tail[0] - head_frames[0]}",
+                    f"file '{m_esc}'", f"duration {tail[-1] - tail[0] + 1}",
+                ]
+                LIST_DIR.mkdir(parents=True, exist_ok=True)
+                merge_listing.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            await self.env.run(write_merge)
+            argv = [
+                binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "concat", "-safe", "0",
+                "-i", str(merge_listing), "-c", "copy", "-movflags", "+faststart", "-f", "mp4", "-y", str(partial),
+            ]
+            return await self._ffmpeg(nice, argv, f"overview:{sink.spec.id}")
+        finally:
+            await self.env.run(lambda: (tail_listing.unlink(missing_ok=True), tail_mp4.unlink(missing_ok=True)))
+
+    async def _build(self, binary: str, nice: str, sink: Any, day: str, state: _Day) -> None:
+        folder = _folder(sink, day)
+        listing = LIST_DIR / f"{sink.spec.id}-{day}.ffconcat"
+        target, partial = folder / OVERVIEW_FILE, folder / f".{OVERVIEW_FILE}"
+
+        def prepare() -> tuple[list[int], int]:
+            # Пропавший с диска кадр выпадает из суток: в списке concat он рушит всю сборку.
+            state.done -= {k for k in state.done if not (folder / OVERVIEW_DIR / f"{k}.jpg").is_file()}
+            return sorted(state.done), target.stat().st_size if target.is_file() else 0
+
+        frames, before = await self.env.run(prepare)
         state.attempted = len(frames)
         if not frames:
             return
-        argv = [binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "concat", "-safe", "0", "-i", str(listing),
-                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p", "-fps_mode", "vfr", "-c:v", "libx264",
-                "-preset", "veryfast", "-crf", "30", "-g", "1", "-bf", "0", "-an", "-movflags", "+faststart", "-f", "mp4",
-                "-y", str(partial)]
-        failure = await self._ffmpeg(nice, argv, f"overview:{sink.spec.id}")
+        incremental = (
+            state.built is not None and bool(state.built_frames) and len(frames) > len(state.built_frames)
+            and frames[: len(state.built_frames)] == list(state.built_frames) and before > 0
+        )
+        failure: str | None = "skip"
+        if incremental:
+            failure = await self._append_tail(
+                binary, nice, sink, folder, state.built_frames, frames[len(state.built_frames) :], target, partial,
+            )
+            if failure is not None or not await self.env.run(partial.is_file):
+                await self.env.run(partial.unlink, True)
+                failure = "skip"
+        if failure == "skip":
+            failure = await self._encode_frames(binary, nice, sink, folder, frames, listing, partial)
 
         def swap() -> int:
             listing.unlink(missing_ok=True)
@@ -178,6 +241,7 @@ class Overviews:
             return
         sink.index.account(day_start(day), size - before)
         state.built = (frames[0], frames[-1])
+        state.built_frames = tuple(frames)
 
     async def _ffmpeg(self, nice: str, argv: list[str], key: str) -> str | None:
         """Запуск ffmpeg: `None` — удачно, иначе причина для журнала (хвост stderr, код выхода, срок)."""
@@ -210,12 +274,18 @@ def _tail(err: bytes) -> str:
 
 
 def _whole_jpeg(path: Path) -> bool:
-    """Кадр дописан: файл не пуст и кончается маркером конца JPEG (FFD9). Кадр превью — десятки КБ."""
+    """Кадр дописан: файл не пуст, начинается с FFD8 и кончается маркером конца JPEG (FFD9)."""
     try:
-        data = path.read_bytes()
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() < 4:
+                return False
+            handle.seek(0)
+            head = handle.read(2)
+            handle.seek(-2, os.SEEK_END)
+            return head == b"\xff\xd8" and handle.read(2) == b"\xff\xd9"
     except OSError:
         return False
-    return len(data) > 3 and data.endswith(b"\xff\xd9")
 
 
 def _load(folder: Path) -> _Day:
@@ -224,15 +294,31 @@ def _load(folder: Path) -> _Day:
     state = _Day()
     frames = folder / OVERVIEW_DIR
     stamps: list[float] = []
-    for item in frames.iterdir() if frames.is_dir() else []:
-        if item.suffix == ".jpg" and item.stem.isdigit():
-            if not _whole_jpeg(item):
-                item.unlink(missing_ok=True)
-                continue
-            state.done.add(int(item.stem))
-            stamps.append(item.stat().st_mtime)
+    try:
+        it = os.scandir(frames)
+    except OSError:
+        it = None
+    if it is not None:
+        with it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".jpg") or not name[:-4].isdigit():
+                    continue
+                item = Path(entry.path)
+                if not _whole_jpeg(item):
+                    item.unlink(missing_ok=True)
+                    continue
+                state.done.add(int(name[:-4]))
+                try:
+                    stamps.append(entry.stat().st_mtime)
+                except OSError:
+                    continue
     built = folder / OVERVIEW_FILE
-    if state.done and built.is_file() and built.stat().st_mtime >= max(stamps):
+    try:
+        built_mtime = built.stat().st_mtime
+    except OSError:
+        built_mtime = None
+    if state.done and built_mtime is not None and stamps and built_mtime >= max(stamps):
         state.built = (min(state.done), max(state.done))
         state.attempted = len(state.done)
     return state

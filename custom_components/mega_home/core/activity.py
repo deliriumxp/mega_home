@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .recorder_index import closed_day_get, closed_day_put, invalidate_day
+
 STEP_S = 10
 FILE = "activity.csv"
 # Час корзин на камеру — дольше запись не забирать не может (сторож раз в минуту).
@@ -48,23 +50,25 @@ class ActivityBuckets:
 def append(day_dir: Path, rows: list[tuple[int, float]]) -> None:
     """Дописать корзины в ряд суток (в исполнителе: файловая система)."""
     day_dir.mkdir(parents=True, exist_ok=True)
+    invalidate_day(day_dir, "activity")
     with (day_dir / FILE).open("a", encoding="ascii") as handle:
         handle.writelines(f"{b},{v:.4f}\n" for b, v in rows)
 
 
 def read(day_dir: Path, start: float, stop: float) -> list[tuple[int, float]]:
     """Корзины суток в отрезке; файла нет или строка битая — пропуск (в исполнителе)."""
-    out: list[tuple[int, float]] = []
-    try:
-        lines = (day_dir / FILE).read_text(encoding="ascii", errors="ignore").splitlines()
-    except OSError:
-        return out
-    for line in lines:
-        head, _, tail = line.partition(",")
+    parsed = closed_day_get("activity", day_dir)
+    if parsed is None:
         try:
-            bucket, value = int(head), float(tail)
-        except ValueError:
-            continue
-        if start - STEP_S < bucket < stop:
-            out.append((bucket, value))
-    return out
+            lines = (day_dir / FILE).read_text(encoding="ascii", errors="ignore").splitlines()
+        except OSError:
+            return []
+        parsed = []
+        for line in lines:
+            head, _, tail = line.partition(",")
+            try:
+                parsed.append((int(head), float(tail)))
+            except ValueError:
+                continue
+        closed_day_put("activity", day_dir, parsed)
+    return [(bucket, value) for bucket, value in parsed if start - STEP_S < bucket < stop]

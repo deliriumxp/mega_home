@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from mega_home.core.ts_sps import SpsFix, TsTrack, closing_packet
 
 SPS = bytes.fromhex("474d002999b01e0089f96100000303e800003e8084")
@@ -95,3 +97,18 @@ def test_закрывающий_пакет_пустой_pes_на_видео_pid(
     again = TsTrack()
     again.scan(packet)
     assert again.pid == 0x100 and again.last_pts is None
+
+
+def test_обратный_скан_и_нулевое_копирование_ложного_suspect() -> None:
+    """Большой чанк без реального `0x47` SPS в первом видео-PES отдаётся без копирования, а обратный скан находит последний cc и PTS."""
+    track = TsTrack()
+    p0 = bytes([0x47, 0x41, 0x00, 0x11]) + _pes_with_pts(5.0)
+    SpsFix(track).feed(p0.ljust(188, b"\xff"))
+    false_audio = _packet(0x101, b"\x00\x00\x01\xc0\x00\x00\x80\x80\x05\x21\x00\x01\x00\x01\x00\x00\x01\x47", pusi=True)
+    false_cont = _packet(0x100, b"\x00\x00\x01\x47\x01\x02", pusi=False)
+    v_last = bytes([0x47, 0x41, 0x00, 0x15]) + _pes_with_pts(42.5)
+    v_tail = bytes([0x47, 0x01, 0x00, 0x19]) + b"\x00" * 10
+    big = (false_audio + false_cont) * 150 + v_last.ljust(188, b"\xff") + v_tail.ljust(188, b"\xff")
+    out = SpsFix(track).feed(big)
+    assert out is big
+    assert track.cc == 9 and track.last_pts == pytest.approx(42.5)

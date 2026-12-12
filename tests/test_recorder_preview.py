@@ -64,6 +64,7 @@ def test_качество_превью_данными_конфига_в_пред
     assert tune_of({"height": 241, "crf": 99, "gop": "x"}) == PreviewTune(240, 45, 5)
     argv = preview_output_args(tune_of({"height": 360, "crf": 28, "gop": 10}), Path("/c"))
     assert "movflags=+frag_keyframe+empty_moov+default_base_moof:flush_packets=1" in argv and "libx264" in argv
+    assert argv[argv.index("-c:v") : argv.index("-c:v") + 4] == ["-c:v", "libx264", "-threads", "1"]
     assert argv[argv.index("-crf") + 1] == "28" and argv[argv.index("-g") + 1] == "10"
     assert argv[argv.index("-segment_list") + 1] == f"/c/{PREVIEW_LIST}" and argv[-1] == "/c/preview/%Y%m%dT%H%M%S.mp4"
 
@@ -190,8 +191,10 @@ def test_служба_отдаёт_список_и_куски(tmp_path: Path) ->
             async with TestClient(TestServer(runner.app)) as client:
                 listing = await (await client.get(f"/previews?camera=cam&from={begin}&to={begin + 3600}")).json()
                 closed = await client.get(f"/preview?camera=cam&start={int(begin * 1000)}")
+                ranged = await client.get(f"/preview?camera=cam&start={int(begin * 1000)}", headers={"Range": "bytes=0-2"})
                 going = await client.get(f"/preview?camera=cam&start={int((begin + 600) * 1000)}")
                 missing = (await client.get(f"/preview?camera=cam&start={int((begin + 5) * 1000)}")).status
+                assert (ranged.status, await ranged.read()) == (206, b"clo")
                 return listing, (closed.status, closed.headers["Cache-Control"], await closed.read()), (
                     going.headers["Cache-Control"], await going.read()), missing
         finally:
@@ -245,8 +248,10 @@ def test_служба_отдаёт_обзор_суток(tmp_path: Path) -> None
                 listing = await (await client.get(f"/previews?camera=cam&from={begin}&to={begin + 86400}")).json()
                 first = int((begin + 4 * ov.STEP_S) * 1000)
                 closed = await client.get(f"/overview?camera=cam&start={first}")
+                ranged = await client.get(f"/overview?camera=cam&start={first}", headers={"Range": "bytes=0-2"})
                 going = await client.get(f"/overview?camera=cam&start={int(time.time() * 1000)}")
                 missing = (await client.get(f"/overview?camera=cam&start={int((begin - 86400) * 1000)}")).status
+                assert (ranged.status, await ranged.read()) == (206, b"ove")
                 return listing, (closed.status, closed.headers["Cache-Control"], await closed.read()), (
                     going.headers["Cache-Control"], await going.read()), missing
         finally:

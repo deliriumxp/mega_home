@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -64,3 +65,21 @@ def storage_problem(path: Path, reference: Path, local: bool = False, mounted_at
     if not os.access(path, os.W_OK):
         return f"в {path} нельзя писать"
     return ""
+
+
+async def cached_which(env: Any, name: str) -> str | None:
+    """Путь к бинарнику с кэшем на хозяине (сбрасывается при подмене `shutil.which`)."""
+    which_fn = shutil.which
+    cache = getattr(env, "_bins", None)
+    if not isinstance(cache, dict) or cache.get("_fn") is not which_fn:
+        cache = {"_fn": which_fn}
+        try:
+            env._bins = cache
+        except AttributeError:
+            pass
+    if name not in cache:
+        found = await env.run(which_fn, name)
+        if not found:
+            return None
+        cache[name] = found
+    return cache[name]

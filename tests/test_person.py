@@ -211,3 +211,34 @@ def test_только_люди_движение_не_публикуется(monk
     spec = {"offDelay": 1, "motionEvents": False, "person": {"every": 1, "frames": 1}}
     events, _tune = _person_run(monkeypatch, spec, [0.9])
     assert [e["kind"] for e in events] == ["person", "person"]
+
+
+def test_кадр_jpeg_из_трубы_и_оценка_через_pillow() -> None:
+    """Поток MJPEG в трубе декодируется лениво при проверке человека, а колбэк получает сырые байты кадра."""
+    import io
+    from PIL import Image
+
+    arr = np.full((72, 128, 3), (80, 120, 160), np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, "JPEG", quality=90)
+    jpg = buf.getvalue()
+    model = person.load(np)
+    val = person.score(np, model, jpg, (20.0, 10.0, 90.0, 80.0), scale_from=(176, 96))
+    assert 0.0 <= val <= 1.0
+    assert person.decode_jpeg(np, jpg).shape == (72, 128, 3)
+    shot = person.shot(jpg, (20.0, 10.0, 90.0, 80.0), 0.2, 320, scale_from=(176, 96))
+    assert shot is not None and shot[:2] == b"\xff\xd8"
+
+    async def pipe_scenario() -> tuple[int, list[bytes]]:
+        big: mo.deque[tuple[int, Any]] = mo.deque(maxlen=4)
+        seen: list[bytes] = []
+        r, w = os.pipe()
+        loop = asyncio.get_running_loop()
+        task = asyncio.ensure_future(mo._person_frames(loop, np, r, big, jpeg=True, on_frame=seen.append))  # noqa: SLF001
+        os.write(w, jpg + jpg)
+        os.close(w)
+        await task
+        return len(big), seen
+
+    count, seen = asyncio.run(pipe_scenario())
+    assert count == 2 and seen == [jpg, jpg]
