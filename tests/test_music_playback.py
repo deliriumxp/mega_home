@@ -28,9 +28,19 @@ class Source:
         return self.states.get(entity)
 
     def subscribe(self, entities, callback):
-        entity, = entities
-        self.callbacks[entity] = callback
-        return lambda: self.callbacks.pop(entity)
+        keys = list(entities)
+        for entity in keys:
+            self.callbacks.setdefault(entity, []).append(callback)
+
+        def unsubscribe():
+            for entity in keys:
+                listeners = self.callbacks.get(entity)
+                if listeners and callback in listeners:
+                    listeners.remove(callback)
+                    if not listeners:
+                        self.callbacks.pop(entity, None)
+
+        return unsubscribe
 
     async def call(self, domain, service, data, response, by):
         self.calls.append((domain, service, data))
@@ -40,7 +50,7 @@ class Source:
         if pos is not None:
             data.update(media_position=pos, media_position_updated_at=datetime.now(timezone.utc))
         sample = self.states[entity] = PlainState(state, data)
-        if callback := self.callbacks.get(entity):
+        for callback in list(self.callbacks.get(entity, ())):
             callback(entity, sample)
 
 

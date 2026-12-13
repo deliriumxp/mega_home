@@ -131,7 +131,7 @@ class MusicPlayback:
                 # иначе приложение показывало «играют вместе» над молчащими колонками
                 # (ревью 2026-11-24). Пауза группу НЕ разъединяет: это делает только стоп.
                 if handled and command == "stop" and (owner := self.multiroom.owner(entity) if entity else None) is not None:
-                    await self.multiroom.leave(owner)
+                    await self.multiroom.dissolve(owner)
                 return {"handled": handled}
         if action == "track_details":
             raise OpError("Неизвестное действие Яндекс Музыки", 404)
@@ -166,17 +166,19 @@ class MusicPlayback:
             return tuple(details[id_] for id_ in ids if id_ in details), sum(id_ in details for id_ in ids[:start])
 
         async def prepare(item: MediaItem, opened: Callable[[], None]) -> Output:
-            state = source.get(entity)
+            target = queue.entity
+            target_profile = (self._tile_of(target) or tile)["stream"]
+            state = source.get(target)
             if not state or state.state in ("unknown", "unavailable") or (
-                profile.get("needsKnownState") and state.attributes.get("assumed_state") is True
+                target_profile.get("needsKnownState") and state.attributes.get("assumed_state") is True
             ):
                 raise OpError("Этот плеер сейчас недоступен", 409)
             # ⚠ Нативная дорожка — только там, где плеер правда её играет. У станции `nativeTrackType`
             # работает в ЛОКАЛЬНОМ режиме; в облачном её `play_media` типа `track` не принимает, и HA
             # отвечает отказом — жилец видел «Home Assistant отклонил команду». Признак режима — тот же
             # `assumed_state`, что у потока: облачный режим его ставит (README YandexStation).
-            native = native_output(item.id, profile)
-            if native is not None and profile.get("needsKnownState") and (
+            native = native_output(item.id, target_profile)
+            if native is not None and target_profile.get("needsKnownState") and (
                 state.attributes.get("assumed_state") is True
             ):
                 raise OpError(
@@ -185,12 +187,12 @@ class MusicPlayback:
             if isinstance(session := queue.flow, FlowSession):
                 # Плеер берёт поток ОДНИМ адресом на сессию: элементы сменяются внутри неё
                 # (`providers/music_flow.py`), новой команды на каждый трек не нужно.
-                return flow_output(self._flow, session, profile, opened, entity)
+                return flow_output(self._flow, session, target_profile, opened, target)
             if native is not None:
                 return native
             answer = await self._music.call(False, {"action": "stream", "id": item.id})
             return stream_output(
-                item, profile, answer,
+                item, target_profile, answer,
                 lambda id_, stream: self._links.with_address(id_, stream, opened),
             )
 
@@ -254,11 +256,13 @@ class MusicPlayback:
         async def load() -> tuple[tuple[MediaItem, ...], int]:
             return (item,), 0
         async def prepare(_item: MediaItem, opened: Callable[[], None]) -> Output:
-            state = self._home.source.get(entity)
+            target = queue.entity
+            target_profile = (self._tile_of(target) or tile)["stream"]
+            state = self._home.source.get(target)
             if not state or state.state in ("unknown", "unavailable"):
                 raise OpError("Этот плеер сейчас недоступен", 409)
             if isinstance(session := queue.flow, FlowSession):
-                return flow_output(self._flow, session, profile, opened, entity)
+                return flow_output(self._flow, session, target_profile, opened, target)
             return Output(url, str(data.get("media_content_type") or "music"))
         await queue.replace(load, prepare, None)
         await self.multiroom.wake(entity)
@@ -340,20 +344,22 @@ class MusicPlayback:
             return (item,), 0
 
         async def prepare(_item: MediaItem, opened: Callable[[], None]) -> Output:
-            state = source.get(entity)
+            target = queue.entity
+            target_profile = (self._tile_of(target) or tile)["stream"]
+            state = source.get(target)
             if not state or state.state in ("unknown", "unavailable") or (
-                profile.get("needsKnownState") and state.attributes.get("assumed_state") is True
+                target_profile.get("needsKnownState") and state.attributes.get("assumed_state") is True
             ):
                 raise OpError("Этот плеер сейчас недоступен", 409)
             if isinstance(session := queue.flow, FlowSession):
                 if not session.reading and (binary := await self._home.env.run(shutil.which, "ffmpeg")):
                     await session.warm_radio(binary)
-                return flow_output(self._flow, session, profile, opened, entity)
+                return flow_output(self._flow, session, target_profile, opened, target)
             # ⚠ Запуск подтверждает ВЛАДЕЛЕЦ, а не плеер: адрес у станции чужой (CDN источника), и
             # о себе такой плеер может не рассказывать вовсе. Команду приняла HA — этого довольно.
             return Output(
                 fields["media_content_id"], fields["media_content_type"],
-                opaque=profile.get("opaqueTrackId") is True, owner=True,
+                opaque=target_profile.get("opaqueTrackId") is True, owner=True,
             )
 
         await queue.replace(load, prepare, None)
@@ -398,6 +404,7 @@ class MusicPlayback:
             entity, self._home.source, self._home.env, self._changed, self._links.unwatch,
             flow=session,
         )
+        queue.in_group = lambda current: bool(self.multiroom.groups.get(current))
         if session is not None:
             self._configure_flow(session, queue, profile)
         return queue
@@ -407,12 +414,28 @@ class MusicPlayback:
         session.on_end = queue.flow_end
         session.fade_bytes = fade_window()
         session.delay_of = self._delay
+        session.on_reader_dropped = self.multiroom.on_reader_dropped
         # Одиночной колонке при ручном запуске и смене — начало пачкой (`FlowSession.prime_solo`).
         session.solo_burst_of = self._solo_burst
-        entity = queue.entity
         # Трек зазвучит, когда колонке ушёл его первый кадр, плюс её задержка: группа выровнена по
         # самой поздней системе, поэтому слышно всех через `max(latencyMs)` группы.
-        session.on_item_start = lambda item, at: queue.flow_started(item, at, self._latency.audible(entity))
+        session.on_item_start = lambda item, at: queue.flow_started(item, at, self._latency.audible(queue.entity))
+
+    def transfer_leader(self, old_leader: str, new_leader: str) -> None:
+        """Передать очередь и открытую сессию потока новому ведущему без прерывания звука."""
+        old_tile, new_tile = self._tile_of(old_leader), self._tile_of(new_leader)
+        if old_tile is None or new_tile is None:
+            return
+        if (stale := self._players.pop(new_leader, None)) is not None:
+            stale.close()
+        self._profiles.pop(new_leader, None)
+        self._flow.transfer(old_tile["id"], new_tile["id"])
+        queue = self._players.pop(old_leader, None)
+        self._profiles.pop(old_leader, None)
+        if queue is not None:
+            self._players[new_leader] = queue
+            self._profiles[new_leader] = (new_tile["id"], output_profile(new_tile["stream"]))
+            queue.rebind(new_leader)
 
     async def group_flow(self, tile: dict, entity: str) -> FlowSession:
         session = self._flow.session(tile["id"])

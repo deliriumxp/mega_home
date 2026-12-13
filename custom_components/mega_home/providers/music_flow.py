@@ -88,6 +88,7 @@ class FlowSession:
         # другого подтверждения нет и быть не может.
         self.on_read: Callable[[], None] | None = None
         self.on_read_player: str | None = None
+        self.on_reader_dropped: Callable[[str], None] | None = None
         # Окно фейда, байты PCM (0 — без него): кроссфейд доигранных элементов и гашение при ручной
         # смене. Очередь дома ставит одно на все колонки (`fade_window`, `FADE_MS`). ⚠ Раньше бралось из
         # описания ведущей плитки (`fadeMs`) и было только у Echo — остаток времён, когда через поток
@@ -273,6 +274,8 @@ class FlowSession:
         LOGGER.warning("Аудиопоток: очередь плеера %s переполнена", player)
         self._tape.close_reader(reader)
         self._readers.pop(reader, None)
+        if player and self.on_reader_dropped is not None and not self.reading_player(player):
+            self.on_reader_dropped(player)
 
     async def serve(
         self, write: Callable[[bytes], Awaitable[None]], decoder: Decoder,
@@ -432,6 +435,8 @@ class FlowSession:
                     LOGGER.warning("Аудиопоток: очередь плеера %s переполнена", player)
                     self._finish_reader(queue, discard=True)
                     self._readers.pop(queue)
+                    if player and self.on_reader_dropped is not None and not self.reading_player(player):
+                        self.on_reader_dropped(player)
                 else:
                     queue.put_nowait(chunk)
 

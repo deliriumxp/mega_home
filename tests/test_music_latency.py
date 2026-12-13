@@ -393,6 +393,26 @@ def test_проверка_играет_мелодию_на_колонках_со
     asyncio.run(run())
 
 
+def test_проверка_и_замер_сами_выводят_колонку_из_группы_вместо_отказа_409(tmp_path):
+    async def run():
+        service, home, readers = _measure_env(tmp_path)
+        home.data["tiles"].append(vendor_tile("media_player.sonos", "s1", "sync:sonos"))
+        home.source.states["media_player.echo"] = PlainState("playing")
+        home.source.states["media_player.sonos"] = PlainState("idle")
+        await service.call(False, {"action": "play_queue", "player": "echo", "ids": ["1"], "index": 0})
+        await service.group_command(home.data["tiles"][0], "join", {"group_members": ["media_player.sonos"]}, None)
+        assert service.multiroom.contains("media_player.echo")
+
+        token = (await service.call(False, {"action": "calibration_check", "players": [
+            {"player": "echo", "latencyMs": 100}, {"player": "s1", "latencyMs": 340}]}))["token"]
+        assert not service.multiroom.contains("media_player.echo")
+        assert await service.call(False, {"action": "calibration_stop", "token": token}) == {"stopped": True}
+        await asyncio.wait_for(asyncio.gather(*readers, return_exceptions=True), timeout=2)
+        service.close()
+
+    asyncio.run(run())
+
+
 def test_сдвиг_колонки_в_группе_кадрами_тишины_а_не_паузой(monkeypatch):
     """Пауза записи с пачкой накопленного давала колонке тот же запас в то же время — сдвиг пропадал."""
     from mega_home.providers import music_ffmpeg

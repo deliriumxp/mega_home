@@ -12,6 +12,7 @@ from ..core.ops_base import OpError
 from ..core.topics import MEDIA_GROUPS
 from .media_queue import pause_native
 from .music_flow import FlowSession
+from .music_group_watch import MusicGroupWatch
 
 if TYPE_CHECKING:
     from .music_playback import MusicPlayback
@@ -27,11 +28,16 @@ class MusicGroups:
         self.groups: dict[str, list[str]] = {}
         self._vendor: dict[str, str] = {}
         self._served: dict[str, str] = {}
+        self._watch = MusicGroupWatch(self)
 
     def clear(self) -> None:
+        self._watch.clear()
         self.groups.clear()
         self._vendor.clear()
         self._served.clear()
+
+    def on_reader_dropped(self, entity: str) -> None:
+        self._watch.on_reader_dropped(entity)
 
     def state_groups(self) -> dict[str, list[str]]:
         groups = {}
@@ -74,6 +80,7 @@ class MusicGroups:
                         self._vendor.pop(member, None)
                         self._served.pop(member, None)
         if changed:
+            self._watch.sync()
             self.playback._home.topics.bump(MEDIA_GROUPS)
 
     def _available(self, entity: str) -> bool:
@@ -136,6 +143,10 @@ class MusicGroups:
         return False
 
     async def _join_group(self, tile: dict, leader: str, requested: list[str]) -> dict | None:
+        with self._watch.suspend():
+            return await self._apply_join(tile, leader, requested)
+
+    async def _apply_join(self, tile: dict, leader: str, requested: list[str]) -> dict | None:
         owner = self.owner(leader)
         if owner is not None and owner != leader:
             owner_tile = self.playback._tile_of(owner)
@@ -249,63 +260,137 @@ class MusicGroups:
     def contains(self, entity: str) -> bool:
         return self.owner(entity) is not None
 
-    async def leave(self, entity: str) -> dict:
-        """Убрать выход после исполнения команды и пересчитать ведущего его системы."""
+    async def dissolve(self, entity: str) -> dict:
+        """Погасить всю группу целиком (явный «стоп» общей очереди)."""
         leader = self.owner(entity)
         if leader is None:
             return {"accepted": True}
-        members = self.groups[leader]
-        tile = self.playback._tile_of(leader)
-        # Только lookup: выход из группы не заводит пустую сессию (ревью 2026-11-24).
-        session = self.playback._flow.current(tile["id"]) if tile is not None else None
-
-        async def detach(member: str) -> None:
-            if not await self._vendor_leave(member):
-                await self.stop_player(member)
-                if session is not None:
-                    self.playback._flow.revoke(session, member)
-            if member in members:
-                members.remove(member)
-
-        try:
-            if entity == leader:
+        with self._watch.suspend():
+            members = self.groups.get(leader, [])
+            tile = self.playback._tile_of(leader)
+            session = self.playback._flow.current(tile["id"]) if tile is not None else None
+            try:
                 for member in reversed(members.copy()):
                     if member in self._vendor:
-                        await detach(member)
+                        await self._detach_member(member, members, session, stop=True)
                 for member in members.copy():
-                    await detach(member)
-                await detach(leader)
+                    await self._detach_member(member, members, session, stop=True)
+                await self._detach_member(leader, members, session, stop=True)
                 if tile is not None:
                     self.playback._drop_queue(leader, tile)
-            else:
-                followers = [member for member in members if self._vendor.get(member) == entity]
-                detached: list[str] = []
-                try:
-                    for member in followers:
-                        if await self._vendor_leave(member):
-                            detached.append(member)
-                    await detach(entity)
-                finally:
-                    for member in detached:
-                        members.remove(member)
-                for member in detached:
-                    members.append(member)
-                    try:
-                        await self.wake(leader, adding=member)
-                    except BaseException:
-                        if member in members:
-                            members.remove(member)
-                        raise
-        finally:
-            if not members or self._same_system(leader, members):
+            finally:
                 self.groups.pop(leader, None)
                 for member in members:
                     self._vendor.pop(member, None)
                     self._served.pop(member, None)
-            self.playback._home.topics.bump(MEDIA_GROUPS)
+                self._served.pop(leader, None)
+                self.playback._home.topics.bump(MEDIA_GROUPS)
         return {"accepted": True}
 
+    async def leave(self, entity: str, *, stop: bool = True) -> dict:
+        """Убрать одну колонку из группы; уходит ведущая — передать ведение следующему живому участнику."""
+        leader = self.owner(entity)
+        if leader is None:
+            return {"accepted": True}
+        with self._watch.suspend():
+            members = self.groups[leader]
+            tile = self.playback._tile_of(leader)
+            # Только lookup: выход из группы не заводит пустую сессию (ревью 2026-11-24).
+            session = self.playback._flow.current(tile["id"]) if tile is not None else None
+            active_leader = leader
+            try:
+                if entity == leader:
+                    successor = self._pick_successor(members) if session is not None and session.current is not None else None
+                    if successor is None:
+                        for member in reversed(members.copy()):
+                            if member in self._vendor:
+                                await self._detach_member(member, members, session, stop=True)
+                        for member in members.copy():
+                            await self._detach_member(member, members, session, stop=True)
+                        await self._detach_member(leader, members, session, stop=stop)
+                        if tile is not None:
+                            self.playback._drop_queue(leader, tile)
+                    else:
+                        active_leader = await self._handoff_leader(leader, successor, members, session, stop=stop)
+                else:
+                    followers = [member for member in members if self._vendor.get(member) == entity]
+                    detached: list[str] = []
+                    try:
+                        for member in followers:
+                            if await self._vendor_leave(member):
+                                detached.append(member)
+                        await self._detach_member(entity, members, session, stop=stop)
+                    finally:
+                        for member in detached:
+                            if member in members:
+                                members.remove(member)
+                    for member in detached:
+                        members.append(member)
+                        try:
+                            await self.wake(leader, adding=member)
+                        except BaseException:
+                            if member in members:
+                                members.remove(member)
+                            raise
+            finally:
+                remaining = self.groups.get(active_leader) or []
+                if not remaining or self._same_system(active_leader, remaining):
+                    self.groups.pop(active_leader, None)
+                    for member in remaining:
+                        self._vendor.pop(member, None)
+                        self._served.pop(member, None)
+                    if not remaining:
+                        self._served.pop(active_leader, None)
+                self.playback._home.topics.bump(MEDIA_GROUPS)
+        return {"accepted": True}
+
+    def _pick_successor(self, members: list[str]) -> str | None:
+        return next(
+            (m for m in members if m not in self._vendor and self._available(m)),
+            next((m for m in members if self._available(m)), None),
+        )
+
+    async def _detach_member(self, member: str, members: list[str], session: FlowSession | None, *, stop: bool) -> None:
+        if not await self._vendor_leave(member):
+            if stop:
+                await self.stop_player(member)
+            else:
+                self._served.pop(member, None)
+            if session is not None:
+                self.playback._flow.revoke(session, member)
+        if member in members:
+            members.remove(member)
+
+    async def _handoff_leader(
+        self, leader: str, successor: str, members: list[str], session: FlowSession, *, stop: bool,
+    ) -> str:
+        followers = [m for m in members if self._vendor.get(m) == leader and m != successor]
+        detached = [m for m in followers if await self._vendor_leave(m)]
+        if self._vendor.get(successor) == leader:
+            await self._vendor_leave(successor)
+        await self._detach_member(leader, members, session, stop=stop)
+        self.playback.transfer_leader(leader, successor)
+        rest = [m for m in members if m != successor and m not in detached]
+        self.groups.pop(leader, None)
+        self.groups[successor] = rest
+        if self._served.get(successor) != session.token and not session.reading_player(successor):
+            await self.playback.play_flow(session, successor)
+            self._served[successor] = session.token
+        for member in detached:
+            self.groups[successor].append(member)
+            try:
+                await self.wake(successor, adding=member)
+            except BaseException:
+                if member in self.groups.get(successor, ()):
+                    self.groups[successor].remove(member)
+                raise
+        return successor
+
     async def transport(self, leader: str, command: str, by: Any = None) -> dict:
+        with self._watch.suspend():
+            return await self._apply_transport(leader, command, by)
+
+    async def _apply_transport(self, leader: str, command: str, by: Any = None) -> dict:
         tile = self.playback._tile_of(leader)
         if tile is None:
             raise OpError("Ведущая колонка сейчас недоступна", 409)
@@ -387,6 +472,10 @@ class MusicGroups:
 
     async def wake(self, leader: str, adding: str | None = None) -> None:
         """Вычислить ведущих систем по всему составу, включая добавляемый выход."""
+        with self._watch.suspend():
+            await self._apply_wake(leader, adding)
+
+    async def _apply_wake(self, leader: str, adding: str | None = None) -> None:
         members = list(self.groups.get(leader, []))
         if adding is not None and adding not in members:
             members.append(adding)

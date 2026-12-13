@@ -136,8 +136,6 @@ class MusicLatency:
         entity = playback._entity(tile)
         if not entity or tile is None:
             raise OpError("Колонка для замера не найдена", 404)
-        if playback.multiroom.contains(entity):
-            raise OpError("Колонка в группе: разъедините её перед замером", 409)
         return tile, entity
 
     async def _start(self, speakers: list[tuple[dict, str]], delay_of: Callable[[str], int] | None) -> dict:
@@ -146,6 +144,10 @@ class MusicLatency:
         await asyncio.get_running_loop().run_in_executor(None, loop_pcm)
         for tile, entity in speakers:
             self.interrupt(entity)
+            if playback.multiroom.contains(entity):
+                await playback.multiroom.leave(entity)
+            else:
+                await playback.multiroom._detach_native(entity)
             playback._drop_queue(entity, tile)
         lead = speakers[0][0]["id"]
         session = playback._flow.session(lead)

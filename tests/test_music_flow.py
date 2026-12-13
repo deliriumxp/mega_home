@@ -75,9 +75,19 @@ class Source:
         return self.states.get(entity)
 
     def subscribe(self, entities, callback):
-        entity, = entities
-        self.callbacks[entity] = callback
-        return lambda: self.callbacks.pop(entity)
+        keys = list(entities)
+        for entity in keys:
+            self.callbacks.setdefault(entity, []).append(callback)
+
+        def unsubscribe():
+            for entity in keys:
+                listeners = self.callbacks.get(entity)
+                if listeners and callback in listeners:
+                    listeners.remove(callback)
+                    if not listeners:
+                        self.callbacks.pop(entity, None)
+
+        return unsubscribe
 
     async def call(self, domain, service, data, response, by):
         self.calls.append((domain, service, data))
@@ -85,7 +95,7 @@ class Source:
 
     def report(self, entity, state, **attrs):
         sample = self.states[entity] = PlainState(state, attrs)
-        if callback := self.callbacks.get(entity):
+        for callback in list(self.callbacks.get(entity, ())):
             callback(entity, sample)
 
 
@@ -1883,3 +1893,101 @@ def test_сборка_смешанной_группы_сбрасывает_од�
         service.close()
 
     asyncio.run(run())
+
+
+def test_остановленная_голосом_колонка_автоматически_исключается_из_группы(tmp_path, monkeypatch):
+    """Внешняя остановка участника выводит из группы только его; диалог с ассистентом и общая пауза — нет."""
+    from mega_home.providers import music_group_watch
+
+    monkeypatch.setattr(music_group_watch, "AUTO_LEAVE_GRACE_S", 0.03)
+
+    async def run():
+        service, home, _, _ = setup(tmp_path)
+        st1 = {**station_tile("media_player.st1"), "id": "st1"}
+        st1["stream"]["dialogStateAttr"] = "alice_state"
+        st2 = {**station_tile("media_player.st2"), "id": "st2"}
+        st2["stream"]["dialogStateAttr"] = "alice_state"
+        home.data["tiles"] = [flow_tile(True, "media_player.echo"), st1, st2]
+        for entity in ("media_player.echo", "media_player.st1", "media_player.st2"):
+            home.source.states[entity] = PlainState("playing")
+
+        await service.call(False, {"action": "play_queue", "player": "echo", "ids": ["1"], "index": 0})
+        await service.group_command(
+            home.data["tiles"][0], "join", {"group_members": ["media_player.st1", "media_player.st2"]}, None,
+        )
+        assert service.state_groups()["media_player.echo"] == [
+            "media_player.echo", "media_player.st1", "media_player.st2",
+        ]
+
+        # Короткий вопрос ассистенту: пауза во время SPEAKING с возвратом к playing не выкидывает колонку.
+        home.source.report("media_player.st1", "paused", alice_state="SPEAKING")
+        await asyncio.sleep(0.06)
+        assert "media_player.st1" in service.state_groups()["media_player.echo"]
+        home.source.report("media_player.st1", "playing", alice_state="IDLE")
+
+        # Общая пауза группы из приложения тоже никого не выкидывает.
+        await service.group_command(home.data["tiles"][0], "pause", {}, None)
+        home.source.report("media_player.st1", "paused", alice_state="IDLE")
+        home.source.report("media_player.st2", "paused", alice_state="IDLE")
+        await asyncio.sleep(0.06)
+        assert len(service.state_groups()["media_player.echo"]) == 3
+        await service.group_command(home.data["tiles"][0], "play", {}, None)
+        for entity in ("media_player.echo", "media_player.st1", "media_player.st2"):
+            home.source.report(entity, "playing", alice_state="IDLE")
+
+        # А «Алиса, стоп» на одной колонке (paused при alice_state == IDLE) исключает только её.
+        home.source.calls.clear()
+        home.source.report("media_player.st1", "paused", alice_state="IDLE")
+        await asyncio.sleep(0.08)
+        assert service.state_groups()["media_player.echo"] == ["media_player.echo", "media_player.st2"]
+        assert "media_player.st1" not in service.state_groups()
+        # Уже остановившейся колонке лишняя команда стопа/паузы не шлётся.
+        assert not any(c[2].get("entity_id") == "media_player.st1" for c in home.source.calls)
+        service.close()
+
+    asyncio.run(run())
+
+
+def test_остановка_ведущей_колонки_голосом_передаёт_поток_оставшимся_без_прерывания(tmp_path, monkeypatch):
+    """Остановили голосом саму ведущую колонку — остальные комнаты продолжают играть тот же поток."""
+    from mega_home.providers import music_group_watch
+
+    monkeypatch.setattr(music_group_watch, "AUTO_LEAVE_GRACE_S", 0.03)
+
+    async def run():
+        service, home, _, streams = setup(tmp_path, flow=False)
+        st1 = {**station_tile("media_player.st1"), "id": "st1"}
+        st2 = {**station_tile("media_player.st2"), "id": "st2"}
+        st3 = {**station_tile("media_player.st3"), "id": "st3"}
+        home.data["tiles"] = [st1, st2, st3]
+        for entity in ("media_player.st1", "media_player.st2", "media_player.st3"):
+            home.source.states[entity] = PlainState("playing")
+
+        await service.call(False, {"action": "play_queue", "player": "st1", "ids": ["1", "2"], "index": 0})
+        await service.group_command(st1, "join", {"group_members": ["media_player.st2", "media_player.st3"]}, None)
+        session = streams.current("st1")
+        assert session is not None
+        st2_url = streams.address(session, "media_player.st2")
+
+        # Ведущая st1 остановлена голосом → ведение переходит к st2, адрес потока st2 прежний.
+        home.source.calls.clear()
+        home.source.report("media_player.st1", "idle")
+        await asyncio.sleep(0.08)
+
+        assert streams.current("st2") is session
+        assert streams.address(session, "media_player.st2") == st2_url
+        assert service.state_groups()["media_player.st2"] == ["media_player.st2", "media_player.st3"]
+        assert "media_player.st1" not in service.state_groups()
+        assert "st2" in (await service.call(False, {"action": "playback_state"}))["players"]
+        assert not any(c[1] == "play_media" for c in home.source.calls)
+
+        # Остановили и st2 — осталась одна st3: играет одна на той же очереди без группы.
+        home.source.report("media_player.st2", "paused")
+        await asyncio.sleep(0.08)
+        assert service.state_groups() == {}
+        assert streams.current("st3") is session
+        assert "st3" in (await service.call(False, {"action": "playback_state"}))["players"]
+        service.close()
+
+    asyncio.run(run())
+

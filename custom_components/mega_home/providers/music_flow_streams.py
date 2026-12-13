@@ -79,6 +79,19 @@ class FlowStreams:
         if session is not None:
             self.retire(session)
 
+    def transfer(self, old_player: str, new_player: str) -> FlowSession | None:
+        """Передать открытую сессию новому ведущему без разрыва адресов участников."""
+        if old_player == new_player:
+            return self._by_player.get(old_player)
+        session = self._by_player.pop(old_player, None)
+        if session is None:
+            return None
+        previous = self._by_player.pop(new_player, None)
+        if previous is not None and previous is not session:
+            self.retire(previous)
+        self._by_player[new_player] = session
+        return session
+
     def close(self) -> None:
         for session in list(self._by_player.values()):
             self.retire(session)

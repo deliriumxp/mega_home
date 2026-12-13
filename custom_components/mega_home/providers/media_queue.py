@@ -91,6 +91,7 @@ class PlayerQueue:
         self._changed = changed
         self._unwatch_stream = unwatch_stream
         self._flow = flow
+        self.in_group: Callable[[str], bool] | None = None
         self.group_paused = False
         # Когда поток встал на паузу (`monotonic`): позиция элемента на паузе не идёт.
         self._paused_at: float | None = None
@@ -163,6 +164,22 @@ class PlayerQueue:
             return
         self.group_paused = paused
         self._hold(paused)
+        self._changed()
+
+    def rebind(self, entity: str) -> None:
+        """Передать очередь новому ведущему группы без остановки потока сессии."""
+        if self.entity == entity or self._closed:
+            return
+        if self._unsubscribe:
+            self._unsubscribe()
+            self._unsubscribe = None
+        self.entity = entity
+        if not self.group_paused:
+            self._hold(False)
+        if self._queue is not None:
+            if self._queue.attempt is not None:
+                self._queue.attempt.last = Sample.read(self._source.get(entity))
+            self._unsubscribe = self._source.subscribe([entity], self._observe)
         self._changed()
 
     def _hold(self, paused: bool) -> None:
@@ -435,6 +452,8 @@ class PlayerQueue:
         if prior is None:
             return
         if current.state in STOPPED:
+            if self.in_group is not None and self.in_group(self.entity):
+                return
             self.clear()
             return
         if current.state == "buffering":
@@ -442,8 +461,9 @@ class PlayerQueue:
         if output.flow:
             # Позицию очереди меняет декодер. HA сообщает позицию своего HTTP-выхода,
             # которая может обнулиться при буферизации или переподключении. Пауза самого плеера
-            # (пульт, приложение вендора) останавливает и позицию элемента.
-            self._hold(current.state == "paused")
+            # (пульт, приложение вендора) останавливает позицию только у одиночной колонки.
+            if self.in_group is None or not self.in_group(self.entity):
+                self._hold(current.state == "paused")
             attempt.last = current
             return
         opaque_match = output.opaque and current.identity == attempt.started.identity
