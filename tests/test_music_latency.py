@@ -452,3 +452,66 @@ def test_переподключение_колонки_не_обрыв(tmp_path,
         await asyncio.wait_for(asyncio.gather(*readers, return_exceptions=True), timeout=2)
 
     asyncio.run(run())
+
+
+def test_большой_сдвиг_хранится_в_ленте_дома_и_отдаётся_в_темпе_эфира_без_переполнения_буфера_колонки(monkeypatch):
+    """При сдвиге 4,8 с (200 кадров) быстрая колонка получает на старте только 1 с предзапаса, а не 242 кадра пачкой."""
+    from mega_home.providers import music_ffmpeg
+    from mega_home.providers.music_flow import PREROLL_FRAMES
+
+    monkeypatch.setattr(music_ffmpeg, "_silent_frame", b"S" * 960)
+
+    async def run():
+        session = FlowSession("t")
+        session.set_items((SimpleNamespace(id="a", source="a"),), 0)
+        shift_ms = [4800]
+        session.delay_of = lambda player: shift_ms[0] if player == "fast" else 0
+        data = b"".join(bytes([index % 251 + 1]) * 4 for index in range(1000))
+
+        async def source_of(item):
+            return item.source
+
+        async def decoder(_url, _start=0.0):
+            return FakeProcess([data], piece=4)
+
+        async def encoder(write):
+            index = 0
+
+            async def push(_chunk):
+                nonlocal index
+                tag = bytes([index % 250 + 1])
+                index += 1
+                await write(tag * 960)
+
+            async def stop():
+                pass
+
+            return SimpleNamespace(write=push, stop=stop)
+
+        fast: list[bytes] = []
+        slow: list[bytes] = []
+
+        async def write_fast(chunk):
+            fast.append(chunk)
+
+        async def write_slow(chunk):
+            slow.append(chunk)
+
+        session.source_of = source_of
+        t_fast = asyncio.create_task(session.serve(write_fast, decoder, encoder, "fast"))
+        t_slow = asyncio.create_task(session.serve(write_slow, decoder, encoder, "slow"))
+        await asyncio.sleep(0.25)
+        # Быстрая колонка не завалена 200 кадрами тишины разом: у обоих читателей один и тот же размер буфера (~1 с).
+        assert PREROLL_FRAMES <= len(fast) < PREROLL_FRAMES + 25
+        assert all(frame == b"S" * 960 for frame in fast)
+        assert len(slow) >= PREROLL_FRAMES
+        # Живое уменьшение сдвига до нуля перешагивает ленту на сервере без выброса 200 кадров пачкой в сокет.
+        before = len(fast)
+        shift_ms[0] = 0
+        await asyncio.sleep(0.12)
+        assert len(fast) - before < 12
+        assert fast[-1] != b"S" * 960
+        session.stop()
+        await asyncio.wait_for(asyncio.gather(t_fast, t_slow), timeout=2)
+
+    asyncio.run(run())

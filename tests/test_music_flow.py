@@ -1819,3 +1819,67 @@ def test_ведомая_колонка_вендорской_группы_упр�
         service.close()
 
     asyncio.run(run())
+
+
+def test_сборка_смешанной_группы_сбрасывает_одиночный_буфер_ведущего_и_даёт_сдвиг_с_первого_чтения(tmp_path):
+    """Ведущий после длинной одиночной пачки (`prime_solo`) перекомандуется один раз при добавлении другой системы,
+    а сдвиг группы виден уже внутри `play_media`, когда колонка открывает поток до возврата службы HA."""
+
+    async def run():
+        service, home, _catalog, streams = setup(tmp_path)
+        echo_tile = home.data["tiles"][0]
+        sonos = vendor_tile("media_player.sonos", "s1", "sync:sonos")
+        sonos["stream"]["latencyMs"] = 1200
+        heos = vendor_tile("media_player.heos", "h1", "sync:heos")
+        heos["stream"]["latencyMs"] = 1200
+        home.data["tiles"] += [sonos, heos]
+        home.source.states["media_player.sonos"] = PlainState("idle")
+        home.source.states["media_player.heos"] = PlainState("idle")
+
+        await service.call(False, {"action": "play_queue", "player": "echo", "ids": ["1"], "index": 0})
+        session = streams.session("echo")
+
+        async def encoder(write):
+            async def push(_chunk):
+                await write(b"F" * 960)
+
+            async def stop():
+                pass
+
+            return SimpleNamespace(write=push, stop=stop)
+
+        async def decoder(_url, _start=0.0):
+            return FakeProcess([b"x" * 4096] * 600, piece=4096)
+
+        echo_reader = asyncio.create_task(session.serve(AsyncMock(), decoder, encoder, "media_player.echo"))
+        await asyncio.sleep(0.05)
+        assert session._primed_player == "media_player.echo"
+
+        echo_tile["stream"]["latencyMs"] = 400
+        delays_inside_play: dict[str, int] = {}
+        orig_call = home.source.call
+
+        async def intercept(domain, service_name, data, response, by):
+            if service_name == "play_media" and data.get("entity_id") == "media_player.sonos":
+                delays_inside_play["echo"] = service._delay("media_player.echo")
+                delays_inside_play["sonos"] = service._delay("media_player.sonos")
+            await orig_call(domain, service_name, data, response, by)
+
+        home.source.call = intercept
+        home.source.calls.clear()
+        await service.group_command(echo_tile, "join", {"group_members": ["media_player.sonos"]}, None)
+        assert delays_inside_play == {"echo": 800, "sonos": 0}
+        played_entities = [c[2]["entity_id"] for c in home.source.calls if c[1] == "play_media"]
+        assert played_entities == ["media_player.echo", "media_player.sonos"]
+
+        # Добавление третьей колонки ведущего повторно не прерывает.
+        home.source.calls.clear()
+        await service.group_command(echo_tile, "join", {"group_members": ["media_player.sonos", "media_player.heos"]}, None)
+        played_entities = [c[2]["entity_id"] for c in home.source.calls if c[1] == "play_media"]
+        assert played_entities == ["media_player.heos"]
+
+        session.stop()
+        await asyncio.wait_for(echo_reader, timeout=2)
+        service.close()
+
+    asyncio.run(run())

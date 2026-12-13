@@ -181,8 +181,13 @@ class MusicGroups:
                     await self.leave(member)
                 else:
                     await self._detach_native(member)
-                await self.wake(leader, adding=member)
                 self.groups[leader].append(member)
+                try:
+                    await self.wake(leader, adding=member)
+                except BaseException:
+                    if member in self.groups.get(leader, ()):
+                        self.groups[leader].remove(member)
+                    raise
         finally:
             # `.get`, а не `[...]`: запись могла снять чистка состава между await'ами.
             confirmed = self.groups.get(leader) or []
@@ -284,8 +289,13 @@ class MusicGroups:
                     for member in detached:
                         members.remove(member)
                 for member in detached:
-                    await self.wake(leader, adding=member)
                     members.append(member)
+                    try:
+                        await self.wake(leader, adding=member)
+                    except BaseException:
+                        if member in members:
+                            members.remove(member)
+                        raise
         finally:
             if not members or self._same_system(leader, members):
                 self.groups.pop(leader, None)
@@ -400,7 +410,11 @@ class MusicGroups:
                 delegates.append(member)
             else:
                 rest.setdefault(system, []).append(member)
-        # Ведущий группы уже играет свой поток — ему не переотдаём (это оборвало бы звук).
+        # Если ведущий запускался один с длинной пачкой (`prime_solo`), его буфер глубже замерного (1 с):
+        # при сборке смешанной группы перекомандуем его один раз, чтобы он встал на общий предзапас ленты.
+        if len(delegates) >= 2 and session.take_primed(leader):
+            await self.playback.play_flow(session, leader)
+            self._served[leader] = session.token
         await self._give_stream(session, [member for member in delegates if member != leader and (adding is None or member == adding)])
         for system, members_of in rest.items():
             await self._vendor_join(heads[system], [member for member in members_of if adding is None or member == adding])

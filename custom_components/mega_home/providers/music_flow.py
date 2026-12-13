@@ -23,28 +23,26 @@ import contextlib
 from collections import deque
 from collections.abc import Awaitable, Callable
 
+from typing import Any
+
 from ..core.const import LOGGER
 from .music_fade import _Fader
 from .music_flow_feed import (
     PREFETCH_S, PREFETCH_WAIT_S, SILENCE_MS, Prefetch, buffer_radio_pcm, fade_out, read_head, silence, stop_process,
 )
+from .music_flow_tape import PREROLL_FRAMES, FrameTape, TapeReader, serve_pcm_queue
 from .music_ffmpeg import (
     FLOW_CHANNELS, FLOW_CHUNK, FLOW_RATE, FLOW_WIDTH, MP3_FRAME_MS, FlowProcess,
-    ffmpeg_decoder, ffmpeg_encoder, silent_frame,
+    ffmpeg_decoder, ffmpeg_encoder,
 )
 from .player_output import MediaItem
 
-# Буфер выхода вмещает сдвиг колонки группы до 20 с (`MAX_DELAY_MS`) плюс запас на запись в сокет:
-# пока колонке уходят кадры тишины сдвига, насос кладёт ей звук в эту очередь.
+# Буфер выхода для сырого PCM-режима в спеках без кодировщика.
 READER_QUEUE = 1000
 # Сколько насос ждёт, пока одиночная колонка переподключится после ручной смены (`prime_solo`).
 RECONNECT_HOLD_S = 5.0
 RADIO_RECONNECT_S = 10
 RADIO_RECONNECT_FRAMES = 20
-# Предзапас каждого читателя: последние кадры провода, ~1 с (кадр MP3 = 24 мс). ⚠ Одинаковый у всех:
-# задержка колонки должна быть свойством МОДЕЛИ, а не того, подключилась ли она первой. Раньше
-# хвост получал только первый читатель радио, и замер статической задержки зависел от порядка.
-PREROLL_FRAMES = 42
 RADIO_PCM_CHUNKS = 44  # До 15 с стерео PCM 48 кГц, по 64 КиБ.
 # Отсчётов PCM в кадре MP3 (CBR 48 кГц без резервуара): отсчёт N уходит плееру в кадре N // 1152.
 MP3_FRAME_SAMPLES = 1152
@@ -111,11 +109,13 @@ class FlowSession:
         self._playing = asyncio.Event()
         self._playing.set()
         # Устройство читает прямо сейчас: с открытым потоком команда плееру не нужна.
-        self._readers: dict[asyncio.Queue[bytes | None], str] = {}
+        self._readers: dict[Any, str] = {}
         self._opened: set[str] = set()
         self.retired = False
         self._pump: asyncio.Task[None] | None = None
         self._preroll: deque[bytes] = deque(maxlen=PREROLL_FRAMES)
+        self._tape = FrameTape()
+        self._primed_player: str | None = None
         self._radio_ready = asyncio.Event()
         # Свой звук элемента вместо декодера (калибровка: PCM делает дом). `None` — обычный декодер.
         self.generated: Callable[[MediaItem], FlowProcess | None] | None = None
@@ -149,6 +149,8 @@ class FlowSession:
         """Очередь и место в ней — от владельца (очереди дома). Меняет звук, не адрес."""
         self.items, self.index = tuple(items), index
         self._preroll.clear()
+        if self._pump is None or self._pump.done():
+            self._tape.reset()
         self._radio_ready.clear()
         self.seek_offset = 0.0
         self.switch.set()
@@ -198,6 +200,13 @@ class FlowSession:
     def resume(self) -> None:
         self._playing.set()
 
+    def take_primed(self, player: str) -> bool:
+        """Колонка читает поток с увеличенным одиночным буфером (`prime_solo`): группе нужен сброс."""
+        if self._primed_player != player:
+            return False
+        self._primed_player = None
+        return self.reading_player(player)
+
     def stop(self) -> None:
         """Остановить поток и декодер, в том числе при зависшем чтении источника."""
         self.items, self.index = (), 0
@@ -205,13 +214,15 @@ class FlowSession:
         self._radio_ready.clear()
         self._playing.set()
         self._burst_for, self._burst_frames = None, 0
+        self._primed_player = None
         self._release()
         self.switch.set()
+        self._tape.abort()
         pump = self._pump
         if pump is not None and not pump.cancelling() and pump is not asyncio.current_task(loop=pump.get_loop()):
             pump.cancel()
-        for queue in self._readers:
-            self._finish_reader(queue, discard=True)
+        for reader in list(self._readers):
+            self._finish_reader(reader, discard=True)
 
     @property
     def reading(self) -> bool:
@@ -222,6 +233,8 @@ class FlowSession:
         if self.retired or self.reading or not self.current or not self.current.source:
             return
         if self._pump is None or self._pump.done():
+            self._tape.reset()
+            self._tape.activate()
             self._pump = asyncio.create_task(self._run(
                 lambda url, start: ffmpeg_decoder(binary, url, start, radio=bool(self.current and self.current.source)),
                 lambda write: ffmpeg_encoder(binary, write),
@@ -240,16 +253,26 @@ class FlowSession:
         self._opened.discard(player)
 
     def disconnect(self, player: str) -> None:
-        for queue, owner in list(self._readers.items()):
+        if self._primed_player == player:
+            self._primed_player = None
+        for reader, owner in list(self._readers.items()):
             if owner == player:
-                self._readers.pop(queue)
-                self._finish_reader(queue, discard=True)
+                self._readers.pop(reader, None)
+                self._finish_reader(reader, discard=True)
 
-    def _finish_reader(self, queue: asyncio.Queue[bytes | None], *, discard: bool = False) -> None:
-        if discard or queue.full():
-            while not queue.empty():
-                queue.get_nowait()
-        queue.put_nowait(None)
+    def _finish_reader(self, reader: Any, *, discard: bool = False) -> None:
+        if isinstance(reader, TapeReader):
+            self._tape.close_reader(reader)
+            return
+        if discard or reader.full():
+            while not reader.empty():
+                reader.get_nowait()
+        reader.put_nowait(None)
+
+    def _drop_stalled_reader(self, reader: TapeReader, player: str) -> None:
+        LOGGER.warning("Аудиопоток: очередь плеера %s переполнена", player)
+        self._tape.close_reader(reader)
+        self._readers.pop(reader, None)
 
     async def serve(
         self, write: Callable[[bytes], Awaitable[None]], decoder: Decoder,
@@ -262,78 +285,75 @@ class FlowSession:
         придерживается и микшуется с головкой следующего — и на доигранном треке, и когда элемент
         сменили на ходу (станция, «дальше»).
 
-        `encoder` — провод сессии (MP3): звук идёт в него, а читателям отдаётся его выход. Фейд и
-        склейка остаются на PCM — кодировщик один на всю сессию. Без него (спеки) отдаётся PCM.
-
-        ⚠ Очередь читателя не ждёт: медленный (или ушедший) участник теряет свои куски, но НЕ
-        останавливает группу. Живой прибор тянет поток в темпе воспроизведения — очередь в
-        десятки секунд звука его не переполнит, а мёртвый (закрытый ответ) не должен вешать всех.
+        `encoder` — провод сессии (MP3): кадры складываются в серверную ленту истории (`FrameTape`),
+        и каждый читатель берёт их со сдвигом `delay_of` строго в темпе 1x без переполнения буфера
+        колонки. Без кодировщика (спеки) отдаётся сырой PCM.
         """
         if self.retired:
             return
-        queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=READER_QUEUE)
         if player:
             self.disconnect(player)
+        restart_pump = self._pump is None or self._pump.done()
+        if restart_pump:
+            self._tape.reset()
+            if encoder is not None:
+                self._tape.activate()
+        if encoder is not None or self._tape.active:
+            reader = TapeReader(player)
+            self._readers[reader] = player
+            self._opened.add(player)
+            burst_frames = self._consume_burst(player)
+            if restart_pump:
+                self._pump = asyncio.create_task(self._run(decoder, encoder))
+            try:
+                await self._tape.serve(
+                    reader, write, self._playing,
+                    lambda: float(self.delay_of(player)) if self.delay_of is not None else 0.0,
+                    lambda: self.confirm_write(player) if confirm_write and reader in self._readers else None,
+                    burst_frames=burst_frames,
+                )
+            except (ConnectionError, OSError) as error:
+                LOGGER.debug("Плеер %s: запись аудиопотока закрыта (%s)", player, type(error).__name__)
+            finally:
+                self._tape.close_reader(reader)
+                self._readers.pop(reader, None)
+                if self._primed_player == player and not self.reading_player(player):
+                    self._primed_player = None
+            return
+
+        queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=READER_QUEUE)
         for frame in self._preroll:
             queue.put_nowait(frame)
         self._readers[queue] = player
         self._opened.add(player)
-        if player and player == self._burst_for:
-            # Одиночная колонка переподключилась (`prime_solo`): начало — пачкой, насос снова идёт.
-            # Кто-то ещё уже читает — это группа, пачки нет.
-            if all(owner == player for owner in self._readers.values()):
-                self._reschedule = max(self._reschedule, self._burst_frames)
-            self._burst_for, self._burst_frames = None, 0
-            self._release()
-        # Задержка ЭТОГО плеера, уже применённая к его чтению, и остаток звука, который надо выбросить.
-        applied = 0.0
-        drop = 0
-        if self._pump is None or self._pump.done():
-            self._pump = asyncio.create_task(self._run(decoder, encoder))
+        self._consume_burst(player)
+        if restart_pump:
+            self._pump = asyncio.create_task(self._run(decoder, None))
         try:
-            while (chunk := await queue.get()) is not None:
-                await self._playing.wait()
-                if queue not in self._readers:
-                    break
-                # ⚠ Задержка ЖИВАЯ: правка в составе слышна сразу. Больше — колонке уходят кадры
-                # тишины, меньше — выбрасываем лишнее из уже полученного; перезапуска потока нет.
-                # ⚠⚠ Сдвиг — ДАННЫМИ, а не паузой записи: колонка начинает играть, набрав в буфер
-                # свой запас, и пауза с последующей пачкой накопленного давала ей тот же запас в то
-                # же время — сдвиг пропадал (проверка на объекте: Яндекс + HEOS заметно врозь).
-                want = float(self.delay_of(player)) if self.delay_of is not None else 0.0
-                if encoder is not None:
-                    want = round(want / MP3_FRAME_MS) * MP3_FRAME_MS
-                if want > applied:
-                    pad = silent_frame() if encoder is not None else None
-                    if pad is not None:
-                        for _ in range(round((want - applied) / MP3_FRAME_MS)):
-                            await write(pad)
-                    else:
-                        await asyncio.sleep((want - applied) / 1000)
-                    if queue not in self._readers:
-                        break
-                    applied = want
-                elif want < applied:
-                    if encoder is not None:
-                        drop += round((applied - want) / MP3_FRAME_MS)
-                    else:
-                        drop += int((applied - want) * FLOW_RATE / 1000) * FLOW_CHANNELS * FLOW_WIDTH
-                    applied = want
-                if drop:
-                    if encoder is not None:
-                        drop -= 1
-                        continue
-                    if len(chunk) <= drop:
-                        drop -= len(chunk)
-                        continue
-                    chunk, drop = chunk[drop:], 0
-                await write(chunk)
-                if confirm_write and queue in self._readers:
-                    self.confirm_write(player)
+            await serve_pcm_queue(
+                queue, write, self._playing, lambda: queue in self._readers,
+                lambda: float(self.delay_of(player)) if self.delay_of is not None else 0.0,
+                lambda: self.confirm_write(player) if confirm_write and queue in self._readers else None,
+            )
         except (ConnectionError, OSError) as error:
             LOGGER.debug("Плеер %s: запись аудиопотока закрыта (%s)", player, type(error).__name__)
         finally:
             self._readers.pop(queue, None)
+
+    def _consume_burst(self, player: str) -> int:
+        if not player or player != self._burst_for:
+            return 0
+        burst_frames = 0
+        # Одиночная колонка переподключилась (`prime_solo`): начало — пачкой, насос снова идёт.
+        # Кто-то ещё уже читает — это группа, пачки нет.
+        if all(owner == player for owner in self._readers.values()):
+            burst_frames = self._burst_frames
+            self._reschedule = max(self._reschedule, burst_frames)
+            if burst_frames > PREROLL_FRAMES:
+                self._primed_player = player
+        self._burst_for, self._burst_frames = None, 0
+        self._release()
+        return burst_frames
 
     def confirm_write(self, player: str) -> None:
         if self.on_read is not None and self.on_read_player in (None, player):
@@ -392,10 +412,11 @@ class FlowSession:
                 frames_out += 1
                 drained.set()
                 self._preroll.append(chunk)
+                await self._tape.append(chunk, self._readers, self._drop_stalled_reader, SOLE_READER_STALL_S)
                 if not self._readers and (item := self.current) is not None and item.source:
                     if len(self._preroll) >= RADIO_RECONNECT_FRAMES:
                         self._radio_ready.set()
-            readers = list(self._readers.items())
+            readers = [(q, p) for q, p in self._readers.items() if isinstance(q, asyncio.Queue)]
             if len(readers) == 1 and readers[0][0].full():
                 # ⚠ Единственный читатель — не повод снимать: плеер встал на паузу с пульта или из
                 # приложения вендора. Ждём его (декодер встаёт вместе с нами, трек не убегает), а
@@ -562,6 +583,8 @@ class FlowSession:
             prefetch.drop()
             if sink is not None:
                 await sink.stop()
+            self._tape.finish()
             self._preroll.clear()
-            for queue in list(self._readers):
-                self._finish_reader(queue)
+            for reader in list(self._readers):
+                if isinstance(reader, asyncio.Queue):
+                    self._finish_reader(reader)
