@@ -610,6 +610,9 @@ def test_размер_ядра_не_растёт_прикладной_логик
     `fps` до `split`, `extractplanes=y`/`fast_bilinear`/`boxblur`/`-skip_frame noref` и `ultrafast` превью;
     перевод `face.py` на NCHW + BLAS SGEMM (`im2col`, `gw3x3`, `maxpool`, in-place `relu`/`prelu`), кроп головы
     192 px, `limit_blas_threads()` и разрежение `PersonWatch.due()` после подтверждения. Замер — 14 253; планка — +40.
+    ⚠ 14 293 → 14 521 (0.6.93), п. 2 закрытого списка — полная статистика хранилища и записанного видео в `/state`
+    службы `recorder`: диск (`disk`), уборка (`cleanup`), объём видео/превью/прочего и разбивка по суткам в памяти
+    (`SegmentIndex.stats`, фоновый `fill_sizes` для дисков без лимита), битрейт и кэш по камерам. Замер — 14 481; планка — +40.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 14293
+    assert total <= 14521

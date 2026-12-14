@@ -53,7 +53,10 @@ class RecordSink:
         self.why = ""
         self.last_saved = 0.0
         self.saved = 0
+        self.saved_bytes = 0
         self.dropped = 0
+        self.cache_bytes = 0
+        self.cache_count = 0
         # Кусков, которые не читались и выброшены с отметкой (`recorder_damage.py`), с запуска дома.
         self.damaged, self.damaged_at = 0, 0.0
         # Готовые куски по списку ffmpeg: имя → длительность; прочитанная часть списка — смещением.
@@ -142,11 +145,13 @@ class RecordSink:
                 if not entry.name.endswith(".mkv"):
                     continue
                 try:
-                    size = entry.stat().st_size if self.in_ram else 0
+                    size = entry.stat().st_size
                 except OSError:
                     size = 0
                 out.append((Path(entry.path), size))
         out.sort(key=lambda item: item[0].name)
+        self.cache_count = len(out)
+        self.cache_bytes = sum(size for _, size in out)
         return out
 
     async def collect(self, final: bool = False) -> float:
@@ -203,8 +208,7 @@ class RecordSink:
                 self._listed.pop(path.name, None)
                 await self.rec.env.run(path.unlink, True)
                 continue
-            if self.in_ram:
-                self._measure(size, length)
+            self._measure(size, length)
             if not self.spec.motion_mode or self.wanted(start, start + length, now):
                 if self._saving is not None and not self._saving.done():
                     return
@@ -305,6 +309,7 @@ class RecordSink:
         # В индекс — после переноса: сорвавшийся перенос не оставляет в нём куска, которого нет.
         self.index.add(start, length, size)
         self.saved += 1
+        self.saved_bytes += size
         self.last_saved = start + length
 
     def wanted(self, start: float, stop: float, now: float) -> bool:
@@ -369,8 +374,11 @@ class RecordSink:
     def state(self) -> dict[str, Any]:
         return {
             "mode": "motion" if self.spec.motion_mode else "continuous",
+            "retainDays": self.spec.retain_days,
+            "inRam": self.in_ram,
             "why": self.why,
             "saved": self.saved,
+            "savedBytes": self.saved_bytes,
             "dropped": self.dropped,
             "damaged": self.damaged,
             "damagedAt": round(self.damaged_at, 3) or None,
@@ -378,4 +386,8 @@ class RecordSink:
             "motion": bool(self.windows and self.windows[-1][1] is None),
             "preview": self.preview.why if self.preview is not None else "",
             "shed": self.shed,
+            "streamBps": round(self.rate) if self.rate > 0 else None,
+            "cacheBytes": self.cache_bytes,
+            "cacheCount": self.cache_count,
+            "stored": self.index.stats(),
         }

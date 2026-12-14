@@ -97,7 +97,16 @@ class Recorder:
         # Обзор суток превью (`recorder_overview.py`): проход сторожа — фоном, не под замком записи, один за раз.
         self.overviews = Overviews(self.env)
         self._overview: asyncio.Future[None] | None = None
+        self._size_scan: asyncio.Future[None] | None = None
         self._problem_cache: tuple[tuple[Any, ...], float] | None = None
+        self._disk: dict[str, Any] | None = None
+        self._cleanup: dict[str, Any] = {
+            "lastAt": None,
+            "lastAgeTrimAt": None,
+            "lastSpaceTrimAt": None,
+            "reason": None,
+            "trimmedBytes": 0,
+        }
         self.faces: tuple[dict[str, Any], ...] = ()
         self.sightings = face.FaceSightings()
         self.face_sem = asyncio.Semaphore(1)
@@ -172,6 +181,7 @@ class Recorder:
             # Хранилище сменили: прежний диск или сетевая папка больше не нужны дому.
             await self.env.run(storage.unmount, storage.MOUNT_POINT)
         self.mount, self.local, self.limit, self.preview = mount, local, limit, preview
+        self._disk = None
         self.why = ""
 
     async def _start_api(self) -> None:
@@ -278,7 +288,12 @@ class Recorder:
                 self._storage_down = False
             self.why = ""
             await self._run_pipelines(record_on=True)
-        await self.env.run(clean, self.storage, self.sinks(), time.time(), self.limit)
+        now = time.time()
+        clean_res = await self.env.run(self._clean_and_probe, now)
+        if clean_res is not None:
+            self._record_clean(clean_res, now)
+        if (self._size_scan is None or self._size_scan.done()) and any(not s.index.sizes_loaded for s in self.sinks()):
+            self._size_scan = asyncio.ensure_future(self._fill_sizes_pass())
         if self._overview is None or self._overview.done():
             self._overview = asyncio.ensure_future(self._overview_pass())
         # Сила движения (`activity.py`): корзины забираются в цикле событий — их пишет детектор, — а
@@ -315,6 +330,41 @@ class Recorder:
             except Exception as err:  # noqa: BLE001
                 LOGGER.warning("Запись %s: начатое не сохранилось: %s", pipeline.plan.id, err)
 
+    def _clean_and_probe(self, now: float) -> dict[str, Any]:
+        """Уборка архива и снимок диска/монтирования в одном вызове исполнителя."""
+        res = clean(self.storage, self.sinks(), now, self.limit)
+        source, fs = storage.mount_of(self.storage, storage.mounted())
+        return {**res, "mount": source or None, "fs": fs or None}
+
+    def _record_clean(self, res: dict[str, Any], now: float) -> None:
+        if res.get("total") is not None:
+            self._disk = {
+                "total": res["total"],
+                "used": res["used"],
+                "free": res["free"],
+                "minFree": res["minFree"],
+                "limit": self.limit,
+                "local": self.local,
+                "fs": res.get("fs"),
+                "mount": res.get("mount"),
+                "updatedAt": round(now, 3),
+            }
+        self._cleanup["lastAt"] = round(now, 3)
+        if res.get("ageDroppedDays"):
+            self._cleanup["lastAgeTrimAt"] = round(now, 3)
+        if res.get("spaceDroppedSegments"):
+            self._cleanup["lastSpaceTrimAt"] = round(now, 3)
+            self._cleanup["reason"] = res.get("reason")
+            self._cleanup["trimmedBytes"] += int(res.get("spaceDroppedBytes") or 0)
+
+    async def _fill_sizes_pass(self) -> None:
+        try:
+            for sink in list(self.sinks()):
+                if not sink.index.sizes_loaded:
+                    await self.env.run(sink.index.fill_sizes)
+        except Exception as err:  # noqa: BLE001 — досчёт размеров не роняет запись
+            LOGGER.warning("Запись камер: подсчёт объёма архива не прошёл: %s", err)
+
     async def _overview_pass(self) -> None:
         try:
             await self.overviews.step(self.sinks())
@@ -323,12 +373,13 @@ class Recorder:
 
     async def _stop_all(self) -> None:
         supervisor, self._supervisor = self._supervisor, None
-        for task in (supervisor, self._overview):
+        for task in (supervisor, self._overview, self._size_scan):
             if task is not None:
                 task.cancel()
                 if isinstance(task, asyncio.Future):
                     await asyncio.gather(task, return_exceptions=True)
         self._overview = None
+        self._size_scan = None
         if self._pipe_unsubscribe is not None:
             self._pipe_unsubscribe()
             self._pipe_unsubscribe = None
@@ -378,7 +429,11 @@ class Recorder:
             "enabled": self._key not in (None, "null"),
             "storage": str(self.storage) if self.pipelines else None,
             "mount": {"type": self.mount.get("type"), "source": self.mount.get("source")} if self.mount else None,
+            "limit": self.limit,
             "limitGb": round(self.limit / 1024**3, 1) if self.limit else None,
+            "local": self.local,
+            "disk": self._disk,
+            "cleanup": dict(self._cleanup),
             "cache": sorted({str(s.cache.parent) for s in self.sinks()}) or None,
             "why": self.why,
             "cameras": {cid: pipeline.state() for cid, pipeline in self.pipelines.items()},

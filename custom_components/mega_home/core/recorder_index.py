@@ -126,16 +126,17 @@ def invalidate_day(day_dir: Path, kind: str | None = None) -> None:
                 del _closed_days[key]
 
 
-def scan_day(folder: Path) -> list[Segment]:
-    """Куски каталога дня по именам — только при загрузке индекса."""
+def _scan_day_raw(folder: Path, with_sizes: bool = False) -> tuple[list[Segment], int]:
+    """Куски каталога дня по именам (и при `with_sizes` — суммарный размер `.mkv` в одном проходе `scandir`)."""
     day_epoch = epoch_of(f"{folder.name.replace('-', '')}T000000")
     if day_epoch is None:
-        return []
+        return [], 0
     out: list[Segment] = []
+    video_size = 0
     try:
         it = os.scandir(folder)
     except OSError:
-        return out
+        return out, 0
     with it:
         for entry in it:
             match = SEGMENT_NAME.match(entry.name)
@@ -145,16 +146,65 @@ def scan_day(folder: Path) -> list[Segment]:
             hh, mm, ss = int(hms[0:2]), int(hms[2:4]), int(hms[4:6])
             if hh < 24 and mm < 60 and ss < 60:
                 out.append((day_epoch + hh * 3600 + mm * 60 + ss, int(match.group(2)) / 1000, Path(entry.path)))
-    return sorted(out)
+                if with_sizes:
+                    try:
+                        video_size += entry.stat().st_size
+                    except OSError:
+                        pass
+    return sorted(out), video_size
+
+
+def scan_day(folder: Path) -> list[Segment]:
+    """Куски каталога дня по именам — только при загрузке индекса."""
+    return _scan_day_raw(folder, with_sizes=False)[0]
+
+
+def _scan_day_extras(folder: Path) -> tuple[int, int]:
+    """Размеры служебных файлов дня: (`preview/` с обзорами, прочее — события, кадры, активность)."""
+    preview_size = 0
+    other_size = 0
+    try:
+        it = os.scandir(folder)
+    except OSError:
+        return 0, 0
+    with it:
+        for entry in it:
+            if entry.is_file(follow_symlinks=False):
+                if SEGMENT_NAME.match(entry.name):
+                    continue
+                try:
+                    other_size += entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+            elif entry.is_dir(follow_symlinks=False):
+                subtotal = 0
+                for root, _dirs, filenames in os.walk(entry.path):
+                    for fname in filenames:
+                        try:
+                            subtotal += os.stat(os.path.join(root, fname)).st_size
+                        except OSError:
+                            continue
+                if entry.name == "preview":
+                    preview_size += subtotal
+                else:
+                    other_size += subtotal
+    return preview_size, other_size
 
 
 class _Day:
-    __slots__ = ("begins", "lengths", "size")
+    __slots__ = ("begins", "lengths", "video_size", "preview_size", "other_size", "sized")
 
-    def __init__(self) -> None:
+    def __init__(self, sized: bool = True) -> None:
         self.begins: array[float] = array("d")
         self.lengths: array[int] = array("I")
-        self.size = 0
+        self.video_size = 0
+        self.preview_size = 0
+        self.other_size = 0
+        self.sized = sized
+
+    @property
+    def size(self) -> int:
+        return self.video_size + self.preview_size + self.other_size
 
 
 class SegmentIndex:
@@ -183,23 +233,17 @@ class SegmentIndex:
         for folder in sorted(self.root.iterdir()) if self.root.is_dir() else []:
             if not folder.is_dir() or not _DAY.match(folder.name):
                 continue
-            day = _Day()
-            for begin, length, path in scan_day(folder):
+            day = _Day(sized=sizes)
+            if sizes:
+                pieces, video_size = _scan_day_raw(folder, with_sizes=True)
+            else:
+                pieces, video_size = scan_day(folder), 0
+            for begin, length, _path in pieces:
                 day.begins.append(begin)
                 day.lengths.append(length_ms(length))
-                if sizes:
-                    day.size += path.stat().st_size
             if sizes and len(day.begins):
-                # Превью-видео дня (`recorder_preview.py`) и его обзор с кадрами (`recorder_overview.py`) — тоже
-                # объём: лимит считает всё, что лежит.
-                preview_dir = folder / "preview"
-                if preview_dir.is_dir():
-                    for root, _dirs, filenames in os.walk(preview_dir):
-                        for fname in filenames:
-                            try:
-                                day.size += os.stat(os.path.join(root, fname)).st_size
-                            except OSError:
-                                continue
+                day.video_size = video_size
+                day.preview_size, day.other_size = _scan_day_extras(folder)
             if len(day.begins):
                 days[folder.name] = day
         with self._lock:
@@ -219,14 +263,14 @@ class SegmentIndex:
         """Новый кусок; тот же момент повторно — замена (перезапуск в ту же секунду)."""
         name, ms = day_of(begin), length_ms(length)
         with self._loading, self._lock:
-            day = self._days.setdefault(name, _Day())
+            day = self._days.setdefault(name, _Day(sized=True))
             at = bisect_left(day.begins, begin)
             if at < len(day.begins) and day.begins[at] == begin:
                 day.lengths[at] = ms
             else:
                 day.begins.insert(at, begin)
                 day.lengths.insert(at, ms)
-            day.size += size
+            day.video_size += size
         return self._path(name, begin, ms)
 
     def account(self, begin: float, size: int) -> None:
@@ -234,7 +278,7 @@ class SegmentIndex:
         with self._lock:
             day = self._days.get(day_of(begin))
             if day is not None:
-                day.size = max(day.size + size, 0)
+                day.preview_size = max(day.preview_size + size, 0)
 
     def days(self) -> list[tuple[str, float, float]]:
         """Дни с записью: (имя дня UTC, первое начало, последнее начало)."""
@@ -329,7 +373,7 @@ class SegmentIndex:
             if at < len(day.begins) and day.begins[at] == begin:
                 del day.begins[at]
                 del day.lengths[at]
-                day.size = max(day.size - size, 0)
+                day.video_size = max(day.video_size - size, 0)
             if len(day.begins):
                 return None
             del self._days[name]
@@ -351,14 +395,14 @@ class SegmentIndex:
                 if n <= len(day.begins) and list(day.begins[:n]) == begins:
                     del day.begins[:n]
                     del day.lengths[:n]
-                    day.size = max(day.size - sum(s for _, s in pairs), 0)
+                    day.video_size = max(day.video_size - sum(s for _, s in pairs), 0)
                 else:
                     for begin, size in pairs:
                         at = bisect_left(day.begins, begin)
                         if at < len(day.begins) and day.begins[at] == begin:
                             del day.begins[at]
                             del day.lengths[at]
-                            day.size = max(day.size - size, 0)
+                            day.video_size = max(day.video_size - size, 0)
                 if not len(day.begins):
                     del self._days[name]
                     emptied.append(name)
@@ -376,10 +420,112 @@ class SegmentIndex:
         with self._lock:
             return sum(day.size for day in self._days.values())
 
+    @property
+    def sizes_loaded(self) -> bool:
+        with self._lock:
+            return self.loaded and all(day.sized for day in self._days.values())
 
-def clean(storage: Path, cameras: list[Any], now: float, limit: int = 0) -> None:
+    def fill_sizes(self) -> bool:
+        """Досчитать размеры дней, загруженных без `sizes=True` (USB/NAS без лимита), не тормозя старт."""
+        with self._lock:
+            pending = sorted(name for name, day in self._days.items() if not day.sized)
+        recent_cutoff = day_of(time.time() - 600)
+        for name in pending:
+            folder = self.root / name
+            if not folder.is_dir():
+                continue
+            if name >= recent_cutoff:
+                with self._loading:
+                    _pieces, video_size = _scan_day_raw(folder, with_sizes=True)
+                    preview_size, other_size = _scan_day_extras(folder)
+                    with self._lock:
+                        day = self._days.get(name)
+                        if day is not None and not day.sized:
+                            day.video_size = video_size
+                            day.preview_size = preview_size
+                            day.other_size = other_size
+                            day.sized = True
+            else:
+                _pieces, video_size = _scan_day_raw(folder, with_sizes=True)
+                preview_size, other_size = _scan_day_extras(folder)
+                with self._lock:
+                    day = self._days.get(name)
+                    if day is not None and not day.sized:
+                        day.video_size = video_size
+                        day.preview_size = preview_size
+                        day.other_size = other_size
+                        day.sized = True
+        return self.sizes_loaded
+
+    def stats(self) -> dict[str, Any]:
+        """Сырая статистика архива камеры из памяти: объём, границы, длительность и разбивка по UTC-дням."""
+        with self._lock:
+            days_out: list[dict[str, Any]] = []
+            all_sized = self.loaded
+            total_video = 0
+            total_preview = 0
+            total_other = 0
+            total_segments = 0
+            total_ms = 0
+            first: float | None = None
+            last: float | None = None
+            for name, day in sorted(self._days.items()):
+                if not day.begins:
+                    continue
+                day_ms = sum(day.lengths)
+                d_first = day.begins[0]
+                d_last = day.begins[-1] + day.lengths[-1] / 1000.0
+                if first is None or d_first < first:
+                    first = d_first
+                if last is None or d_last > last:
+                    last = d_last
+                total_segments += len(day.begins)
+                total_ms += day_ms
+                if day.sized:
+                    total_video += day.video_size
+                    total_preview += day.preview_size
+                    total_other += day.other_size
+                    d_bytes: int | None = day.size
+                    d_video: int | None = day.video_size
+                    d_preview: int | None = day.preview_size
+                    d_other: int | None = day.other_size
+                else:
+                    all_sized = False
+                    d_bytes = d_video = d_preview = d_other = None
+                days_out.append({
+                    "day": name,
+                    "bytes": d_bytes,
+                    "videoBytes": d_video,
+                    "previewBytes": d_preview,
+                    "otherBytes": d_other,
+                    "segments": len(day.begins),
+                    "recordedS": round(day_ms / 1000.0, 1),
+                    "first": round(d_first, 3),
+                    "last": round(d_last, 3),
+                })
+            return {
+                "loaded": self.loaded,
+                "sized": all_sized,
+                "bytes": (total_video + total_preview + total_other) if all_sized else None,
+                "videoBytes": total_video if all_sized else None,
+                "previewBytes": total_preview if all_sized else None,
+                "otherBytes": total_other if all_sized else None,
+                "segments": total_segments,
+                "recordedS": round(total_ms / 1000.0, 1),
+                "first": round(first, 3) if first is not None else None,
+                "last": round(last, 3) if last is not None else None,
+                "daysCount": len(days_out),
+                "days": days_out,
+            }
+
+
+def clean(storage: Path, cameras: list[Any], now: float, limit: int = 0) -> dict[str, Any]:
     """По сроку камеры — каталоги дней целиком (с `preview/`); по месту и по лимиту объёма (`limit`, байты:
     «локальный диск») — самые старые куски всех камер. `cameras` — `_Camera` записи (`spec`, `index`, `previews`)."""
+    age_dropped_days = 0
+    space_dropped_segments = 0
+    space_dropped_bytes = 0
+    trim_reason: str | None = None
     for camera in cameras:
         camera.index.ensure(bool(limit))
         cutoff = day_of(now - camera.spec.retain_days * 24 * 3600)
@@ -392,17 +538,24 @@ def clean(storage: Path, cameras: list[Any], now: float, limit: int = 0) -> None
                 invalidate_day(camera.index.root / name)
                 camera.index.drop_day(name)
                 camera.previews.drop_day(name)
+                age_dropped_days += 1
     # Шагами по 60 кусков (10 минут записи), не больше полусотни шагов за проход.
+    floor = LIMITED_MIN_FREE_BYTES if limit else MIN_FREE_BYTES
+    usage: Any = None
     for _step in range(50):
-        floor = LIMITED_MIN_FREE_BYTES if limit else MIN_FREE_BYTES
+        usage = shutil.disk_usage(storage)
         used = sum(camera.index.size() for camera in cameras) if limit else 0
-        if shutil.disk_usage(storage).free >= floor and (not limit or used <= limit):
+        low_space = usage.free < floor
+        over_limit = bool(limit and used > limit)
+        if not low_space and not over_limit:
             break
         # ⚠ По началу самого старого КУСКА, не по имени дня: при равенстве дней `min` брал первую камеру, и она теряла
         # сутки целиком, пока у второй лежали куски того же дня старше (.102 2026-10-27).
         heads = [(pieces[0][0], at, camera) for at, camera in enumerate(cameras) if (pieces := camera.index.oldest(1))]
         if not heads:
             break
+        if trim_reason is None:
+            trim_reason = "limit" if over_limit and not low_space else "space"
         camera = min(heads, key=lambda item: item[:2])[2]
         gone: list[tuple[float, int]] = []
         for begin, _length, path in camera.index.oldest(60):
@@ -412,14 +565,31 @@ def clean(storage: Path, cameras: list[Any], now: float, limit: int = 0) -> None
                 size = 0
             path.unlink(missing_ok=True)
             gone.append((begin, size))
+        space_dropped_segments += len(gone)
+        space_dropped_bytes += sum(s for _, s in gone)
         for emptied in camera.index.forget_batch(gone):
             # Сутки без кусков — и без их превью: каталог уходит целиком.
             shutil.rmtree(camera.index.root / emptied, ignore_errors=True)
             invalidate_day(camera.index.root / emptied)
             camera.previews.drop_day(emptied)
+    if usage is None or space_dropped_segments:
+        try:
+            usage = shutil.disk_usage(storage)
+        except OSError:
+            usage = None
     for item in PLAY_DIR.iterdir() if PLAY_DIR.is_dir() else []:
         try:
             if item.is_file() and now - item.stat().st_mtime > 6 * 3600:
                 item.unlink(missing_ok=True)
         except OSError:
             continue
+    return {
+        "total": usage.total if usage is not None else None,
+        "used": usage.used if usage is not None else None,
+        "free": usage.free if usage is not None else None,
+        "minFree": floor,
+        "ageDroppedDays": age_dropped_days,
+        "spaceDroppedSegments": space_dropped_segments,
+        "spaceDroppedBytes": space_dropped_bytes,
+        "reason": trim_reason,
+    }

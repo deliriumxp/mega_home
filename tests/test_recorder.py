@@ -1163,3 +1163,74 @@ def test_конкурентный_кэш_проб_потокобезопасен
 
     asyncio.run(scenario())
     assert errors == []
+
+
+def test_статистика_архива_и_фоновый_подсчёт_размеров(tmp_path: Path) -> None:
+    base = rec.epoch_of("20261023T100000")
+    assert base is not None
+    day1_dir = tmp_path / "onvif-aa" / "2026-10-23"
+    day2_dir = tmp_path / "onvif-aa" / "2026-10-24"
+    (day1_dir / "preview").mkdir(parents=True)
+    day2_dir.mkdir(parents=True)
+    (day1_dir / "100000-10000.mkv").write_bytes(b"a" * 500)
+    (day1_dir / "100010-10000.mkv").write_bytes(b"b" * 700)
+    (day1_dir / "preview" / "100000-600000.mp4").write_bytes(b"p" * 200)
+    (day1_dir / "activity.csv").write_bytes(b"c" * 50)
+    (day2_dir / "080000-15000.mkv").write_bytes(b"d" * 900)
+
+    camera = _camera(tmp_path)
+    camera.index.load(sizes=False)
+    before = camera.index.stats()
+    assert before["loaded"] is True
+    assert before["sized"] is False
+    assert before["bytes"] is None
+    assert before["segments"] == 3
+    assert before["recordedS"] == 35.0
+    assert before["daysCount"] == 2
+    assert before["first"] == base
+    assert before["last"] == rec.epoch_of("20261024T080000") + 15.0
+
+    assert camera.index.fill_sizes() is True
+    after = camera.index.stats()
+    assert after["sized"] is True
+    assert after["videoBytes"] == 2100
+    assert after["previewBytes"] == 200
+    assert after["otherBytes"] == 50
+    assert after["bytes"] == 2350
+    assert [d["day"] for d in after["days"]] == ["2026-10-23", "2026-10-24"]
+    assert after["days"][0]["bytes"] == 1450
+    assert after["days"][1]["bytes"] == 900
+
+
+def test_уборка_возвращает_метрики_диска_и_срезки_в_state(tmp_path: Path) -> None:
+    base = rec.epoch_of("20261023T120000")
+    assert base is not None
+    day_dir = tmp_path / "onvif-aa" / "2026-10-23"
+    day_dir.mkdir(parents=True)
+    for i in range(65):
+        p = day_dir / f"{12 + i // 60:02d}{i % 60:02d}00-10000.mkv"
+        p.write_bytes(b"x" * 100)
+    camera = _camera(tmp_path)
+    recorder = camera.rec
+    recorder.limit = 1000
+    recorder.local = True
+    camera.index.load(sizes=True)
+
+    res = rec.clean(tmp_path, [camera], base + 7200, limit=1000)
+    assert res["total"] > 0 and res["free"] >= 0
+    assert res["spaceDroppedSegments"] == 60
+    assert res["spaceDroppedBytes"] == 6000
+    assert res["reason"] == "limit"
+
+    recorder._record_clean({**res, "fs": "ext4", "mount": "/dev/sda1"}, base + 7200)
+    st = recorder.state()
+    assert st["limit"] == 1000
+    assert st["local"] is True
+    assert st["disk"]["total"] == res["total"]
+    assert st["disk"]["fs"] == "ext4"
+    assert st["cleanup"]["reason"] == "limit"
+    assert st["cleanup"]["trimmedBytes"] == 6000
+    cam_st = st["cameras"]["onvif-aa"]
+    assert cam_st["retainDays"] == camera.spec.retain_days
+    assert cam_st["stored"]["segments"] == 5
+    assert cam_st["stored"]["bytes"] == 500
