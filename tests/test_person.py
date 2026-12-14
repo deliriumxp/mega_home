@@ -29,6 +29,15 @@ def test_сеть_из_пакета_грузится_и_отвечает_как_
         assert out[1] == pytest.approx(expected, abs=1e-3)
 
 
+def test_быстрая_сеть_грузится_по_варианту_fast() -> None:
+    model = person.load(np, variant="fast")
+    assert model["size"] == 96 and model["person"] == 1 and model["scale"] == pytest.approx(1.0 / 255.0)
+    for value, expected in ((0.0, 0.0202), (0.5, 0.0355), (1.0, 0.0185)):
+        out = person.forward(np, model["layers"], np.full((96, 96, 3), value, np.float32))
+        assert out.shape == (2,) and out.sum() == pytest.approx(1.0, abs=1e-5)
+        assert out[1] == pytest.approx(expected, abs=1e-3)
+
+
 def test_вырез_квадратный_с_запасом_и_внутри_кадра() -> None:
     # Узкая фигура в рост — квадрат по большей стороне с запасом 20 %.
     assert person.square((100, 100, 140, 300), 1000, 800) == (0, 80, 240, 320)

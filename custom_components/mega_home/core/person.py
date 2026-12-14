@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any
 
 MODEL = Path(__file__).with_name("person_model.npz")
+MODEL_FAST = Path(__file__).with_name("person_model_fast.npz")
+MODELS = {"accurate": MODEL, "fast": MODEL_FAST}
 # Запас выреза вокруг пятна: рамка движения у́же человека (стоящие части тела не меняются).
 MARGIN = 0.2
 # BMP: заголовок файла 14 байт, размер файла — в байтах 2..6.
@@ -37,11 +39,12 @@ def has_pillow() -> bool:
     return importlib.util.find_spec("PIL") is not None
 
 
-def load(np: Any, path: Path = MODEL) -> dict[str, Any]:
+def load(np: Any, path: Path = MODEL, *, variant: str | None = None) -> dict[str, Any]:
     """Слои сети из `.npz` — один раз на процесс (в исполнителе)."""
-    key = str(path)
+    target = MODELS.get(variant, path) if variant else path
+    key = str(target)
     if key not in _cache:
-        with np.load(path) as data:
+        with np.load(target) as data:
             layers = []
             saves = data["saves"] if "saves" in data else None
             pads = data["pads"] if "pads" in data else None

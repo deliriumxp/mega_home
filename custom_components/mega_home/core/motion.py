@@ -387,8 +387,9 @@ async def _person_setup(loop: asyncio.AbstractEventLoop, np: Any, spec: dict[str
     options = spec.get("person")
     if not isinstance(options, dict):
         return None, None, PersonTune()
+    variant = options.get("model") if isinstance(options.get("model"), str) else None
     try:
-        model = await loop.run_in_executor(None, person.load, np)
+        model = await loop.run_in_executor(None, lambda: person.load(np, variant=variant))
     except (OSError, KeyError, ValueError) as err:
         LOGGER.warning("Сеть «человек» не загрузилась, детекция людей выключена: %s", err)
         return None, None, PersonTune()
