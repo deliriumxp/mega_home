@@ -72,3 +72,45 @@ def test_face_embed_закрыт_от_бандла_и_проверяет_вхо�
     s1, d1, s2, d2 = asyncio.run(scenario())
     assert s1 == 400 and d1["ok"] is False
     assert s2 == 422 and d2["ok"] is False and "не найдено" in d2["error"]
+
+
+def test_снимки_лиц_в_кольце_и_маршруты_закрыты_от_бандла() -> None:
+    assert _installer_only("path", "/face-sightings") is not None
+    assert _installer_only("path", "/face-sightings/abc.jpg") is not None
+
+    from types import SimpleNamespace
+
+    env = SimpleNamespace(
+        run=lambda fn, *a: asyncio.get_running_loop().run_in_executor(None, fn, *a),
+        spawn=lambda coro, _name: asyncio.ensure_future(coro),
+        session=lambda: None,
+    )
+    recorder = rec.Recorder(env, subscribe=lambda _fn: (lambda: None), publish=lambda *_a, **_kw: None)
+    item = recorder.sightings.record(
+        "onvif-aa", match=None, best_score=0.12, face_info={"w": 64, "h": 72},
+        det_ms=80.0, rec_ms=95.0, vector=[0.1] * 512, crop=b"\xff\xd8fake",
+    )
+
+    async def scenario() -> tuple[list, bytes, dict, int, list]:
+        runner = await start_api(recorder)
+        try:
+            async with TestClient(TestServer(runner.app)) as client:
+                listing = (await (await client.get("/face-sightings")).json())["sightings"]
+                photo = await (await client.get(f"/face-sightings/{item['id']}.jpg")).read()
+                vec = await (await client.get(f"/face-sightings/{item['id']}/vector")).json()
+                assign_res = await client.post(
+                    f"/face-sightings/{item['id']}/assign", json={"personId": "f_1", "name": "Иван"},
+                )
+                after = (await (await client.get("/face-sightings")).json())["sightings"]
+                await client.delete(f"/face-sightings/{item['id']}")
+                assert (await (await client.get("/face-sightings")).json())["sightings"] == []
+                return listing, photo, vec, assign_res.status, after
+        finally:
+            await runner.cleanup()
+            services.unregister(rec.SERVICE)
+
+    listing, photo, vec, assign_status, after = asyncio.run(scenario())
+    assert len(listing) == 1 and listing[0]["camera"] == "onvif-aa" and "vector" not in listing[0]
+    assert photo == b"\xff\xd8fake"
+    assert vec["ok"] is True and len(vec["vector"]) == 512
+    assert assign_status == 200 and after[0]["assigned"] == {"id": "f_1", "name": "Иван"}

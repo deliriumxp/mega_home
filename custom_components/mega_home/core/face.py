@@ -11,6 +11,8 @@ from __future__ import annotations
 import io
 import json
 import time
+import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -276,6 +278,90 @@ def embed_jpeg(np: Any, raw: bytes, score_thr: float = 0.6) -> dict[str, Any]:
     }
 
 
+def _crop_face_jpeg(rgb: Any, fbox: tuple[float, float, float, float], size: int = 160) -> bytes:
+    """Квадратный кроп найденного лица с небольшим запасом вокруг головы → JPEG (для выбора жильца)."""
+    from PIL import Image  # noqa: PLC0415
+
+    h, w = rgb.shape[:2]
+    x1, y1, x2, y2 = fbox
+    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    side = max(x2 - x1, y2 - y1) * 1.65
+    half = side / 2.0
+    l = max(0, int(round(cx - half)))
+    t = max(0, int(round(cy - half * 1.1)))
+    r = min(w, int(round(cx + half)))
+    b = min(h, int(round(cy + half * 0.9)))
+    if r - l < 8 or b - t < 8:
+        return b""
+    crop = Image.fromarray(rgb[t:b, l:r]).resize((size, size), Image.Resampling.BILINEAR)
+    buf = io.BytesIO()
+    crop.save(buf, format="JPEG", quality=82)
+    return buf.getvalue()
+
+
+class FaceSightings:
+    """Кольцо последних снимков лиц с камер в памяти контроллера (без записи на флеш)."""
+
+    def __init__(self, maxlen: int = 48) -> None:
+        self._items: deque[dict[str, Any]] = deque(maxlen=maxlen)
+
+    def record(
+        self,
+        camera: str,
+        *,
+        match: dict[str, Any] | None,
+        best_score: float,
+        face_info: dict[str, Any],
+        det_ms: float,
+        rec_ms: float,
+        vector: list[float],
+        crop: bytes,
+    ) -> dict[str, Any]:
+        sid = uuid.uuid4().hex[:12]
+        item = {
+            "id": sid,
+            "at": int(time.time() * 1000),
+            "camera": camera,
+            "match": match,
+            "bestScore": round(best_score, 3),
+            "w": int(face_info.get("w") or 0),
+            "h": int(face_info.get("h") or 0),
+            "detMs": round(det_ms, 1),
+            "recMs": round(rec_ms, 1),
+            "assigned": None,
+            "vector": vector,
+            "crop": crop,
+        }
+        self._items.append(item)
+        return item
+
+    def list(self) -> list[dict[str, Any]]:
+        return [
+            {k: v for k, v in item.items() if k not in ("vector", "crop")}
+            for item in reversed(self._items)
+        ]
+
+    def get(self, sid: str) -> dict[str, Any] | None:
+        for item in self._items:
+            if item["id"] == sid:
+                return item
+        return None
+
+    def mark_assigned(self, sid: str, person_id: str, name: str) -> bool:
+        item = self.get(sid)
+        if item is None:
+            return False
+        item["assigned"] = {"id": person_id, "name": name}
+        return True
+
+    def delete(self, sid: str) -> bool:
+        for idx, item in enumerate(self._items):
+            if item["id"] == sid:
+                del self._items[idx]
+                return True
+        return False
+
+
 def recognize_jpeg(
     np: Any,
     raw: bytes,
@@ -286,7 +372,7 @@ def recognize_jpeg(
 ) -> dict[str, Any]:
     """Найти лицо на кадре камеры и сравнить с эталонами дома (в исполнителе)."""
     began = time.thread_time()
-    if not profiles or not DET_MODEL.is_file() or not REC_MODEL.is_file():
+    if not DET_MODEL.is_file() or not REC_MODEL.is_file():
         return {"match": None, "face": None, "detMs": 0.0, "recMs": 0.0, "spent": 0.0}
     try:
         rgb = _crop_region(_open_rgb(raw), box, scale_from)
@@ -308,6 +394,7 @@ def recognize_jpeg(
     t1 = time.perf_counter()
     vec = embed(np, rec, align(np, rgb, pts))
     rec_ms = (time.perf_counter() - t1) * 1000
+    crop = _crop_face_jpeg(rgb, fbox)
     best_sim, best_profile = -1.0, None
     for profile in profiles:
         for ref in profile.get("vectors") or ():
@@ -325,6 +412,8 @@ def recognize_jpeg(
         "match": match,
         "face": face_info,
         "bestScore": round(best_sim, 3) if best_profile is not None else 0.0,
+        "vector": [round(float(v), 4) for v in vec],
+        "crop": crop,
         "detMs": round(det_ms, 1),
         "recMs": round(rec_ms, 1),
         "spent": time.thread_time() - began,

@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import services, storage
+from . import face, services, storage
 from .const import LOGGER
 from .host import Host
 from .recorder_cache import RAM_PER_CAMERA, cap_bytes, memory_available, ram_fits, shed  # noqa: F401
@@ -99,6 +99,7 @@ class Recorder:
         self._overview: asyncio.Future[None] | None = None
         self._problem_cache: tuple[tuple[Any, ...], float] | None = None
         self.faces: tuple[dict[str, Any], ...] = ()
+        self.sightings = face.FaceSightings()
 
     def sinks(self) -> list[RecordSink]:
         """Запись всех камер — делят память кэша (`RecordSink.guard_once`) и уборку."""

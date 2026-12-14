@@ -37,6 +37,7 @@ class Mark:
     stop: float | None = None
     labels: list[str] = field(default_factory=list)
     spans: dict[str, list[list[int | None]]] = field(default_factory=dict)
+    person: str | None = None
     picture: bytes | None = None
     # Лёг ли кусок записи в окно; записано ли в файл то, что знаем сейчас.
     recorded: bool = False
@@ -55,6 +56,8 @@ class Mark:
         }
         if self.spans:
             out["spans"] = {k: [list(pair) for pair in pairs] for k, pairs in self.spans.items()}
+        if self.person:
+            out["person"] = self.person
         return out
 
 
@@ -120,6 +123,17 @@ class EventMarks:
             return
         mark.picture = picture
         mark.dirty = True
+
+    def identify(self, name: str) -> None:
+        """Подписать открытую (или только что закрытую) метку именем опознанного жильца."""
+        if not name or not self.marks:
+            return
+        mark = self._open() or self.marks[-1]
+        if "person" not in mark.labels:
+            return
+        if mark.person != name:
+            mark.person = name
+            mark.dirty = True
 
     def recorded(self, start: float, stop: float, pre_s: float, post_s: float) -> None:
         """Кусок записи `[start, stop]` лёг в хранилище: метки, чьё окно с запасом он задевает, — записанные."""

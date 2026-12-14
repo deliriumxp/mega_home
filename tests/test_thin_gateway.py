@@ -598,6 +598,10 @@ def test_размер_ядра_не_растёт_прикладной_логик
     (`POST /face-embed` в `recorder_api.py`), фоновый запуск на старте человека в `video_pipeline.py`; а также
     интервалы присутствия человека (`spans`/`unlabel` в `recorder_events.py`, `ago` в `motion.py`) для длительности
     на ленте архива. Замер — 13 953; планка — замер плюс 40.
+    ⚠ 13 993 → 14 159 (0.6.90), п. 2 закрытого списка — отдельный учёт нагрузки детекции людей (`person:<камера>`),
+    кольцо снимков лиц в памяти контроллера (`FaceSightings` в `face.py`, маршруты `/face-sightings*` в
+    `recorder_api.py`, выборка лучшего неопознанного лица в `video_pipeline.py`) и запись имени опознанного жильца
+    в метку события (`EventMarks.identify`). Замер — 14 119; планка — замер плюс 40.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 13993
+    assert total <= 14159

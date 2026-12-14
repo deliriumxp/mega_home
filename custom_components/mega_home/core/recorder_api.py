@@ -70,6 +70,11 @@ async def start_api(recorder: Recorder) -> web.AppRunner:
     app.router.add_post("/mount", _preview_mount)
     app.router.add_delete("/mount", _preview_unmount)
     app.router.add_post("/face-embed", _face_embed)
+    app.router.add_get("/face-sightings", _face_sightings)
+    app.router.add_get("/face-sightings/{sid}.jpg", _face_sighting_photo)
+    app.router.add_get("/face-sightings/{sid}/vector", _face_sighting_vector)
+    app.router.add_post("/face-sightings/{sid}/assign", _face_sighting_assign)
+    app.router.add_delete("/face-sightings/{sid}", _face_sighting_delete)
     add_routes(app, recorder)
     add_event_routes(app, recorder)
     add_probe_routes(app, recorder)
@@ -91,8 +96,8 @@ def _installer_only(what: str, value: str) -> str | None:
         return "состояние записи смотрит инсталлятор через менеджер"
     if path == "/probe" or path.startswith("/probe/"):
         return "поток камеры проверяет инсталлятор через менеджер"
-    if path == "/face-embed":
-        return "эталоны лиц добавляет инсталлятор через менеджер"
+    if path in ("/face-embed", "/face-sightings") or path.startswith("/face-sightings/"):
+        return "эталоны и снимки лиц настраивает инсталлятор через менеджер"
     # Поток сессии читает свой go2rtc на петле; телефону он идёт WebRTC, а не дверью.
     if path.startswith("/sessions/") and path.endswith(".ts"):
         return "поток просмотра читает go2rtc дома"
@@ -508,3 +513,49 @@ async def _face_embed(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "в системе нет numpy"}, status=503)
     result = await recorder.env.run(face.embed_jpeg, np, raw)
     return web.json_response(result, status=200 if result.get("ok") else 422)
+
+
+async def _face_sightings(request: web.Request) -> web.Response:
+    recorder: Recorder = request.app[_RECORDER]
+    return web.json_response({"sightings": recorder.sightings.list()})
+
+
+async def _face_sighting_photo(request: web.Request) -> web.Response:
+    recorder: Recorder = request.app[_RECORDER]
+    item = recorder.sightings.get(request.match_info["sid"])
+    if item is None or not item.get("crop"):
+        raise web.HTTPNotFound(text='{"error": "снимок не найден"}', content_type="application/json")
+    return web.Response(body=item["crop"], content_type="image/jpeg", headers={"Cache-Control": IMMUTABLE})
+
+
+async def _face_sighting_vector(request: web.Request) -> web.Response:
+    recorder: Recorder = request.app[_RECORDER]
+    item = recorder.sightings.get(request.match_info["sid"])
+    if item is None or not item.get("vector"):
+        raise web.HTTPNotFound(text='{"error": "снимок не найден"}', content_type="application/json")
+    return web.json_response({
+        "ok": True,
+        "vector": item["vector"],
+        "face": {"w": item["w"], "h": item["h"]},
+        "detMs": item["detMs"],
+        "recMs": item["recMs"],
+    })
+
+
+async def _face_sighting_assign(request: web.Request) -> web.Response:
+    recorder: Recorder = request.app[_RECORDER]
+    body = await _body(request)
+    pid = str(body.get("personId") or "").strip()
+    name = str(body.get("name") or "").strip()
+    if not pid or not name:
+        return _refused("нужны personId и name")
+    if not recorder.sightings.mark_assigned(request.match_info["sid"], pid, name):
+        raise web.HTTPNotFound(text='{"error": "снимок не найден"}', content_type="application/json")
+    return web.json_response({"ok": True})
+
+
+async def _face_sighting_delete(request: web.Request) -> web.Response:
+    recorder: Recorder = request.app[_RECORDER]
+    if not recorder.sightings.delete(request.match_info["sid"]):
+        raise web.HTTPNotFound(text='{"error": "снимок не найден"}', content_type="application/json")
+    return web.json_response({"ok": True})

@@ -112,7 +112,7 @@ class CameraPipeline:
     def _face_cfg(self) -> float | None:
         person_cfg = (self.plan.detect.params.get("person") if self.plan.detect else None) or {}
         cfg = person_cfg.get("face") if isinstance(person_cfg, dict) else None
-        if not isinstance(cfg, dict) or not self.rec.faces:
+        if not isinstance(cfg, dict):
             return None
         try:
             return min(max(float(cfg.get("threshold", 0.35)), 0.15), 0.9)
@@ -157,12 +157,11 @@ class CameraPipeline:
             np = await self.rec.env.run(importlib.import_module, "numpy")
         except ImportError:
             return
+        best_unknown: dict[str, Any] | None = None
         for attempt in range(3):
             if attempt:
                 await asyncio.sleep(1.0)
             profiles = self.rec.faces
-            if not profiles:
-                return
             raw = await self._face_frame()
             if not raw:
                 continue
@@ -181,6 +180,19 @@ class CameraPipeline:
                 float(res.get("detMs") or 0.0), float(res.get("recMs") or 0.0),
             )
             if match is not None:
+                if res.get("vector") and res.get("crop") and finfo:
+                    self.rec.sightings.record(
+                        self.plan.id,
+                        match=match,
+                        best_score=float(res.get("bestScore") or 0.0),
+                        face_info=finfo,
+                        det_ms=float(res.get("detMs") or 0.0),
+                        rec_ms=float(res.get("recMs") or 0.0),
+                        vector=res["vector"],
+                        crop=res["crop"],
+                    )
+                if self.record is not None:
+                    self.record.events.identify(match["name"])
                 self._matched_face = (match["id"], match["name"])
                 self.rec.publish(
                     self.plan.id, SOURCE, "face",
@@ -188,6 +200,23 @@ class CameraPipeline:
                     local=True,
                 )
                 return
+            if res.get("vector") and res.get("crop") and finfo:
+                area = int(finfo.get("w") or 0) * int(finfo.get("h") or 0)
+                if best_unknown is None or area > best_unknown["_area"]:
+                    best_unknown = {**res, "_area": area}
+                if not profiles:
+                    break
+        if best_unknown is not None:
+            self.rec.sightings.record(
+                self.plan.id,
+                match=None,
+                best_score=float(best_unknown.get("bestScore") or 0.0),
+                face_info=best_unknown["face"],
+                det_ms=float(best_unknown.get("detMs") or 0.0),
+                rec_ms=float(best_unknown.get("recMs") or 0.0),
+                vector=best_unknown["vector"],
+                crop=best_unknown["crop"],
+            )
 
     def person_shot(self, picture: bytes) -> None:
         if self.record is not None:
@@ -344,7 +373,9 @@ class CameraPipeline:
         run = motion.MotionLoop(
             np, params, emit=self.emit, on_motion=self.motion_changed if own else None, on_share=self.share,
             on_person_shot=self.person_shot,
-            load_key=f"cam:{self.plan.id}:{spec.key}", person=(watch, model, tune) if watch is not None else None,
+            load_key=f"cam:{self.plan.id}:{spec.key}",
+            person_load_key=f"person:{self.plan.id}",
+            person=(watch, model, tune) if watch is not None else None,
         )
         self._loops[spec.key] = run
         # Детекция идёт — её события значимы и их молчание тоже (`event_sensors.py`); снимает `_retire`.
