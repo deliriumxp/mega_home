@@ -36,6 +36,7 @@ class Mark:
     start: float
     stop: float | None = None
     labels: list[str] = field(default_factory=list)
+    spans: dict[str, list[list[int | None]]] = field(default_factory=dict)
     picture: bytes | None = None
     # Лёг ли кусок записи в окно; записано ли в файл то, что знаем сейчас.
     recorded: bool = False
@@ -46,7 +47,15 @@ class Mark:
         return str(int(self.start * 1000))
 
     def row(self) -> dict[str, Any]:
-        return {"id": self.id, "start": int(self.start * 1000), "stop": None if self.stop is None else int(self.stop * 1000), "labels": self.labels}
+        out: dict[str, Any] = {
+            "id": self.id,
+            "start": int(self.start * 1000),
+            "stop": None if self.stop is None else int(self.stop * 1000),
+            "labels": self.labels,
+        }
+        if self.spans:
+            out["spans"] = {k: [list(pair) for pair in pairs] for k, pairs in self.spans.items()}
+        return out
 
 
 class EventMarks:
@@ -65,16 +74,43 @@ class EventMarks:
     def close(self, at: float) -> None:
         mark = self._open()
         if mark is not None:
-            mark.stop, mark.dirty = max(at, mark.start), True
+            mark.stop = max(at, mark.start)
+            end_ms = int(mark.stop * 1000)
+            for pairs in mark.spans.values():
+                if pairs and pairs[-1][1] is None:
+                    pairs[-1][1] = max(end_ms, int(pairs[-1][0] or end_ms))
+            mark.dirty = True
 
-    def label(self, name: str, picture: bytes | None) -> None:
+    def label(self, name: str, picture: bytes | None, at: float | None = None) -> None:
         """Ярлык окну, которое идёт; его кадр — снимок ярлыка (участок с человеком), если он есть."""
         mark = self._open()
-        if mark is None or name in mark.labels:
+        if mark is None:
             return
-        mark.labels.append(name)
+        added = name not in mark.labels
+        if added:
+            mark.labels.append(name)
+        opened = False
+        if at is not None:
+            pairs = mark.spans.setdefault(name, [])
+            if not pairs or pairs[-1][1] is not None:
+                pairs.append([int(max(at, mark.start) * 1000), None])
+                opened = True
+        if not added and not opened:
+            return
         if picture:
             mark.picture = picture
+        mark.dirty = True
+
+    def unlabel(self, name: str, at: float) -> None:
+        """Закрыть открытый интервал ярлыка (например, человек ушёл из кадра внутри окна движения)."""
+        mark = self._open()
+        if mark is None:
+            return
+        pairs = mark.spans.get(name)
+        if not pairs or pairs[-1][1] is not None:
+            return
+        start_ms = int(pairs[-1][0] or 0)
+        pairs[-1][1] = max(int(at * 1000), start_ms)
         mark.dirty = True
 
     def update_picture(self, name: str, picture: bytes) -> None:

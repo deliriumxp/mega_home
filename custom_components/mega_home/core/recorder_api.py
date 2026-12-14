@@ -54,7 +54,7 @@ _PROBE_LOCK = threading.Lock()
 
 
 async def start_api(recorder: Recorder) -> web.AppRunner:
-    app = web.Application()
+    app = web.Application(client_max_size=4 * 1024**2)
     app[_RECORDER] = recorder
     app.router.add_get("/days", _days)
     app.router.add_get("/segments", _segments)
@@ -69,6 +69,7 @@ async def start_api(recorder: Recorder) -> web.AppRunner:
     app.router.add_post("/folders", _make_folder)
     app.router.add_post("/mount", _preview_mount)
     app.router.add_delete("/mount", _preview_unmount)
+    app.router.add_post("/face-embed", _face_embed)
     add_routes(app, recorder)
     add_event_routes(app, recorder)
     add_probe_routes(app, recorder)
@@ -90,6 +91,8 @@ def _installer_only(what: str, value: str) -> str | None:
         return "состояние записи смотрит инсталлятор через менеджер"
     if path == "/probe" or path.startswith("/probe/"):
         return "поток камеры проверяет инсталлятор через менеджер"
+    if path == "/face-embed":
+        return "эталоны лиц добавляет инсталлятор через менеджер"
     # Поток сессии читает свой go2rtc на петле; телефону он идёт WebRTC, а не дверью.
     if path.startswith("/sessions/") and path.endswith(".ts"):
         return "поток просмотра читает go2rtc дома"
@@ -479,3 +482,29 @@ def _file_size(path: Any) -> int:
         return path.stat().st_size
     except OSError:
         return 0
+
+
+async def _face_embed(request: web.Request) -> web.Response:
+    """Извлечь вектор лица из загруженного фото на самом контроллере (инсталлятор, некоммерческий тест)."""
+    import base64  # noqa: PLC0415
+    import importlib  # noqa: PLC0415
+
+    from . import face  # noqa: PLC0415
+
+    recorder: Recorder = request.app[_RECORDER]
+    body = await _body(request)
+    encoded = body.get("image")
+    if not isinstance(encoded, str) or not encoded:
+        return web.json_response({"ok": False, "error": "не передано изображение"}, status=400)
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, TypeError):
+        return web.json_response({"ok": False, "error": "некорректный base64"}, status=400)
+    if len(raw) > 3 * 1024**2:
+        return web.json_response({"ok": False, "error": "изображение слишком большое (до 3 МБ)"}, status=400)
+    try:
+        np = await recorder.env.run(importlib.import_module, "numpy")
+    except ImportError:
+        return web.json_response({"ok": False, "error": "в системе нет numpy"}, status=503)
+    result = await recorder.env.run(face.embed_jpeg, np, raw)
+    return web.json_response(result, status=200 if result.get("ok") else 422)

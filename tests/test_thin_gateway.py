@@ -592,6 +592,12 @@ def test_размер_ядра_не_растёт_прикладной_логик
     поддержка MobileNetV2 Wake Vision (`add`, явный `pad`, `scale`, быстрые `dw`/2D-`conv`, один декод кадра на все
     области в `person.py`), разбиение движения на связные области за 3 кадра, допуск джиттера и сброс серии в
     `motion.py`, обновление лучшего снимка открытой метки в `recorder_events.py`. Замер — 13 479; планка — замер плюс 40.
+    ⚠ 13 519 → 13 993 (0.6.89), п. 2 закрытого списка — экспериментальное локальное распознавание лиц
+    (только некоммерческий тест на контроллере): исполнитель ONNX-графов на numpy (`face.py`, YuNet + MobileFaceNet),
+    раздел `video.faces` (`video_spec.py`, `recorder.py`), извлечение эталонного вектора на контроллере
+    (`POST /face-embed` в `recorder_api.py`), фоновый запуск на старте человека в `video_pipeline.py`; а также
+    интервалы присутствия человека (`spans`/`unlabel` в `recorder_events.py`, `ago` в `motion.py`) для длительности
+    на ленте архива. Замер — 13 953; планка — замер плюс 40.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 13519
+    assert total <= 13993

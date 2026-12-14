@@ -1,0 +1,331 @@
+"""Экспериментальное распознавание лиц на контроллере (ТОЛЬКО НЕКОММЕРЧЕСКОЕ ИСПОЛЬЗОВАНИЕ).
+
+Связка: YuNet (`face_det.npz`, MIT, 119 КБ) → выравнивание по 5 точкам 112×112 → MobileFaceNet
+(`face_rec.npz`, WebFace600K, только некоммерческий тест на реальном железе, ~3 МБ).
+Исполнитель — чистый numpy + Pillow, без `onnxruntime`, OpenCV и `homeassistant.*`.
+Модели грузятся лениво при первом вызове; если распознавание лиц не включено, память не тратится.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+DET_MODEL = Path(__file__).with_name("face_det.npz")
+REC_MODEL = Path(__file__).with_name("face_rec.npz")
+# Стандартная разметка 5 опорных точек (глаза, нос, уголки рта) для 112×112.
+_DST_5 = (
+    (38.2946, 51.6963),
+    (73.5318, 51.5014),
+    (56.0252, 71.7366),
+    (41.5493, 92.3655),
+    (70.7299, 92.2041),
+)
+MIN_FACE_PX = 28
+
+_cache: dict[str, dict[str, Any]] = {}
+
+
+def load_graph(np: Any, path: Path) -> dict[str, Any]:
+    """Загрузить ONNX-граф из `.npz` один раз на процесс (в исполнителе)."""
+    key = str(path)
+    if key not in _cache:
+        with np.load(path) as data:
+            meta = json.loads(data["meta"].tobytes().decode("utf-8"))
+            ops = []
+            for idx, spec in enumerate(meta["ops"]):
+                item = dict(spec)
+                wk = f"w{idx}"
+                if wk in data:
+                    w = data[wk].astype(np.float32)
+                    if f"{wk}_s" in data:
+                        s = data[f"{wk}_s"].astype(np.float32)
+                        bc = [1] * w.ndim
+                        bc[0] = len(s)
+                        w = w * s.reshape(bc)
+                    item["w"] = w
+                    if item["op"] == "conv":
+                        cout, kh, kw, cin_g = w.shape
+                        if item["g"] == 1:
+                            if kh == 1 and kw == 1:
+                                item["wt"] = np.ascontiguousarray(w.reshape(cout, cin_g).T)
+                            else:
+                                item["wk"] = np.ascontiguousarray(w.transpose(1, 2, 3, 0))
+                        elif item["g"] == cout and cin_g == 1:
+                            item["dw"] = np.ascontiguousarray(w.transpose(1, 2, 0, 3).reshape(kh, kw, cout))
+                        else:
+                            item["gw"] = np.ascontiguousarray(
+                                w.reshape(item["g"], cout // item["g"], kh, kw, cin_g).transpose(2, 3, 0, 4, 1)
+                            )
+                    elif item["op"] == "fc":
+                        item["wt"] = np.ascontiguousarray(w.T)
+                if f"b{idx}" in data:
+                    item["bias"] = data[f"b{idx}"].astype(np.float32)
+                ops.append(item)
+            _cache[key] = {"ops": ops, "outputs": meta["outputs"]}
+    return _cache[key]
+
+
+def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
+    """Прямой проход NHWC-графа (YuNet / MobileFaceNet) на чистом numpy."""
+    reg: dict[int, Any] = {0: x}
+    for item in graph["ops"]:
+        op = item["op"]
+        inp = reg[item["in"][0]]
+        if op == "conv":
+            s = item["s"]
+            pt, pl, pb, pr = item["p"]
+            h, wi, c = inp.shape
+            if pt or pb or pl or pr:
+                src = np.zeros((h + pt + pb, wi + pl + pr, c), dtype=np.float32)
+                src[pt : pt + h, pl : pl + wi] = inp
+            else:
+                src = inp
+            if "wt" in item:
+                y = (src.reshape(src.shape[0] * src.shape[1], c) @ item["wt"]).reshape(src.shape[0], src.shape[1], -1)
+            elif "wk" in item:
+                wk = item["wk"]
+                kh, kw = wk.shape[:2]
+                oh, ow = (src.shape[0] - kh) // s + 1, (src.shape[1] - kw) // s + 1
+                y = src[0 : oh * s : s, 0 : ow * s : s] @ wk[0, 0]
+                for dy in range(kh):
+                    for dx in range(kw):
+                        if dy or dx:
+                            y += src[dy : dy + oh * s : s, dx : dx + ow * s : s] @ wk[dy, dx]
+            elif "dw" in item:
+                dw = item["dw"]
+                kh, kw = dw.shape[:2]
+                oh, ow = (src.shape[0] - kh) // s + 1, (src.shape[1] - kw) // s + 1
+                y = np.empty((oh, ow, c), dtype=np.float32)
+                tmp = np.empty_like(y)
+                np.multiply(src[0 : oh * s : s, 0 : ow * s : s], dw[0, 0], out=y)
+                for dy in range(kh):
+                    for dx in range(kw):
+                        if dy or dx:
+                            np.multiply(src[dy : dy + oh * s : s, dx : dx + ow * s : s], dw[dy, dx], out=tmp)
+                            y += tmp
+            else:
+                gw = item["gw"]
+                kh, kw, g, cin_g, cout_g = gw.shape
+                oh, ow = (src.shape[0] - kh) // s + 1, (src.shape[1] - kw) // s + 1
+                y = np.zeros((oh, ow, g, cout_g), dtype=np.float32)
+                tmp = np.empty_like(y)
+                for dy in range(kh):
+                    for dx in range(kw):
+                        sl = src[dy : dy + oh * s : s, dx : dx + ow * s : s].reshape(oh, ow, g, cin_g)
+                        for ic in range(cin_g):
+                            np.multiply(sl[:, :, :, ic : ic + 1], gw[dy, dx, :, ic, :], out=tmp)
+                            y += tmp
+                y = y.reshape(oh, ow, g * cout_g)
+            if "bias" in item:
+                y += item["bias"]
+        elif op == "relu":
+            y = np.maximum(inp, 0.0)
+        elif op == "prelu":
+            neg = np.minimum(inp, 0.0)
+            neg *= item["w"]
+            y = np.maximum(inp, 0.0)
+            y += neg
+        elif op == "sigmoid":
+            y = 1.0 / (1.0 + np.exp(-np.clip(inp, -50.0, 50.0)))
+        elif op == "maxpool":
+            h, wi, c = inp.shape
+            s = item["s"]
+            oh, ow = h // s, wi // s
+            y = inp[: oh * s, : ow * s].reshape(oh, s, ow, s, c).max(axis=(1, 3))
+        elif op == "upsample2":
+            y = np.repeat(np.repeat(inp, 2, axis=0), 2, axis=1)
+        elif op == "add":
+            y = inp + reg[item["in"][1]]
+        elif op == "flatten":
+            y = inp.transpose(2, 0, 1).reshape(-1)
+        elif op == "fc":
+            y = inp @ item["wt"]
+            if "bias" in item:
+                y += item["bias"]
+        else:
+            raise ValueError(f"неизвестная операция {op}")
+        reg[item["out"]] = y
+    return [reg[o] for o in graph["outputs"]]
+
+
+def _iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    inter = max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / max(union, 1.0)
+
+
+def detect(np: Any, det_model: dict[str, Any], img_rgb: Any, score_thr: float = 0.65, max_w: int = 480) -> list[tuple[float, tuple[float, float, float, float], Any]]:
+    """Найти лица и 5 точек через YuNet; возвращает список `(уверенность, (x0,y0,x1,y1), pts5)`."""
+    from PIL import Image  # noqa: PLC0415
+
+    orig_w, orig_h = img_rgb.size
+    scale = min(1.0, max_w / max(orig_w, orig_h))
+    w, h = max(int(round(orig_w * scale)), 1), max(int(round(orig_h * scale)), 1)
+    small = img_rgb.resize((w, h), Image.Resampling.BILINEAR) if scale < 1.0 else img_rgb
+    pw, ph = (w + 31) // 32 * 32, (h + 31) // 32 * 32
+    arr = np.zeros((ph, pw, 3), dtype=np.float32)
+    arr[:h, :w] = np.asarray(small, dtype=np.float32)[:, :, ::-1]
+    outs = run_graph(np, det_model, arr)
+    found = []
+    for idx, stride in enumerate((8, 16, 32)):
+        cls = outs[idx].reshape(-1)
+        obj = outs[idx + 3].reshape(-1)
+        bbox = outs[idx + 6].reshape(-1, 4)
+        kps = outs[idx + 9].reshape(-1, 10)
+        scores = np.sqrt(np.clip(cls, 0.0, 1.0) * np.clip(obj, 0.0, 1.0))
+        cols = pw // stride
+        for k in np.where(scores >= score_thr)[0]:
+            r, c = divmod(int(k), cols)
+            cx = (c + bbox[k, 0]) * stride / scale
+            cy = (r + bbox[k, 1]) * stride / scale
+            bw = float(np.exp(bbox[k, 2])) * stride / scale
+            bh = float(np.exp(bbox[k, 3])) * stride / scale
+            pts = np.zeros((5, 2), dtype=np.float32)
+            for p in range(5):
+                pts[p, 0] = (c + kps[k, 2 * p]) * stride / scale
+                pts[p, 1] = (r + kps[k, 2 * p + 1]) * stride / scale
+            found.append((float(scores[k]), (cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2), pts))
+    found.sort(key=lambda item: -item[0])
+    kept: list[tuple[float, tuple[float, float, float, float], Any]] = []
+    for item in found:
+        if all(_iou(item[1], other[1]) < 0.3 for other in kept):
+            kept.append(item)
+    return kept
+
+
+def align(np: Any, img_rgb: Any, pts: Any) -> Any:
+    """Выровнять лицо по 5 точкам в квадрат 112×112 RGB (преобразование подобия)."""
+    from PIL import Image  # noqa: PLC0415
+
+    a_rows, b_rows = [], []
+    for (sx, sy), (dx, dy) in zip(pts, _DST_5):
+        a_rows.append((dx, -dy, 1.0, 0.0))
+        b_rows.append(float(sx))
+        a_rows.append((dy, dx, 0.0, 1.0))
+        b_rows.append(float(sy))
+    a, b, tx, ty = np.linalg.lstsq(np.array(a_rows, np.float32), np.array(b_rows, np.float32), rcond=None)[0]
+    return img_rgb.transform((112, 112), Image.Transform.AFFINE, (float(a), float(-b), float(tx), float(b), float(a), float(ty)), resample=Image.Resampling.BILINEAR)
+
+
+def embed(np: Any, rec_model: dict[str, Any], aligned_rgb: Any) -> Any:
+    """Нормированный 512-мерный вектор выровненного лица 112×112 RGB."""
+    arr = (np.asarray(aligned_rgb, dtype=np.float32) - 127.5) * (1.0 / 127.5)
+    vec = run_graph(np, rec_model, arr)[0].reshape(-1)
+    norm = float(np.linalg.norm(vec))
+    return vec / norm if norm > 1e-8 else vec
+
+
+def _open_rgb(raw: bytes) -> Any:
+    from PIL import Image  # noqa: PLC0415
+
+    opened = Image.open(io.BytesIO(raw))
+    rgb = opened if opened.mode == "RGB" else opened.convert("RGB")
+    rgb.load()
+    return rgb
+
+
+def _crop_region(img_rgb: Any, box: tuple[float, float, float, float] | None, scale_from: tuple[int, int] | None) -> Any:
+    if box is None or scale_from is None:
+        return img_rgb
+    w, h = img_rgb.size
+    x0, y0 = box[0] * w / scale_from[0], box[1] * h / scale_from[1]
+    x1, y1 = box[2] * w / scale_from[0], box[3] * h / scale_from[1]
+    # Запас ×1,4 вокруг области движения, чтобы голова и лицо точно вошли в вырез.
+    side = min(max(x1 - x0, y1 - y0) * 1.4, w, h)
+    if side < 160:
+        side = min(max(side, 240.0), w, h)
+    left = int(min(max((x0 + x1 - side) / 2, 0), w - side))
+    top = int(min(max((y0 + y1 - side) / 2, 0), h - side))
+    return img_rgb.crop((left, top, int(left + side), int(top + side)))
+
+
+def embed_jpeg(np: Any, raw: bytes, score_thr: float = 0.6) -> dict[str, Any]:
+    """Извлечь эталонный вектор лица из загруженного фото (вызывается службой `recorder` при добавлении жильца)."""
+    if not DET_MODEL.is_file() or not REC_MODEL.is_file():
+        return {"ok": False, "error": "Модели распознавания лиц отсутствуют в интеграции"}
+    try:
+        rgb = _open_rgb(raw)
+    except (OSError, ValueError) as err:
+        return {"ok": False, "error": f"Не удалось прочитать изображение: {err}"}
+    det = load_graph(np, DET_MODEL)
+    rec = load_graph(np, REC_MODEL)
+    t0 = time.perf_counter()
+    faces = detect(np, det, rgb, score_thr=score_thr, max_w=640)
+    det_ms = (time.perf_counter() - t0) * 1000
+    if not faces:
+        return {"ok": False, "error": "Лицо на фото не найдено", "detMs": round(det_ms, 1)}
+    # Берём самое крупное лицо среди найденных.
+    faces.sort(key=lambda item: -((item[1][2] - item[1][0]) * (item[1][3] - item[1][1])))
+    fscore, fbox, pts = faces[0]
+    fw, fh = int(round(fbox[2] - fbox[0])), int(round(fbox[3] - fbox[1]))
+    if fw < MIN_FACE_PX or fh < MIN_FACE_PX:
+        return {"ok": False, "error": f"Лицо слишком мелкое ({fw}×{fh} px, нужно от {MIN_FACE_PX} px)", "detMs": round(det_ms, 1)}
+    t1 = time.perf_counter()
+    vec = embed(np, rec, align(np, rgb, pts))
+    rec_ms = (time.perf_counter() - t1) * 1000
+    return {
+        "ok": True,
+        "vector": [round(float(v), 4) for v in vec],
+        "face": {"w": fw, "h": fh, "score": round(fscore, 3)},
+        "detMs": round(det_ms, 1),
+        "recMs": round(rec_ms, 1),
+    }
+
+
+def recognize_jpeg(
+    np: Any,
+    raw: bytes,
+    profiles: tuple[dict[str, Any], ...],
+    threshold: float = 0.35,
+    box: tuple[float, float, float, float] | None = None,
+    scale_from: tuple[int, int] | None = None,
+) -> dict[str, Any]:
+    """Найти лицо на кадре камеры и сравнить с эталонами дома (в исполнителе)."""
+    began = time.thread_time()
+    if not profiles or not DET_MODEL.is_file() or not REC_MODEL.is_file():
+        return {"match": None, "face": None, "detMs": 0.0, "recMs": 0.0, "spent": 0.0}
+    try:
+        rgb = _crop_region(_open_rgb(raw), box, scale_from)
+    except (OSError, ValueError):
+        return {"match": None, "face": None, "detMs": 0.0, "recMs": 0.0, "spent": time.thread_time() - began}
+    det = load_graph(np, DET_MODEL)
+    rec = load_graph(np, REC_MODEL)
+    t0 = time.perf_counter()
+    faces = detect(np, det, rgb, score_thr=0.65, max_w=480)
+    det_ms = (time.perf_counter() - t0) * 1000
+    if not faces:
+        return {"match": None, "face": None, "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began}
+    faces.sort(key=lambda item: -((item[1][2] - item[1][0]) * (item[1][3] - item[1][1])))
+    fscore, fbox, pts = faces[0]
+    fw, fh = int(round(fbox[2] - fbox[0])), int(round(fbox[3] - fbox[1]))
+    face_info = {"w": fw, "h": fh, "score": round(fscore, 3)}
+    if fw < MIN_FACE_PX or fh < MIN_FACE_PX:
+        return {"match": None, "face": face_info, "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began}
+    t1 = time.perf_counter()
+    vec = embed(np, rec, align(np, rgb, pts))
+    rec_ms = (time.perf_counter() - t1) * 1000
+    best_sim, best_profile = -1.0, None
+    for profile in profiles:
+        for ref in profile.get("vectors") or ():
+            if len(ref) != len(vec):
+                continue
+            sim = float(np.dot(vec, np.asarray(ref, dtype=np.float32)))
+            if sim > best_sim:
+                best_sim, best_profile = sim, profile
+    match = (
+        {"id": str(best_profile["id"]), "name": str(best_profile["name"]), "score": round(best_sim, 3)}
+        if best_profile is not None and best_sim >= threshold
+        else None
+    )
+    return {
+        "match": match,
+        "face": face_info,
+        "bestScore": round(best_sim, 3) if best_profile is not None else 0.0,
+        "detMs": round(det_ms, 1),
+        "recMs": round(rec_ms, 1),
+        "spent": time.thread_time() - began,
+    }

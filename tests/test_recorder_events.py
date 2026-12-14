@@ -208,3 +208,27 @@ def test_пропавший_кадр_события_отдаёт_404(tmp_path: P
             services.unregister(rec.SERVICE)
 
     assert asyncio.run(scenario()) == 404
+
+
+def test_интервалы_человека_внутри_окна_движения(tmp_path: Path) -> None:
+    """Один или несколько выходов человека внутри длинного движения пишутся точными интервалами `spans`."""
+    camera = _camera(tmp_path)
+    _motion(camera, True, BASE)
+    camera.events.recorded(BASE, BASE + 120, camera.spec.pre_s, camera.spec.post_s)
+    camera.events.label("person", b"p1", BASE + 10)
+    _flush(camera)
+    [open_row] = recorder_events.read(camera.index.root, BASE - 60, BASE + 180)
+    assert open_row["spans"] == {"person": [[int((BASE + 10) * 1000), None]]}
+
+    camera.events.unlabel("person", BASE + 28)
+    camera.events.label("person", b"p2", BASE + 70)
+    _motion(camera, False, BASE + 95)
+    _flush(camera)
+    [closed_row] = recorder_events.read(camera.index.root, BASE - 60, BASE + 180)
+    assert closed_row["labels"] == ["person"]
+    assert closed_row["spans"] == {
+        "person": [
+            [int((BASE + 10) * 1000), int((BASE + 28) * 1000)],
+            [int((BASE + 70) * 1000), int((BASE + 95) * 1000)],
+        ],
+    }

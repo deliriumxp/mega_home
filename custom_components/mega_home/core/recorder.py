@@ -98,6 +98,7 @@ class Recorder:
         self.overviews = Overviews(self.env)
         self._overview: asyncio.Future[None] | None = None
         self._problem_cache: tuple[tuple[Any, ...], float] | None = None
+        self.faces: tuple[dict[str, Any], ...] = ()
 
     def sinks(self) -> list[RecordSink]:
         """Запись всех камер — делят память кэша (`RecordSink.guard_once`) и уборку."""
@@ -132,9 +133,11 @@ class Recorder:
             if video is None:
                 await self._stop_all()
                 self.pipelines = {}
+                self.faces = ()
                 self._where = None
                 await self._storage_from(Path(""), None, False, 0, PreviewTune())
                 return
+            self.faces = video.faces
             where = (video.storage, json.dumps(video.mount, sort_keys=True), video.local, video.limit, video.preview)
             # ⚠ Хранилище то же — пересоздаются только изменившиеся камеры: правка маски одной камеры перезапускала все,
             # каждая теряла предзапись, детектор калибровался заново (ревью 2026-10-27).

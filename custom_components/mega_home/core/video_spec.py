@@ -89,6 +89,24 @@ class VideoSection:
     limit: int
     preview: PreviewTune
     cameras: tuple[CameraPlan, ...]
+    faces: tuple[dict[str, Any], ...] = ()
+
+
+def _faces(raw: Any) -> tuple[dict[str, Any], ...]:
+    if not isinstance(raw, list):
+        return ()
+    out: list[dict[str, Any]] = []
+    for item in raw[:16]:
+        if not isinstance(item, dict) or not item.get("id") or not item.get("name"):
+            continue
+        vecs = [
+            [float(v) for v in vec]
+            for vec in (item.get("vectors") or [])[:5]
+            if isinstance(vec, list) and len(vec) >= 64
+        ]
+        if vecs:
+            out.append({"id": str(item["id"]), "name": str(item["name"]), "vectors": vecs})
+    return tuple(out)
 
 
 def video_section(config: Any) -> VideoSection | None:
@@ -104,6 +122,7 @@ def video_section(config: Any) -> VideoSection | None:
         limit=int(float(raw.get("limitGb") or 0) * 1024**3),
         preview=tune_of(raw.get("preview")),
         cameras=tuple(camera for item in raw.get("cameras") or [] if (camera := _camera(item)) is not None),
+        faces=_faces(raw.get("faces")),
     )
 
 

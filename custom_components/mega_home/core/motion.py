@@ -301,6 +301,7 @@ class MotionLoop:
         self.boxes: deque[tuple[int, Any]] = deque(maxlen=4 * self.ratio)
         self.index = -1
         self.moving, self.peak, self.last_motion, self.active = 0, 0.0, 0.0, False
+        self.last_person_box: tuple[int, int, int, int] | None = None
 
     async def frame(self, raw: bytes) -> None:
         loop = asyncio.get_running_loop()
@@ -324,7 +325,7 @@ class MotionLoop:
             self.active = True
             self._changed(True, {"state": "start", "share": round(share, 4)})
         elif self.active and now - self.last_motion >= self.off_s:
-            self._stop()
+            self._stop(now)
         if self.active and share and self.on_share is not None:
             # Сила движения для ленты архива (`activity.py`) — только внутри окна, как полоса движения.
             self.on_share(time.time(), share)
@@ -342,14 +343,19 @@ class MotionLoop:
                 )
                 host_load.spent(self.load_key, spent)
                 if watch.seen(value, now) and best_box is not None:
+                    self.last_person_box = best_box
                     picture = await loop.run_in_executor(None, _person_shot, decoded if decoded is not None else frame, best_box, self.tune)
                     self.emit("person", {"person": "start", "score": round(value, 3)}, ("image/jpeg", picture) if picture else None)
                 elif best_box is not None and self.on_person_shot is not None and watch.better_shot(value, now):
+                    self.last_person_box = best_box
                     picture = await loop.run_in_executor(None, _person_shot, decoded if decoded is not None else frame, best_box, self.tune)
                     if picture:
                         self.on_person_shot(picture)
-        if watch is not None and watch.gone(now):
-            self.emit("person", {"person": "stop"}, None)
+        if watch is not None:
+            last_hit = watch.last_hit
+            if watch.gone(now):
+                ago = round(max(0.0, now - last_hit), 2) if last_hit > -1e8 else 0.0
+                self.emit("person", {"person": "stop", "ago": ago}, None)
 
     def close(self) -> None:
         """Источник встал: окно записи и метка ленты не висят открытыми посреди движения."""
@@ -358,12 +364,17 @@ class MotionLoop:
         elif self.watch is not None and self.watch.end():
             self.emit("person", {"person": "stop"}, None)
 
-    def _stop(self) -> None:
+    def _stop(self, now: float | None = None) -> None:
         self.active = False
+        if self.watch is not None:
+            last_hit = self.watch.last_hit
+            if self.watch.end():
+                data: dict[str, Any] = {"person": "stop"}
+                if now is not None and last_hit > -1e8:
+                    data["ago"] = round(max(0.0, now - last_hit), 2)
+                self.emit("person", data, None)
         self._changed(False, {"state": "stop", "share": round(self.peak, 4)})
         self.peak = 0.0
-        if self.watch is not None and self.watch.end():
-            self.emit("person", {"person": "stop"}, None)
 
     def _changed(self, on: bool, data: dict[str, Any]) -> None:
         if self.publish:

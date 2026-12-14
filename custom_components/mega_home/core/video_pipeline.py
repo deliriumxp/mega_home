@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from . import go2rtc_streams, motion
+from . import face, go2rtc_streams, host_load, motion
 from .activity import ActivityBuckets
 from .const import LOGGER
 from .go2rtc_embed import API_PORT
@@ -82,6 +82,8 @@ class CameraPipeline:
         self._progress: dict[str, float] = {}
         self._loops: dict[str, motion.MotionLoop] = {}
         self._consumers: dict[str, list[Any]] = {}
+        self._face_task: asyncio.Task[None] | None = None
+        self._matched_face: tuple[str, str] | None = None
 
     def latest(self) -> tuple[bytes, float] | None:
         return self.frame.jpeg()
@@ -97,8 +99,95 @@ class CameraPipeline:
         # `local` — запись по движению и лента внутри дома видят событие без менеджера.
         self.rec.publish(self.plan.id, SOURCE, event, data, local=True, file=file)
         # Человек в окне движения — ярлык метки события, её кадр — снимок участка с человеком.
-        if event == "person" and data.get("person") == "start" and self.record is not None:
-            self.record.events.label("person", file[1] if file else None)
+        if event == "person" and data.get("person") == "start":
+            if self.record is not None:
+                self.record.events.label("person", file[1] if file else None, time.time())
+            self._start_face()
+        elif event == "person" and data.get("person") == "stop":
+            if self.record is not None:
+                ago = max(0.0, float(data.get("ago") or 0.0))
+                self.record.events.unlabel("person", time.time() - ago)
+            self._stop_face()
+
+    def _face_cfg(self) -> float | None:
+        person_cfg = (self.plan.detect.params.get("person") if self.plan.detect else None) or {}
+        cfg = person_cfg.get("face") if isinstance(person_cfg, dict) else None
+        if not isinstance(cfg, dict) or not self.rec.faces:
+            return None
+        try:
+            return min(max(float(cfg.get("threshold", 0.35)), 0.15), 0.9)
+        except (TypeError, ValueError):
+            return 0.35
+
+    def _start_face(self) -> None:
+        threshold = self._face_cfg()
+        if threshold is None:
+            return
+        if self._face_task is not None and not self._face_task.done():
+            self._face_task.cancel()
+        self._face_task = asyncio.ensure_future(self._recognize_face(threshold))
+
+    def _stop_face(self) -> None:
+        if self._face_task is not None and not self._face_task.done():
+            self._face_task.cancel()
+        self._face_task = None
+        if self._matched_face is not None:
+            pid, name = self._matched_face
+            self._matched_face = None
+            self.rec.publish(self.plan.id, SOURCE, "face", {"face": "stop", "personId": pid, "name": name}, local=True)
+
+    async def _face_frame(self) -> bytes | None:
+        """Полноразмерный кадр основного потока у go2rtc для поиска лица; нет — последний кадр декодера."""
+        stream = self.plan.streams.get("main")
+        if stream is not None:
+            url = f"http://127.0.0.1:{API_PORT}/api/frame.jpeg?src={stream.name}"
+            try:
+                async with self.rec.env.session().get(url, timeout=aiohttp.ClientTimeout(total=2.5)) as resp:
+                    if resp.status == 200:
+                        raw = await resp.read()
+                        if raw[:2] == b"\xff\xd8":
+                            return raw
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                pass
+        shot = self.latest()
+        return shot[0] if shot else None
+
+    async def _recognize_face(self, threshold: float) -> None:
+        try:
+            np = await self.rec.env.run(importlib.import_module, "numpy")
+        except ImportError:
+            return
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(1.0)
+            profiles = self.rec.faces
+            if not profiles:
+                return
+            raw = await self._face_frame()
+            if not raw:
+                continue
+            box = next((lp.last_person_box for lp in self._loops.values() if lp.last_person_box), None)
+            res = await self.rec.env.run(
+                face.recognize_jpeg, np, raw, profiles, threshold, box, (motion.WIDTH, motion.HEIGHT),
+            )
+            host_load.spent(f"face:{self.plan.id}", float(res.get("spent") or 0.0))
+            match = res.get("match")
+            finfo = res.get("face")
+            LOGGER.info(
+                "Лицо %s (попытка %d): %s (лучшее %.3f, лицо %s, det %.0f мс, rec %.0f мс)",
+                self.plan.id, attempt + 1, match["name"] if match else "не опознано",
+                float(res.get("bestScore") or 0.0),
+                f"{finfo['w']}x{finfo['h']}px" if finfo else "нет",
+                float(res.get("detMs") or 0.0), float(res.get("recMs") or 0.0),
+            )
+            if match is not None:
+                self._matched_face = (match["id"], match["name"])
+                self.rec.publish(
+                    self.plan.id, SOURCE, "face",
+                    {"face": "start", "personId": match["id"], "name": match["name"], "score": match["score"]},
+                    local=True,
+                )
+                return
 
     def person_shot(self, picture: bytes) -> None:
         if self.record is not None:
@@ -316,6 +405,7 @@ class CameraPipeline:
         return self._progress.get(spec.key, 0.0)
 
     def _retire(self, key: str) -> None:
+        self._stop_face()
         run = self._loops.pop(key, None)
         if run is not None:
             run.close()
