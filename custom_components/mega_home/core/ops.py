@@ -325,6 +325,8 @@ def states(coordinator: Any) -> dict[str, Any]:
         # Номера тем (`topics.py`): переподключившийся телефон сверяет их и перечитывает то, о чём
         # сигнал пришёл, пока потока не было; опрос без потока узнаёт смены тем же ответом.
         "revs": topics.revs() if (topics := getattr(coordinator, "topics", None)) is not None else {},
+        # Живые сигналы устройств дома по их `access`: главные плитки читают их без подчинённых датчиков HA.
+        "signals": recorder.live_signals() if (recorder := getattr(coordinator, "recorder", None)) is not None else {},
         "entities": entities,
     }
 

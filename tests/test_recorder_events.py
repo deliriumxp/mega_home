@@ -276,8 +276,12 @@ def test_текущее_событие_и_живые_координаты_отд
                 fr = await client.get(f"/event-frame?camera=onvif-aa&id={mid}")
                 body, cc = await fr.read(), fr.headers.get("Cache-Control", "")
                 live = await (await client.get("/live-detect?camera=onvif-aa")).json()
+                batch = await (await client.get("/live-detect")).json()
+                assert batch["cameras"]["onvif-aa"] == live
+                assert camera.rec.live_signals() == {"onvif-aa": {"person": True, "faces": ["Кирилл"]}}
                 _motion(camera, False, BASE + 10)
                 pipeline.emit("person", {"person": "stop"}, None)
+                assert camera.rec.live_signals() == {}
                 after = await (await client.get(f"/events?camera=onvif-aa&from={BASE - 60}&to={BASE + 60}")).json()
                 return ev["events"], body, cc, live, after["events"]
         finally:

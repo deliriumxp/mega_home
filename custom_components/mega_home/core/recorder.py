@@ -125,6 +125,16 @@ class Recorder:
         pipeline = self.pipelines.get(camera)
         return pipeline.activity.pending(start, stop) if pipeline is not None else []
 
+    def live_signals(self) -> dict[str, dict[str, Any]]:
+        """Активные детекции по всем камерам: для снимка `ops.states` без отдельных запросов."""
+        out: dict[str, dict[str, Any]] = {}
+        for cam_id, pipeline in self.pipelines.items():
+            det = pipeline.live_detect()
+            names = [str(f["name"]) for f in det["faces"] if f.get("name")]
+            if det["person"] or names:
+                out[cam_id] = {"person": True, "faces": names}
+        return out
+
     def apply(self, config: dict[str, Any] | None) -> None:
         # ⚠ Служба на петле — всегда, а не только при записи: папку хранилища выбирают ДО записи.
         # Не поднялась (порт, ошибка) — новая попытка на следующем конфиге.

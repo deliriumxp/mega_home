@@ -437,3 +437,19 @@ def test_реестр_устройств_в_паспорте() -> None:
 
     passport = ops.config(coordinator)["integration"]
     assert passport["devices"] == [{"id": "hub"}]
+
+
+def test_снимок_состояний_несёт_живые_сигналы_устройств_без_датчиков_ha() -> None:
+    class _Rec:
+        def __init__(self, active: dict[str, dict[str, object]]) -> None:
+            self._active = active
+
+        def live_signals(self) -> dict[str, dict[str, object]]:
+            return self._active
+
+    empty = _Coordinator()
+    assert run(FakeSource(), empty, "states")["signals"] == {}
+
+    active = _Coordinator()
+    active.recorder = _Rec({"cam-1": {"person": True, "faces": ["Кирилл"]}})
+    assert run(FakeSource(), active, "states")["signals"] == {"cam-1": {"person": True, "faces": ["Кирилл"]}}

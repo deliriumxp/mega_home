@@ -69,7 +69,10 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
         return web.Response(body=body, content_type="image/jpeg", headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
     async def live_detect(request: web.Request) -> web.Response:
-        pipeline = recorder.pipelines.get(request.query.get("camera", ""))
+        camera = request.query.get("camera", "")
+        if not camera:
+            return web.json_response({"cameras": {cid: p.live_detect() for cid, p in recorder.pipelines.items()}}, headers={"Cache-Control": "no-store"})
+        pipeline = recorder.pipelines.get(camera)
         if pipeline is None:
             return web.json_response({"error": "такой камеры нет"}, status=404)
         return web.json_response(pipeline.live_detect(), headers={"Cache-Control": "no-store"})
