@@ -59,6 +59,7 @@ class _Proc:
 def _clean():
     """Модуль держит процесс в глобальных — между тестами их не должно быть."""
     yield
+    embed._streams.clear()  # noqa: SLF001
     asyncio.run(embed.async_stop())
 
 
@@ -328,3 +329,21 @@ def test_зависший_api_перезапускает_go2rtc(monkeypatch):
     env = asyncio.run(scenario())
     assert embed.is_running() is False and "API" in embed.state()["why"]
     assert env.spawned[-1] == "mega_home go2rtc: повтор старта"
+
+
+def test_apply_streams_синхронизирует_постоянные_потоки_и_паспорт_сообщает_возможности(monkeypatch):
+    proc = _Proc()
+    _fake_launch(monkeypatch, proc)
+    monkeypatch.setattr(embed, "_start_drain", lambda: None)
+
+    async def scenario() -> FakeHost:
+        env = FakeHost()
+        embed.apply_streams(env, {"streams": {"cam_1": "rtsp://10.0.0.2/main", "bad/name": "rtsp://x"}})
+        assert embed._streams == {"cam_1": "rtsp://10.0.0.2/main"}  # noqa: SLF001
+        assert await embed.async_start(env) is True
+        assert embed.state()["streams"] is True
+        assert embed.state()["waitStream"] is True
+        return env
+
+    env = asyncio.run(scenario())
+    assert "mega_home go2rtc: постоянные потоки" in env.spawned

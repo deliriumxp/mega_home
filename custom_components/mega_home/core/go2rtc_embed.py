@@ -47,7 +47,9 @@ from pathlib import Path
 from typing import Any
 
 
-from . import host_load, services
+import aiohttp
+
+from . import go2rtc_streams, host_load, services
 from .const import LOGGER
 from .host import Host
 
@@ -106,6 +108,8 @@ _watcher: asyncio.Task[None] | None = None
 _tmp: str | None = None
 _ready = False
 _log: deque[str] = deque(maxlen=LOG_TAIL)
+_streams: dict[str, str] = {}
+_sync: asyncio.Task[None] | None = None
 
 
 async def async_start(env: Host) -> bool:
@@ -171,10 +175,13 @@ async def async_start(env: Host) -> bool:
         _schedule_retry(env)
         return False
     _why = ""
+    go2rtc_streams.registered.clear()
     services.register("go2rtc", API_PORT)
     # Версию go2rtc выбирает образ HA, не мы: смена вида ответа API приходит обновлением HA (`go2rtc_streams.py`).
     LOGGER.info("mega_home go2rtc %s готов: %s, медиа :%s", await _version(env), URL, WEBRTC_PORT)
     _watcher = env.spawn(_watch(env), "mega_home go2rtc: сторож API")
+    if _streams:
+        _schedule_sync(env)
     return True
 
 
@@ -230,9 +237,12 @@ async def _watch(env: Host) -> None:
 async def async_stop(watcher: bool = False) -> None:
     """Снять процесс и убрать за собой. Зовётся при выгрузке и остановке HA. `watcher` — зовёт сам сторож API:
     снимать себя он не должен."""
-    global _proc, _tmp, _drain, _ready, _retry, _watcher
+    global _proc, _tmp, _drain, _ready, _retry, _watcher, _sync
 
     _ready = False
+    syncing, _sync = _sync, None
+    if syncing is not None and not syncing.done():
+        syncing.cancel()
     watching, _watcher = _watcher, None
     if watching is not None and not watcher and not watching.done():
         watching.cancel()
@@ -300,7 +310,44 @@ def state() -> dict[str, Any]:
         "api": URL,
         "media_port": WEBRTC_PORT,
         "log": log_tail(),
+        "streams": True,
+        "waitStream": True,
     }
+
+
+def apply_streams(env: Host, config: dict[str, Any] | None) -> None:
+    """Применить словарь постоянных потоков из конфига объекта (`streams: {имя: источник}`)."""
+    global _streams
+
+    raw = config.get("streams") if isinstance(config, dict) else None
+    parsed = (
+        {k: v for k, v in raw.items() if go2rtc_streams.valid_name(k) and isinstance(v, str) and v}
+        if isinstance(raw, dict)
+        else {}
+    )
+    _streams = parsed
+    if is_running() and _streams:
+        _schedule_sync(env)
+
+
+def _schedule_sync(env: Host) -> None:
+    global _sync
+
+    if _sync is not None and not _sync.done():
+        _sync.cancel()
+    snapshot = dict(_streams)
+    _sync = env.spawn(_run_sync(snapshot), "mega_home go2rtc: постоянные потоки")
+
+
+async def _run_sync(desired: dict[str, str]) -> None:
+    timeout = aiohttp.ClientTimeout(total=5.0)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            await go2rtc_streams.sync(session, URL, desired, timeout)
+    except asyncio.CancelledError:
+        raise
+    except Exception as err:  # noqa: BLE001 — сбой синхронизации не роняет координатор
+        LOGGER.warning("go2rtc: синхронизация потоков не удалась: %s", err)
 
 
 def _ports_busy() -> str:

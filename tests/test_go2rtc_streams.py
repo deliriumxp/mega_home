@@ -102,3 +102,45 @@ def test_подмена_потока_с_читателями_пишется_в_�
     asyncio.run(go2rtc_streams.ensure(session, "http://go2rtc", "cam", SOURCE))
     assert session.puts == [("cam", SOURCE)]
     assert "перезаводится при 1 читателях" in caplog.text
+
+
+def test_sync_заводит_только_недостающие_потоки_и_пропускает_битые_имена() -> None:
+    session = _Session({"cam_a": {"producers": [{"url": "rtsp://***@10.0.0.5:554/stream1"}]}})
+    asyncio.run(
+        go2rtc_streams.sync(
+            session,
+            "http://go2rtc",
+            {"cam_a": SOURCE, "cam_b": "rtsp://10.0.0.6/s", "bad/name": "rtsp://x", "empty": ""},
+        )
+    )
+    assert session.puts == [("cam_b", "rtsp://10.0.0.6/s")]
+
+
+def test_active_и_wait_active_ждут_подключённого_продюсера_и_потребителя() -> None:
+    assert go2rtc_streams.active({"producers": [{"url": "rtsp://x"}], "consumers": []}) is False
+    assert go2rtc_streams.active({"producers": [{"url": "rtsp://x"}], "consumers": [{"id": 1}]}) is False
+    assert (
+        go2rtc_streams.active(
+            {"producers": [{"url": "rtsp://x", "remote_addr": "10.0.0.5:555"}], "consumers": [{"id": 1}]}
+        )
+        is True
+    )
+
+    replies = [
+        {"producers": [{"url": "rtsp://x"}], "consumers": []},
+        {"producers": [{"url": "rtsp://x"}], "consumers": [{"id": 1}]},
+        {"producers": [{"url": "rtsp://x", "medias": ["video"]}], "consumers": [{"id": 1}]},
+    ]
+
+    class _PollSession:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get(self, _url: str, **_kwargs: object) -> _Answer:
+            idx = min(self.calls, len(replies) - 1)
+            self.calls += 1
+            return _Answer(replies[idx])
+
+    poll = _PollSession()
+    assert asyncio.run(go2rtc_streams.wait_active(poll, "http://go2rtc", "clip_1", timeout_s=2.0, step_s=0.01)) is True
+    assert poll.calls == 3

@@ -619,6 +619,9 @@ def test_размер_ядра_не_растёт_прикладной_логик
     ⚠ 14 608 → 14 731 (0.6.96–0.6.98), п. 2 закрытого списка — уверенность детекции людей и поле `meta` в метках
     событий (`recorder_events.py`), отдача текущих открытых событий и их кадров из памяти (`recorder_events_api.py`),
     нормализованные координаты лица и маршрут `/live-detect` (`face.py`, `video_pipeline.py`). Замер — 14 691; планка — +40.
+    ⚠ 14 731 → 14 875, п. 2 закрытого списка — конфиг процесса go2rtc (`config.streams` в `go2rtc_embed.py` и
+    `go2rtc_streams.sync`) и ожидание активного потока в `connect` (`waitStream` в `connect.py` и
+    `go2rtc_streams.wait_active`). Смысла вендора нет — транспорт и конфиг встроенного процесса. Замер — 14 835; планка — +40.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 14731
+    assert total <= 14875

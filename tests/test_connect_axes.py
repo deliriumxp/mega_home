@@ -163,3 +163,47 @@ def test_клиентский_сертификат_грузится_в_конт�
     assert isinstance(context, ssl.SSLContext) and context.verify_mode == ssl.CERT_NONE
     with pytest.raises(OpError, match="tlsClient не принят"):
         asyncio.run(connect_tls.context_for(False, {"client": (cert_pem, cert_pem)}))
+
+
+def test_wait_stream_ждёт_подключения_потока_и_отклоняет_ресурс_и_не_http(monkeypatch) -> None:
+    from mega_home.core import go2rtc_streams, services
+
+    waited: list[tuple[str, float]] = []
+    http_called: list[dict] = []
+
+    async def fake_wait(_session, _api: str, name: str, timeout_s: float = 15.0) -> bool:
+        waited.append((name, timeout_s))
+        return name == "ready_clip"
+
+    async def fake_http(payload: dict, _plan=None) -> dict:
+        http_called.append(payload)
+        return {"status": 200, "headers": {}, "body": "ok"}
+
+    services.register("go2rtc", 1985)
+    monkeypatch.setattr(go2rtc_streams, "wait_active", fake_wait)
+    monkeypatch.setattr(connect, "_http", fake_http)
+    try:
+        res = asyncio.run(
+            connect.perform(
+                {"kind": "http", "host": "192.168.1.10", "path": "/cmd", "waitStream": {"name": "ready_clip", "timeout": 12}}
+            )
+        )
+        assert res["status"] == 200
+        assert waited == [("ready_clip", 12.0)]
+        assert len(http_called) == 1
+
+        with pytest.raises(OpError, match="не дождался подключения") as err_info:
+            asyncio.run(
+                connect.perform(
+                    {"kind": "http", "host": "192.168.1.10", "path": "/cmd", "waitStream": {"name": "dead_clip", "timeout": 2}}
+                )
+            )
+        assert err_info.value.status == 504
+
+        with pytest.raises(OpError, match="только для kind: http"):
+            asyncio.run(connect.perform({"kind": "tcp", "host": "192.168.1.10", "port": 80, "waitStream": {"name": "x"}}))
+
+        with pytest.raises(OpError, match="У ресурса нет waitStream"):
+            asyncio.run(connect.resource({"kind": "http", "host": "192.168.1.10", "path": "/", "waitStream": {"name": "x"}}))
+    finally:
+        services.unregister("go2rtc")

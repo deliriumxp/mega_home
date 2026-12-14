@@ -27,7 +27,7 @@ from urllib.parse import quote, unquote
 import aiohttp
 from aiohttp.abc import AbstractResolver
 
-from . import connect_tls, digest, services, wsse
+from . import connect_tls, digest, go2rtc_streams, services, wsse
 from . import reduce as reduce_mod
 from .ops_base import OpError
 
@@ -64,6 +64,11 @@ async def perform(payload: dict[str, Any], bundle: bool = False) -> dict[str, An
     plan = reduce_mod.parse(payload["reduce"]) if payload.get("reduce") is not None else None
     if plan is not None and kind != "http":
         raise OpError("reduce обрабатывает только ответ kind: http")
+    wait_stream = payload.get("waitStream")
+    if wait_stream is not None:
+        if kind != "http":
+            raise OpError("waitStream работает только для kind: http")
+        await _wait_stream(wait_stream)
     if kind == "http":
         return await _http(payload, plan)
     # Виды ниже живут в своих модулях, и те берут общее отсюда — импорт при вызове, а не при загрузке.
@@ -73,6 +78,25 @@ async def perform(payload: dict[str, Any], bundle: bool = False) -> dict[str, An
     if run is None:
         raise OpError(f"Вид «{kind}» connect не умеет — {', '.join(KINDS)}")
     return await run(payload)
+
+
+async def _wait_stream(spec: Any) -> None:
+    """Подождать на петле, пока у потока go2rtc появится потребитель и подключится продюсер."""
+    if not isinstance(spec, dict) or not go2rtc_streams.valid_name(spec.get("name")):
+        raise OpError("waitStream: нужно имя потока")
+    port = services.resolve("go2rtc")
+    if port is None:
+        raise OpError("служба go2rtc не поднята", 503)
+    raw_timeout = spec.get("timeout", 15.0)
+    try:
+        timeout_s = float(raw_timeout)
+    except (TypeError, ValueError) as err:
+        raise OpError("waitStream: timeout должен быть числом") from err
+    api = f"http://127.0.0.1:{port}"
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.0)) as session:
+        ok = await go2rtc_streams.wait_active(session, api, str(spec["name"]), timeout_s)
+    if not ok:
+        raise OpError(f"поток {spec['name']} не дождался подключения", 504)
 
 async def resource(payload: dict[str, Any]) -> tuple[int, str, bytes, str]:
     """Тот же вызов, но ответ — РЕСУРС для браузера: `(статус, тип, байты, кэш)`.
@@ -102,6 +126,8 @@ async def resource(payload: dict[str, Any]) -> tuple[int, str, bytes, str]:
         raise OpError("У ресурса нет тела запроса", 400)
     if payload.get("reduce") is not None:
         raise OpError("Обработанный ответ — данные коду, он идёт POST", 400)
+    if payload.get("waitStream") is not None:
+        raise OpError("У ресурса нет waitStream", 400)
     method = str(payload.get("method") or "GET").upper()
     if method != "GET":
         raise OpError("Ресурс берётся только GET", 405)

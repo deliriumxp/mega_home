@@ -37,6 +37,7 @@ from .core.local_keys import LocalKeys
 from .core.imaging import LookStore
 from .core.photos import PhotoStore, photo_keys, prune_dir
 from .core.topics import APP as TOPIC_APP, Topics
+from .core import go2rtc_embed
 
 type MegaHomeConfigEntry = ConfigEntry["MegaHomeCoordinator"]
 
@@ -303,6 +304,11 @@ class MegaHomeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for part in (self.event_files, self.event_sensors, self.managed, self.dev_log, self.local_keys, self.ha_api):
             if config and part is not None:
                 part.apply(config)
+        if config:
+            try:
+                go2rtc_embed.apply_streams(self.env, config)
+            except Exception as err:  # noqa: BLE001 — потоки не роняют синхронизацию
+                LOGGER.warning("Постоянные потоки go2rtc не применились: %s", err)
 
     def _apply_devices(self, config: dict[str, Any] | None) -> None:
         """Отдать реестру устройств (`devices.py`) свежие описания объекта.
