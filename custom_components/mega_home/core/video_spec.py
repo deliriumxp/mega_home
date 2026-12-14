@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -92,6 +93,21 @@ class VideoSection:
     faces: tuple[dict[str, Any], ...] = ()
 
 
+def _clean_vector(raw: Any) -> list[float] | None:
+    if not isinstance(raw, list) or len(raw) < 64:
+        return None
+    out: list[float] = []
+    for v in raw:
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(f):
+            return None
+        out.append(f)
+    return out
+
+
 def _faces(raw: Any) -> tuple[dict[str, Any], ...]:
     if not isinstance(raw, list):
         return ()
@@ -99,11 +115,7 @@ def _faces(raw: Any) -> tuple[dict[str, Any], ...]:
     for item in raw[:16]:
         if not isinstance(item, dict) or not item.get("id") or not item.get("name"):
             continue
-        vecs = [
-            [float(v) for v in vec]
-            for vec in (item.get("vectors") or [])[:5]
-            if isinstance(vec, list) and len(vec) >= 64
-        ]
+        vecs = [v for v in (_clean_vector(vec) for vec in (item.get("vectors") or [])[:5]) if v is not None]
         if vecs:
             out.append({"id": str(item["id"]), "name": str(item["name"]), "vectors": vecs})
     return tuple(out)

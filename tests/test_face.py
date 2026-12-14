@@ -114,3 +114,61 @@ def test_снимки_лиц_в_кольце_и_маршруты_закрыты_
     assert photo == b"\xff\xd8fake"
     assert vec["ok"] is True and len(vec["vector"]) == 512
     assert assign_status == 200 and after[0]["assigned"] == {"id": "f_1", "name": "Иван"}
+
+
+def test_recognize_jpeg_вырезает_миниатюру_из_pil_image_и_возвращает_вектор(monkeypatch: pytest.MonkeyPatch) -> None:
+    buf = io.BytesIO()
+    Image.new("RGB", (320, 240), (90, 110, 130)).save(buf, "JPEG")
+    pts = np.array([[130.0, 95.0], [170.0, 95.0], [150.0, 115.0], [135.0, 135.0], [165.0, 135.0]], dtype=np.float32)
+    monkeypatch.setattr(face, "detect", lambda *_a, **_kw: [(0.92, (110.0, 70.0, 190.0, 160.0), pts)])
+
+    res = face.recognize_jpeg(np, buf.getvalue(), (), threshold=0.35)
+    assert res["match"] is None
+    assert res["face"] == {"w": 80, "h": 90, "score": 0.92}
+    assert len(res["vector"]) == 512
+    assert isinstance(res["crop"], bytes) and res["crop"].startswith(b"\xff\xd8")
+    crop_img = Image.open(io.BytesIO(res["crop"]))
+    assert crop_img.size == (160, 160)
+
+    matched = face.recognize_jpeg(
+        np, buf.getvalue(), ({"id": "f_1", "name": "Иван", "vectors": [res["vector"]]},), threshold=0.35,
+    )
+    assert matched["match"] is not None and matched["match"]["id"] == "f_1" and matched["match"]["score"] >= 0.99
+
+
+def test_битый_вектор_в_video_faces_не_роняет_раздел_и_датчик_лица_сбрасывается_на_stop() -> None:
+    from mega_home.core import event_sensors
+
+    good = [0.01] * 64
+    bad_none = [None] * 64
+    bad_nan = [float("nan")] * 64
+    sec = video_spec.video_section({
+        "video": {
+            "storage": "/tmp",
+            "cameras": [],
+            "faces": [
+                {"id": "p1", "name": "Иван", "vectors": [bad_none, bad_nan, good]},
+            ],
+        },
+    })
+    assert sec is not None and len(sec.faces) == 1 and len(sec.faces[0]["vectors"]) == 1
+
+    hub = event_sensors.EventSensors(lambda *_a: True)
+    hub.apply({
+        "sensors": [{
+            "id": "mega_face_cam1",
+            "kind": "value",
+            "entityId": "sensor.mega_face_cam1",
+            "name": "Лицо — Вход",
+            "access": "onvif-cam1",
+            "source": "motion",
+            "event": "face",
+            "path": "name",
+            "valueType": "text",
+            "off": ['"face":"stop"'],
+        }],
+    })
+    hub.on_event({"access": "onvif-cam1", "source": "motion", "event": "face", "data": {"face": "start", "personId": "p1", "name": "Иван"}})
+    assert hub.value("mega_face_cam1") == "Иван"
+    hub.on_event({"access": "onvif-cam1", "source": "motion", "event": "face", "data": {"face": "stop", "personId": "p1"}})
+    assert hub.value("mega_face_cam1") is None

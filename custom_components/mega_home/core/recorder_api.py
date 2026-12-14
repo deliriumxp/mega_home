@@ -511,7 +511,8 @@ async def _face_embed(request: web.Request) -> web.Response:
         np = await recorder.env.run(importlib.import_module, "numpy")
     except ImportError:
         return web.json_response({"ok": False, "error": "в системе нет numpy"}, status=503)
-    result = await recorder.env.run(face.embed_jpeg, np, raw)
+    async with recorder.face_sem:
+        result = await recorder.env.run(face.embed_jpeg, np, raw)
     return web.json_response(result, status=200 if result.get("ok") else 422)
 
 

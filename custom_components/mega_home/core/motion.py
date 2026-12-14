@@ -344,12 +344,12 @@ class MotionLoop:
                     None, _person_score_boxes, self.np, self.model, frame, boxes, self.tune.margin, watch.threshold,
                 )
                 host_load.spent(self.person_load_key, spent)
-                if watch.seen(value, now) and best_box is not None:
+                if best_box is not None and value >= watch.threshold:
                     self.last_person_box = best_box
+                if watch.seen(value, now) and best_box is not None:
                     picture = await loop.run_in_executor(None, _person_shot, decoded if decoded is not None else frame, best_box, self.tune)
                     self.emit("person", {"person": "start", "score": round(value, 3)}, ("image/jpeg", picture) if picture else None)
                 elif best_box is not None and self.on_person_shot is not None and watch.better_shot(value, now):
-                    self.last_person_box = best_box
                     picture = await loop.run_in_executor(None, _person_shot, decoded if decoded is not None else frame, best_box, self.tune)
                     if picture:
                         self.on_person_shot(picture)

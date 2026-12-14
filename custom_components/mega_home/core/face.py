@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 import time
 import uuid
 from collections import deque
@@ -29,46 +30,64 @@ _DST_5 = (
 MIN_FACE_PX = 28
 
 _cache: dict[str, dict[str, Any]] = {}
+_cache_lock = threading.Lock()
 
 
 def load_graph(np: Any, path: Path) -> dict[str, Any]:
     """Загрузить ONNX-граф из `.npz` один раз на процесс (в исполнителе)."""
     key = str(path)
-    if key not in _cache:
-        with np.load(path) as data:
-            meta = json.loads(data["meta"].tobytes().decode("utf-8"))
-            ops = []
-            for idx, spec in enumerate(meta["ops"]):
-                item = dict(spec)
-                wk = f"w{idx}"
-                if wk in data:
-                    w = data[wk].astype(np.float32)
-                    if f"{wk}_s" in data:
-                        s = data[f"{wk}_s"].astype(np.float32)
-                        bc = [1] * w.ndim
-                        bc[0] = len(s)
-                        w = w * s.reshape(bc)
-                    item["w"] = w
-                    if item["op"] == "conv":
-                        cout, kh, kw, cin_g = w.shape
-                        if item["g"] == 1:
-                            if kh == 1 and kw == 1:
-                                item["wt"] = np.ascontiguousarray(w.reshape(cout, cin_g).T)
-                            else:
-                                item["wk"] = np.ascontiguousarray(w.transpose(1, 2, 3, 0))
-                        elif item["g"] == cout and cin_g == 1:
-                            item["dw"] = np.ascontiguousarray(w.transpose(1, 2, 0, 3).reshape(kh, kw, cout))
+    with _cache_lock:
+        cached = _cache.get(key)
+    if cached is not None:
+        return cached
+    with np.load(path) as data:
+        meta = json.loads(data["meta"].tobytes().decode("utf-8"))
+        ops = []
+        for idx, spec in enumerate(meta["ops"]):
+            item = dict(spec)
+            wk = f"w{idx}"
+            if wk in data:
+                w = data[wk].astype(np.float32)
+                if f"{wk}_s" in data:
+                    s = data[f"{wk}_s"].astype(np.float32)
+                    bc = [1] * w.ndim
+                    bc[0] = len(s)
+                    w = w * s.reshape(bc)
+                if item["op"] == "conv":
+                    cout, kh, kw, cin_g = w.shape
+                    if item["g"] == 1:
+                        if kh == 1 and kw == 1:
+                            item["wt"] = np.ascontiguousarray(w.reshape(cout, cin_g).T)
                         else:
-                            item["gw"] = np.ascontiguousarray(
-                                w.reshape(item["g"], cout // item["g"], kh, kw, cin_g).transpose(2, 3, 0, 4, 1)
-                            )
-                    elif item["op"] == "fc":
-                        item["wt"] = np.ascontiguousarray(w.T)
-                if f"b{idx}" in data:
-                    item["bias"] = data[f"b{idx}"].astype(np.float32)
-                ops.append(item)
-            _cache[key] = {"ops": ops, "outputs": meta["outputs"]}
-    return _cache[key]
+                            item["wk"] = np.ascontiguousarray(w.transpose(1, 2, 3, 0))
+                    elif item["g"] == cout and cin_g == 1:
+                        item["dw"] = np.ascontiguousarray(w.transpose(1, 2, 0, 3).reshape(kh, kw, cout))
+                    else:
+                        item["gw"] = np.ascontiguousarray(
+                            w.reshape(item["g"], cout // item["g"], kh, kw, cin_g).transpose(2, 3, 0, 4, 1)
+                        )
+                elif item["op"] == "fc":
+                    item["wt"] = np.ascontiguousarray(w.T)
+                else:
+                    item["w"] = w
+            if f"b{idx}" in data:
+                item["bias"] = data[f"b{idx}"].astype(np.float32)
+            ops.append(item)
+        # Последний шаг, читающий каждый тензор: сразу после него тензор удаляется из `reg` (экономит ~70 МБ RAM).
+        outputs = set(meta["outputs"])
+        last_use: dict[int, int] = {}
+        for step_idx, op_item in enumerate(ops):
+            for tid in op_item["in"]:
+                if tid not in outputs:
+                    last_use[tid] = step_idx
+        drop_at: list[tuple[int, ...]] = [[] for _ in ops]  # type: ignore[misc]
+        for tid, step_idx in last_use.items():
+            drop_at[step_idx].append(tid)  # type: ignore[attr-defined]
+        for step_idx, op_item in enumerate(ops):
+            op_item["drop"] = tuple(drop_at[step_idx])
+        graph = {"ops": ops, "outputs": meta["outputs"]}
+    with _cache_lock:
+        return _cache.setdefault(key, graph)
 
 
 def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
@@ -151,6 +170,8 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
         else:
             raise ValueError(f"неизвестная операция {op}")
         reg[item["out"]] = y
+        for tid in item.get("drop", ()):
+            reg.pop(tid, None)
     return [reg[o] for o in graph["outputs"]]
 
 
@@ -251,6 +272,8 @@ def embed_jpeg(np: Any, raw: bytes, score_thr: float = 0.6) -> dict[str, Any]:
         return {"ok": False, "error": "Модели распознавания лиц отсутствуют в интеграции"}
     try:
         rgb = _open_rgb(raw)
+    except ImportError:
+        return {"ok": False, "error": "В системе нет Pillow"}
     except (OSError, ValueError) as err:
         return {"ok": False, "error": f"Не удалось прочитать изображение: {err}"}
     det = load_graph(np, DET_MODEL)
@@ -282,7 +305,7 @@ def _crop_face_jpeg(rgb: Any, fbox: tuple[float, float, float, float], size: int
     """Квадратный кроп найденного лица с небольшим запасом вокруг головы → JPEG (для выбора жильца)."""
     from PIL import Image  # noqa: PLC0415
 
-    h, w = rgb.shape[:2]
+    w, h = rgb.size
     x1, y1, x2, y2 = fbox
     cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
     side = max(x2 - x1, y2 - y1) * 1.65
@@ -293,7 +316,7 @@ def _crop_face_jpeg(rgb: Any, fbox: tuple[float, float, float, float], size: int
     b = min(h, int(round(cy + half * 0.9)))
     if r - l < 8 or b - t < 8:
         return b""
-    crop = Image.fromarray(rgb[t:b, l:r]).resize((size, size), Image.Resampling.BILINEAR)
+    crop = rgb.crop((l, t, r, b)).resize((size, size), Image.Resampling.BILINEAR)
     buf = io.BytesIO()
     crop.save(buf, format="JPEG", quality=82)
     return buf.getvalue()
@@ -381,7 +404,7 @@ def recognize_jpeg(
     det = load_graph(np, DET_MODEL)
     rec = load_graph(np, REC_MODEL)
     t0 = time.perf_counter()
-    faces = detect(np, det, rgb, score_thr=0.65, max_w=480)
+    faces = detect(np, det, rgb, score_thr=0.6, max_w=320)
     det_ms = (time.perf_counter() - t0) * 1000
     if not faces:
         return {"match": None, "face": None, "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began}

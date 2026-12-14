@@ -125,10 +125,15 @@ class EventMarks:
         mark.dirty = True
 
     def identify(self, name: str) -> None:
-        """Подписать открытую (или только что закрытую) метку именем опознанного жильца."""
+        """Подписать открытую (или только что закрытую, ≤ 60 с) метку именем опознанного жильца."""
         if not name or not self.marks:
             return
-        mark = self._open() or self.marks[-1]
+        mark = self._open()
+        if mark is None:
+            last = self.marks[-1]
+            if last.stop is None or (time.time() - last.stop) > 60.0:
+                return
+            mark = last
         if "person" not in mark.labels:
             return
         if mark.person != name:

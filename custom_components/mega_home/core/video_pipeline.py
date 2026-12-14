@@ -132,9 +132,9 @@ class CameraPipeline:
             self._face_task.cancel()
         self._face_task = None
         if self._matched_face is not None:
-            pid, name = self._matched_face
+            pid, _name = self._matched_face
             self._matched_face = None
-            self.rec.publish(self.plan.id, SOURCE, "face", {"face": "stop", "personId": pid, "name": name}, local=True)
+            self.rec.publish(self.plan.id, SOURCE, "face", {"face": "stop", "personId": pid}, local=True)
 
     async def _face_frame(self) -> bytes | None:
         """Полноразмерный кадр основного потока у go2rtc для поиска лица; нет — последний кадр декодера."""
@@ -158,65 +158,77 @@ class CameraPipeline:
         except ImportError:
             return
         best_unknown: dict[str, Any] | None = None
-        for attempt in range(3):
-            if attempt:
-                await asyncio.sleep(1.0)
-            profiles = self.rec.faces
-            raw = await self._face_frame()
-            if not raw:
-                continue
-            box = next((lp.last_person_box for lp in self._loops.values() if lp.last_person_box), None)
-            res = await self.rec.env.run(
-                face.recognize_jpeg, np, raw, profiles, threshold, box, (motion.WIDTH, motion.HEIGHT),
-            )
-            host_load.spent(f"face:{self.plan.id}", float(res.get("spent") or 0.0))
-            match = res.get("match")
-            finfo = res.get("face")
-            LOGGER.info(
-                "Лицо %s (попытка %d): %s (лучшее %.3f, лицо %s, det %.0f мс, rec %.0f мс)",
-                self.plan.id, attempt + 1, match["name"] if match else "не опознано",
-                float(res.get("bestScore") or 0.0),
-                f"{finfo['w']}x{finfo['h']}px" if finfo else "нет",
-                float(res.get("detMs") or 0.0), float(res.get("recMs") or 0.0),
-            )
-            if match is not None:
-                if res.get("vector") and res.get("crop") and finfo:
-                    self.rec.sightings.record(
-                        self.plan.id,
-                        match=match,
-                        best_score=float(res.get("bestScore") or 0.0),
-                        face_info=finfo,
-                        det_ms=float(res.get("detMs") or 0.0),
-                        rec_ms=float(res.get("recMs") or 0.0),
-                        vector=res["vector"],
-                        crop=res["crop"],
-                    )
-                if self.record is not None:
-                    self.record.events.identify(match["name"])
-                self._matched_face = (match["id"], match["name"])
-                self.rec.publish(
-                    self.plan.id, SOURCE, "face",
-                    {"face": "start", "personId": match["id"], "name": match["name"], "score": match["score"]},
-                    local=True,
+        matched = False
+        try:
+            for attempt in range(3):
+                if attempt:
+                    await asyncio.sleep(1.0)
+                profiles = self.rec.faces
+                raw = await self._face_frame()
+                if not raw:
+                    continue
+                # На 3-й попытке проверяем весь кадр на случай, если рамка движения не захватила голову.
+                box = None if attempt == 2 else next((lp.last_person_box for lp in self._loops.values() if lp.last_person_box), None)
+                try:
+                    async with self.rec.face_sem:
+                        res = await self.rec.env.run(
+                            face.recognize_jpeg, np, raw, profiles, threshold, box, (motion.WIDTH, motion.HEIGHT),
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:  # noqa: BLE001
+                    LOGGER.warning("Лицо %s (попытка %d): ошибка распознавания: %s", self.plan.id, attempt + 1, err)
+                    continue
+                host_load.spent(f"face:{self.plan.id}", float(res.get("spent") or 0.0))
+                match = res.get("match")
+                finfo = res.get("face")
+                LOGGER.info(
+                    "Лицо %s (попытка %d): %s (лучшее %.3f, лицо %s, det %.0f мс, rec %.0f мс)",
+                    self.plan.id, attempt + 1, match["name"] if match else "не опознано",
+                    float(res.get("bestScore") or 0.0),
+                    f"{finfo['w']}x{finfo['h']}px" if finfo else "нет",
+                    float(res.get("detMs") or 0.0), float(res.get("recMs") or 0.0),
                 )
-                return
-            if res.get("vector") and res.get("crop") and finfo:
-                area = int(finfo.get("w") or 0) * int(finfo.get("h") or 0)
-                if best_unknown is None or area > best_unknown["_area"]:
-                    best_unknown = {**res, "_area": area}
-                if not profiles:
-                    break
-        if best_unknown is not None:
-            self.rec.sightings.record(
-                self.plan.id,
-                match=None,
-                best_score=float(best_unknown.get("bestScore") or 0.0),
-                face_info=best_unknown["face"],
-                det_ms=float(best_unknown.get("detMs") or 0.0),
-                rec_ms=float(best_unknown.get("recMs") or 0.0),
-                vector=best_unknown["vector"],
-                crop=best_unknown["crop"],
-            )
+                if match is not None:
+                    matched = True
+                    if res.get("vector") and res.get("crop") and finfo:
+                        self.rec.sightings.record(
+                            self.plan.id,
+                            match=match,
+                            best_score=float(res.get("bestScore") or 0.0),
+                            face_info=finfo,
+                            det_ms=float(res.get("detMs") or 0.0),
+                            rec_ms=float(res.get("recMs") or 0.0),
+                            vector=res["vector"],
+                            crop=res["crop"],
+                        )
+                    if self.record is not None:
+                        self.record.events.identify(match["name"])
+                    self._matched_face = (match["id"], match["name"])
+                    self.rec.publish(
+                        self.plan.id, SOURCE, "face",
+                        {"face": "start", "personId": match["id"], "name": match["name"], "score": match["score"]},
+                        local=True,
+                    )
+                    return
+                if res.get("vector") and res.get("crop") and finfo:
+                    area = int(finfo.get("w") or 0) * int(finfo.get("h") or 0)
+                    if best_unknown is None or area > best_unknown["_area"]:
+                        best_unknown = {**res, "_area": area}
+                    if not profiles:
+                        break
+        finally:
+            if not matched and best_unknown is not None:
+                self.rec.sightings.record(
+                    self.plan.id,
+                    match=None,
+                    best_score=float(best_unknown.get("bestScore") or 0.0),
+                    face_info=best_unknown["face"],
+                    det_ms=float(best_unknown.get("detMs") or 0.0),
+                    rec_ms=float(best_unknown.get("recMs") or 0.0),
+                    vector=best_unknown["vector"],
+                    crop=best_unknown["crop"],
+                )
 
     def person_shot(self, picture: bytes) -> None:
         if self.record is not None:
@@ -258,6 +270,7 @@ class CameraPipeline:
         finally:
             if guard is not None:
                 guard.cancel()
+            self._stop_face()
             for key in list(self._loops) + list(self._consumers):
                 self._retire(key)
 
@@ -436,9 +449,9 @@ class CameraPipeline:
         return self._progress.get(spec.key, 0.0)
 
     def _retire(self, key: str) -> None:
-        self._stop_face()
         run = self._loops.pop(key, None)
         if run is not None:
+            self._stop_face()
             run.close()
             self.rec.running(self.plan.id, SOURCE, False)
         for item in self._consumers.pop(key, []):

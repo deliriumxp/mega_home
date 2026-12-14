@@ -177,12 +177,12 @@ class EventSensors:
             if any(word not in str(value_at(frame.get("data"), path)) for path, word in spec.where):
                 continue
             if spec.kind == "value":
-                state = reading_of(spec, frame)
-                if state is _MISSING and spec.off and False in event_words.steps(
+                if spec.off and False in event_words.steps(
                     event_words.text_of(frame), (), spec.off, spec.split, spec.require, spec.skip,
                 ):
-                    # «Кончилось» без значения — `offValue` (уверенность ушедшего человека — 0) или «неизвестно».
                     state = spec.off_value
+                else:
+                    state = reading_of(spec, frame)
                 if state is _MISSING:
                     continue
             else:

@@ -100,6 +100,7 @@ class Recorder:
         self._problem_cache: tuple[tuple[Any, ...], float] | None = None
         self.faces: tuple[dict[str, Any], ...] = ()
         self.sightings = face.FaceSightings()
+        self.face_sem = asyncio.Semaphore(1)
 
     def sinks(self) -> list[RecordSink]:
         """Запись всех камер — делят память кэша (`RecordSink.guard_once`) и уборку."""
