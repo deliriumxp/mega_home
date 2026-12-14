@@ -29,11 +29,12 @@ STORE_KEY = "mega_home_device_events"
 # ⚠ Пределы и по ЧИСЛУ, и по БАЙТАМ: дом без менеджера живёт неделями, а кадр
 # опроса несёт тело ответа до 64 КБ (`device_events.MAX_DATA_BYTES`) — 2000 таких
 # на устройство давали сотню мегабайт JSON, переписываемого целиком раз в минуту.
-CAP_PER_DEVICE = 500
+CAP_PER_DEVICE = 2000
 MAX_BYTES_PER_DEVICE = 1024 * 1024
 # Тело одного события в ленте. Крупнее — метка вместо тела: ленте нужен факт
 # события, а не выкачанный ответ устройства (его менеджер получил кадром).
 MAX_EVENT_DATA_BYTES = 4 * 1024
+COALESCE_WINDOW_S = 60.0
 RETENTION_S = 7 * 24 * 3600.0
 
 
@@ -65,15 +66,15 @@ class DeviceEventStore:
         if not access:
             return
         events = self._by_access.setdefault(access, [])
-        events.append(
-            {
-                "id": frame.get("id"),
-                "at": frame.get("at"),
-                "source": frame.get("source"),
-                "event": frame.get("event"),
-                "data": _small(frame.get("data")),
-            }
-        )
+        entry = {
+            "id": frame.get("id"),
+            "at": frame.get("at"),
+            "source": frame.get("source"),
+            "event": frame.get("event"),
+            "data": _small(frame.get("data")),
+        }
+        if not (events and _coalesce_json_array(events[-1], entry)):
+            events.append(entry)
         self._by_access[access] = _trimmed(events)
         self._saver.touch()
 
@@ -132,3 +133,36 @@ def _small(data: Any) -> Any:
     """Тело события не больше `MAX_EVENT_DATA_BYTES`; крупнее — метка с размером."""
     size = len(json.dumps(data, default=str))
     return {"truncated": True, "bytes": size} if size > MAX_EVENT_DATA_BYTES else data
+
+
+def _coalesce_json_array(prev: dict[str, Any], entry: dict[str, Any]) -> bool:
+    """Склеить соседние ответы-массивы одного источника в окне `COALESCE_WINDOW_S` в пределах `MAX_EVENT_DATA_BYTES`."""
+    if prev.get("file") or prev.get("source") != entry.get("source") or prev.get("event") != entry.get("event"):
+        return False
+    prev_at, cur_at = prev.get("at"), entry.get("at")
+    if not isinstance(prev_at, (int, float)) or not isinstance(cur_at, (int, float)):
+        return False
+    if not (0.0 <= cur_at - prev_at <= COALESCE_WINDOW_S):
+        return False
+    prev_data, cur_data = prev.get("data"), entry.get("data")
+    if not isinstance(prev_data, dict) or not isinstance(cur_data, dict):
+        return False
+    prev_text, cur_text = prev_data.get("text"), cur_data.get("text")
+    if not isinstance(prev_text, str) or not isinstance(cur_text, str):
+        return False
+    if not (prev_text.lstrip().startswith("[") and cur_text.lstrip().startswith("[")):
+        return False
+    try:
+        left = json.loads(prev_text)
+        right = json.loads(cur_text)
+    except ValueError:
+        return False
+    if not isinstance(left, list) or not isinstance(right, list):
+        return False
+    if not right:
+        return True
+    merged_data = {**prev_data, "text": json.dumps(left + right, separators=(",", ":"))}
+    if len(json.dumps(merged_data, default=str)) > MAX_EVENT_DATA_BYTES:
+        return False
+    prev["data"] = merged_data
+    return True

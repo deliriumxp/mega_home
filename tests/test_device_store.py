@@ -116,3 +116,27 @@ def test_flush_пишет_отложенное_сейчас() -> None:
     assert disk._pending is not None  # noqa: SLF001 — запись отложена
     asyncio.run(store.flush())
     assert disk._pending is None and disk._data["byAccess"]["dev1"][0]["id"] == frame["id"]  # noqa: SLF001
+
+
+def test_склейка_соседних_json_массивов_в_минутном_окне() -> None:
+    import json
+
+    store = DeviceEventStore(FakeHost())
+    now = time.time()
+    frame = lambda at, items: {
+        "id": f"e-{at}",
+        "at": at,
+        "access": "dev1",
+        "source": "events",
+        "event": "response",
+        "data": {"status": 200, "text": json.dumps(items)},
+    }
+    store.add(frame(now - 100, [{"n": 1}]))
+    store.add(frame(now - 90, [{"n": 2}]))
+    store.add(frame(now - 80, []))
+    store.add(frame(now - 20, [{"n": 3}]))
+
+    events = store.list("dev1", 10, None)
+    assert len(events) == 2
+    assert json.loads(events[0]["data"]["text"]) == [{"n": 3}]
+    assert json.loads(events[1]["data"]["text"]) == [{"n": 1}, {"n": 2}]
