@@ -215,10 +215,14 @@ def test_интервалы_человека_внутри_окна_движен�
     camera = _camera(tmp_path)
     _motion(camera, True, BASE)
     camera.events.recorded(BASE, BASE + 120, camera.spec.pre_s, camera.spec.post_s)
-    camera.events.label("person", b"p1", BASE + 10)
+    camera.events.label("person", b"p1", BASE + 10, score=0.64)
+    camera.events.note_score("person", 0.642)
+    camera.events.note_score("person", 0.87)
+    camera.events.note_score("person", 0.72)
     _flush(camera)
     [open_row] = recorder_events.read(camera.index.root, BASE - 60, BASE + 180)
     assert open_row["spans"] == {"person": [[int((BASE + 10) * 1000), None]]}
+    assert open_row["scores"] == {"person": 0.87}
 
     camera.events.unlabel("person", BASE + 28)
     camera.events.label("person", b"p2", BASE + 70)

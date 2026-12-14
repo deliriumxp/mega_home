@@ -275,12 +275,13 @@ class MotionLoop:
         on_motion: Callable[[bool, float], None] | None = None,
         on_share: Callable[[float, float], None] | None = None,
         on_person_shot: Callable[[bytes], None] | None = None,
+        on_person_score: Callable[[float], None] | None = None,
         load_key: str = "",
         person_load_key: str = "",
         person: tuple[Any, Any, PersonTune] | None = None,
     ) -> None:
-        self.np, self.emit, self.on_motion, self.on_share, self.on_person_shot, self.load_key = (
-            np, emit, on_motion, on_share, on_person_shot, load_key,
+        self.np, self.emit, self.on_motion, self.on_share, self.on_person_shot, self.on_person_score, self.load_key = (
+            np, emit, on_motion, on_share, on_person_shot, on_person_score, load_key,
         )
         self.person_load_key = person_load_key or load_key
         self.detector = Detector(
@@ -346,6 +347,8 @@ class MotionLoop:
                 host_load.spent(self.person_load_key, spent)
                 if best_box is not None and value >= watch.threshold:
                     self.last_person_box = best_box
+                    if self.on_person_score is not None:
+                        self.on_person_score(value)
                 if watch.seen(value, now) and best_box is not None:
                     picture = await loop.run_in_executor(None, _person_shot, decoded if decoded is not None else frame, best_box, self.tune)
                     self.emit("person", {"person": "start", "score": round(value, 3)}, ("image/jpeg", picture) if picture else None)

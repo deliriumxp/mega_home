@@ -101,7 +101,8 @@ class CameraPipeline:
         # Человек в окне движения — ярлык метки события, её кадр — снимок участка с человеком.
         if event == "person" and data.get("person") == "start":
             if self.record is not None:
-                self.record.events.label("person", file[1] if file else None, time.time())
+                score = data.get("score")
+                self.record.events.label("person", file[1] if file else None, time.time(), float(score) if isinstance(score, (int, float)) else None)
             self._start_face()
         elif event == "person" and data.get("person") == "stop":
             if self.record is not None:
@@ -255,6 +256,10 @@ class CameraPipeline:
         if self.record is not None:
             self.record.events.update_picture("person", picture)
 
+    def person_score(self, value: float) -> None:
+        if self.record is not None:
+            self.record.events.note_score("person", value)
+
     async def _restore(self) -> None:
         """Завести в go2rtc потоки камеры, которых там НЕТ (сняты, go2rtc перезапущен) или чей источник сменился.
         Живые не трогать — почему и как это узнаётся: `go2rtc_streams.py`."""
@@ -407,6 +412,7 @@ class CameraPipeline:
         run = motion.MotionLoop(
             np, params, emit=self.emit, on_motion=self.motion_changed if own else None, on_share=self.share,
             on_person_shot=self.person_shot,
+            on_person_score=self.person_score,
             load_key=f"cam:{self.plan.id}:{spec.key}",
             person_load_key=f"person:{self.plan.id}",
             person=(watch, model, tune) if watch is not None else None,

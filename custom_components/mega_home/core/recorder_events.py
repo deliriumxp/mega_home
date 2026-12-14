@@ -37,6 +37,7 @@ class Mark:
     stop: float | None = None
     labels: list[str] = field(default_factory=list)
     spans: dict[str, list[list[int | None]]] = field(default_factory=dict)
+    scores: dict[str, float] = field(default_factory=dict)
     person: str | None = None
     picture: bytes | None = None
     # Лёг ли кусок записи в окно; записано ли в файл то, что знаем сейчас.
@@ -56,6 +57,8 @@ class Mark:
         }
         if self.spans:
             out["spans"] = {k: [list(pair) for pair in pairs] for k, pairs in self.spans.items()}
+        if self.scores:
+            out["scores"] = dict(self.scores)
         if self.person:
             out["person"] = self.person
         return out
@@ -84,7 +87,7 @@ class EventMarks:
                     pairs[-1][1] = max(end_ms, int(pairs[-1][0] or end_ms))
             mark.dirty = True
 
-    def label(self, name: str, picture: bytes | None, at: float | None = None) -> None:
+    def label(self, name: str, picture: bytes | None, at: float | None = None, score: float | None = None) -> None:
         """Ярлык окну, которое идёт; его кадр — снимок ярлыка (участок с человеком), если он есть."""
         mark = self._open()
         if mark is None:
@@ -98,11 +101,30 @@ class EventMarks:
             if not pairs or pairs[-1][1] is not None:
                 pairs.append([int(max(at, mark.start) * 1000), None])
                 opened = True
-        if not added and not opened:
+        scored = self._raise_score(mark, name, score)
+        if not added and not opened and not scored:
             return
-        if picture:
+        if picture and (added or opened):
             mark.picture = picture
         mark.dirty = True
+
+    def note_score(self, name: str, score: float | None) -> None:
+        """Поднять пиковую уверенность ярлыка у открытой метки (в целых процентах, без лишних записей)."""
+        mark = self._open()
+        if mark is None or name not in mark.labels:
+            return
+        if self._raise_score(mark, name, score):
+            mark.dirty = True
+
+    @staticmethod
+    def _raise_score(mark: Mark, name: str, score: float | None) -> bool:
+        if score is None:
+            return False
+        rounded = round(min(max(float(score), 0.0), 1.0), 2)
+        if rounded <= 0.0 or rounded <= mark.scores.get(name, 0.0):
+            return False
+        mark.scores[name] = rounded
+        return True
 
     def unlabel(self, name: str, at: float) -> None:
         """Закрыть открытый интервал ярлыка (например, человек ушёл из кадра внутри окна движения)."""
