@@ -110,6 +110,7 @@ class Recorder:
         self.faces: tuple[dict[str, Any], ...] = ()
         self.sightings = face.FaceSightings()
         self.face_sem = asyncio.Semaphore(1)
+        self.detect_sem = asyncio.Semaphore(1)
 
     def sinks(self) -> list[RecordSink]:
         """Запись всех камер — делят память кэша (`RecordSink.guard_once`) и уборку."""
@@ -131,8 +132,12 @@ class Recorder:
         for cam_id, pipeline in self.pipelines.items():
             det = pipeline.live_detect()
             names = [str(f["name"]) for f in det["faces"] if f.get("name")]
-            if det["person"] or names:
-                out[cam_id] = {"person": True, "faces": names}
+            objects = list(det.get("objects") or ())
+            if det["person"] or names or objects:
+                entry: dict[str, Any] = {"person": bool(det["person"] or names), "faces": names}
+                if objects:
+                    entry["objects"] = objects
+                out[cam_id] = entry
         return out
 
     def apply(self, config: dict[str, Any] | None) -> None:

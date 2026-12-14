@@ -177,8 +177,11 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
             else:
                 y = np.maximum(inp, 0.0)
         elif op == "silu":
-            y = 1.0 / (1.0 + np.exp(-np.clip(inp, -50.0, 50.0)))
-            y *= inp
+            y = np.clip(inp, np.float32(-50.0), np.float32(50.0))
+            np.negative(y, out=y)
+            np.exp(y, out=y)
+            y += np.float32(1.0)
+            np.divide(inp, y, out=y)
         elif op == "prelu":
             neg = np.minimum(inp, 0.0)
             neg *= item["w"]
@@ -190,7 +193,11 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
                 y = np.maximum(inp, 0.0)
                 y += neg
         elif op == "sigmoid":
-            y = 1.0 / (1.0 + np.exp(-np.clip(inp, -50.0, 50.0)))
+            y = np.clip(inp, np.float32(-50.0), np.float32(50.0))
+            np.negative(y, out=y)
+            np.exp(y, out=y)
+            y += np.float32(1.0)
+            np.divide(np.float32(1.0), y, out=y)
         elif op == "maxpool":
             k, s = item.get("k", 2), item["s"]
             pt, pl, pb, pr = item.get("p") or (0, 0, 0, 0)

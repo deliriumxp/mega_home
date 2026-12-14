@@ -209,7 +209,7 @@ def detect_objects(
         ]
 
     frame_area = max(float(w_px * h_px), 1.0)
-    score_floor = min(max(float(threshold) * 0.5, 0.05), float(threshold))
+    score_floor = max(float(threshold), 0.0)
     best: dict[str, tuple[float, tuple[float, float, float, float]]] = {}
 
     for head, stride in zip(heads, strides):

@@ -349,3 +349,94 @@ def test_приоритет_кадра_метки_и_update_best(tmp_path) -> No
     marks.update_best("person", b"person-frame-2", 0.89)
     assert marks.marks[-1].picture == b"person-frame-2"
     assert marks.marks[-1].scores["person"] == 0.89
+    # Повторный вход того же объекта с более низкой уверенностью не затирает лучший снимок (90% → 55%).
+    marks.unlabel("person", 105.0)
+    marks.label("person", b"person-low", 108.0, 0.55)
+    assert marks.marks[-1].picture == b"person-frame-2"
+    assert marks.marks[-1].scores["person"] == 0.89
+    marks.update_best("person", b"person-mid", 0.65)
+    assert marks.marks[-1].picture == b"person-frame-2"
+    # Более высокая уверенность на втором входе обновляет и процент, и снимок.
+    marks.update_best("person", b"person-peak", 0.94)
+    assert marks.marks[-1].picture == b"person-peak"
+    assert marks.marks[-1].scores["person"] == 0.94
+
+
+def test_троттлинг_при_нескольких_классах_не_ломается_отсутствующими() -> None:
+    """Если человек уже подтверждён дольше BEST_SHOT_S, пустые классы animal/vehicle не держат 1 Гц."""
+    spec = {
+        "offDelay": 30,
+        "person": {"every": 1.0, "threshold": 0.5, "frames": 2, "hold": 30, "classes": {"person": [0], "animal": [15], "vehicle": [2]}},
+    }
+    w = person.PersonWatch(every=1.0, threshold=0.5, frames=2, hold=30.0)
+    tune = mo.PersonTune(classes=(("person", (0,)), ("animal", (15,)), ("vehicle", (2,))))
+    run = mo.MotionLoop(np, spec, emit=lambda *_a: None, person=(w, {}, tune))
+    # Подтверждаем человека в t=1.0, а animal/vehicle отсутствуют.
+    w.seen(0.8, 0.0)
+    assert w.seen(0.8, 1.0) is True
+    run._last_detect = 12.0  # noqa: SLF001
+    # Через 1.5 с (после BEST_SHOT_S=10 с) прогон ещё не положен — троттлинг до 3 с работает.
+    assert not run._detect_due(13.5)  # noqa: SLF001
+    assert run._detect_due(15.0)  # noqa: SLF001
+    # Как только у animal начинается серия подтверждения (hits=1), сразу возвращаемся к 1 Гц.
+    run.watches["animal"].seen(0.7, 15.0)
+    run._last_detect = 15.0  # noqa: SLF001
+    assert run._detect_due(16.0)  # noqa: SLF001
+
+
+def test_event_frame_отдаёт_свежий_ram_и_no_store_пока_метка_открыта(tmp_path) -> None:
+    """Обновлённый кадр из RAM приоритетнее файла на диске, а открытая метка не кэшируется immutable."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from mega_home.core import recorder_events, recorder_events_api
+
+    class _Env:
+        async def run(self, fn, *args):
+            return fn(*args)
+
+    class _Index:
+        def __init__(self, root):
+            self.root = root
+
+    class _Sink:
+        def __init__(self, root):
+            self.index = _Index(root)
+            self.events = EventMarks(root)
+
+    class _Rec:
+        def __init__(self, root):
+            self.env = _Env()
+            self.s = _Sink(root)
+            self.pipelines = {}
+
+        def sink(self, cam):
+            return self.s if cam == "cam1" else None
+
+    async def scenario() -> None:
+        rec = _Rec(tmp_path)
+        app = web.Application()
+        recorder_events_api.add_routes(app, rec)
+        mark_at = 1_700_000_000.0
+        rec.s.events.open(mark_at, b"\xff\xd8old")
+        rec.s.events.label("person", b"\xff\xd8v1", mark_at + 1, 0.6)
+        rec.s.events.recorded(mark_at - 1, mark_at + 10, 5.0, 5.0)
+        recorder_events.write(rec.s.events.take())
+        mark_id = str(int(mark_at * 1000))
+        async with TestClient(TestServer(app)) as cli:
+            # Метка ещё открыта, файл уже на диске → Cache-Control: no-store.
+            r1 = await cli.get(f"/event-frame?camera=cam1&id={mark_id}")
+            assert r1.status == 200 and await r1.read() == b"\xff\xd8v1"
+            assert r1.headers["Cache-Control"] == "no-store"
+            # Пришёл более чёткий кадр в RAM → отдаётся сразу из RAM поверх старого файла на диске.
+            rec.s.events.update_best("person", b"\xff\xd8v2", 0.91)
+            r2 = await cli.get(f"/event-frame?camera=cam1&id={mark_id}")
+            assert r2.status == 200 and await r2.read() == b"\xff\xd8v2"
+            assert r2.headers["Cache-Control"] == "no-store"
+            # Метка закрыта и сброшена на диск → теперь можно immutable.
+            rec.s.events.close(mark_at + 15)
+            recorder_events.write(rec.s.events.take())
+            r3 = await cli.get(f"/event-frame?camera=cam1&id={mark_id}")
+            assert r3.status == 200 and await r3.read() == b"\xff\xd8v2"
+            assert "immutable" in r3.headers["Cache-Control"]
+
+    asyncio.run(scenario())

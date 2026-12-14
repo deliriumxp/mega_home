@@ -85,6 +85,7 @@ class CameraPipeline:
         self._face_task: asyncio.Task[None] | None = None
         self._matched_faces: dict[str, str] = {}
         self._person_active = False
+        self._active_objects: set[str] = set()
         self._person_box: list[float] | None = None
         self._face_boxes: dict[str, list[float]] = {}
         self._face_rel: dict[str, tuple[float, float]] = {}
@@ -107,6 +108,8 @@ class CameraPipeline:
         if state == "start":
             if event == "person":
                 self._person_active = True
+            else:
+                self._active_objects.add(event)
             if self.record is not None:
                 score = data.get("score")
                 self.record.events.label(event, file[1] if file else None, time.time(), float(score) if isinstance(score, (int, float)) else None)
@@ -116,6 +119,8 @@ class CameraPipeline:
             if event == "person":
                 self._person_active = False
                 self._person_box = None
+            else:
+                self._active_objects.discard(event)
             if self.record is not None:
                 ago = max(0.0, float(data.get("ago") or 0.0))
                 self.record.events.unlabel(event, time.time() - ago)
@@ -286,7 +291,7 @@ class CameraPipeline:
         if self.record is not None:
             self.record.events.note_score("person", value)
 
-    def person_box(self, box: tuple[int, int, int, int]) -> None:
+    def person_box(self, box: tuple[float, float, float, float]) -> None:
         x1, y1, x2, y2 = box
         w = max((x2 - x1) / motion.WIDTH, 0.0)
         h = max((y2 - y1) / motion.HEIGHT, 0.0)
@@ -314,6 +319,7 @@ class CameraPipeline:
                 {"id": pid, "name": name, "box": self._face_boxes.get(pid)}
                 for pid, name in self._matched_faces.items()
             ],
+            "objects": sorted(self._active_objects),
         }
 
     async def _restore(self) -> None:
@@ -463,14 +469,16 @@ class CameraPipeline:
         params = self.plan.detect.params
         np = await loop.run_in_executor(None, importlib.import_module, "numpy")
         watch, model, tune = await motion._person_setup(loop, np, params)  # noqa: SLF001
-        # Движение у камеры своё (подписка): детекция дома — только ради людей и окна записи не открывает.
-        own = params.get("motionEvents") is not False
+        # Окно метки записи открывается собственной детекцией, если у камеры нет своей подписки на движение
+        # (`camera_motion`), даже когда `motionEvents: false` (постоянная запись + распознавание объектов).
+        drives_marks = params.get("motionEvents") is not False or (self.plan.record is not None and self.plan.record.camera_motion is None)
         run = motion.MotionLoop(
-            np, params, emit=self.emit, on_motion=self.motion_changed if own else None, on_share=self.share,
+            np, params, emit=self.emit, on_motion=self.motion_changed if drives_marks else None, on_share=self.share,
             on_person_shot=self.person_shot,
             on_person_score=self.person_score,
             on_person_box=self.person_box,
             on_object_best=self.object_best,
+            detect_sem=getattr(self.rec, "detect_sem", None),
             load_key=f"cam:{self.plan.id}:{spec.key}",
             person_load_key=f"person:{self.plan.id}",
             person=(watch, model, tune) if watch is not None else None,

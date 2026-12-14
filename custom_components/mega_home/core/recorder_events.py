@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +43,7 @@ class Mark:
     meta: dict[str, Any] = field(default_factory=dict)
     person: str | None = None
     picture: bytes | None = None
+    has_frame: bool = False
     # Лёг ли кусок записи в окно; записано ли в файл то, что знаем сейчас.
     recorded: bool = False
     dirty: bool = True
@@ -87,7 +89,7 @@ class EventMarks:
     def open(self, at: float, picture: bytes | None) -> None:
         if self.marks and self.marks[-1].stop is None:
             return
-        self.marks.append(Mark(at, picture=picture))
+        self.marks.append(Mark(at, picture=picture, has_frame=picture is not None))
         del self.marks[:-MAX_PENDING]
 
     def close(self, at: float) -> None:
@@ -114,11 +116,13 @@ class EventMarks:
             if not pairs or pairs[-1][1] is not None:
                 pairs.append([int(max(at, mark.start) * 1000), None])
                 opened = True
+        had_score = name in mark.scores
         scored = self._raise_score(mark, name, score)
         if not added and not opened and not scored:
             return
-        if picture and (added or opened) and _can_own_picture(mark, name):
+        if picture and _can_own_picture(mark, name) and (added or scored or not had_score):
             mark.picture = picture
+            mark.has_frame = True
         mark.dirty = True
 
     def note_score(self, name: str, score: float | None) -> None:
@@ -157,6 +161,7 @@ class EventMarks:
         if mark is None or name not in mark.labels or not picture or not _can_own_picture(mark, name):
             return
         mark.picture = picture
+        mark.has_frame = True
         mark.dirty = True
 
     def update_best(self, name: str, picture: bytes | None, score: float | None) -> None:
@@ -164,10 +169,12 @@ class EventMarks:
         mark = self._open()
         if mark is None or name not in mark.labels:
             return
+        had_score = name in mark.scores
         scored = self._raise_score(mark, name, score)
-        pictured = bool(picture) and _can_own_picture(mark, name)
+        pictured = bool(picture) and (scored or not had_score) and _can_own_picture(mark, name)
         if pictured:
             mark.picture = picture
+            mark.has_frame = True
         if scored or pictured:
             mark.dirty = True
 
@@ -219,8 +226,12 @@ class EventMarks:
                 continue
             if labels and not (labels & set(mark.labels)):
                 continue
-            out.append({**mark.row(), "frame": mark.picture is not None})
+            out.append({**mark.row(), "frame": mark.picture is not None or mark.has_frame})
         return out
+
+    def is_open(self, mark_id: str) -> bool:
+        """Открыта ли сейчас метка (её кадр может обновиться — браузеру нельзя кэшировать `immutable`)."""
+        return any(m.id == mark_id and m.stop is None for m in self.marks)
 
     def live_picture(self, mark_id: str) -> bytes | None:
         """Кадр активной метки из памяти, пока файл ещё не записан на диск."""
@@ -240,7 +251,9 @@ def write(items: list[tuple[Path, dict[str, Any], bytes | None]]) -> None:
         frame = day / FRAMES / f"{row['id']}.jpg"
         if picture is not None:
             frame.parent.mkdir(parents=True, exist_ok=True)
-            frame.write_bytes(picture)
+            tmp = frame.with_suffix(".jpg.tmp")
+            tmp.write_bytes(picture)
+            os.replace(tmp, frame)
         day.mkdir(parents=True, exist_ok=True)
         with (day / FILE).open("a", encoding="utf-8") as out:
             out.write(json.dumps({**row, "frame": frame.is_file()}) + "\n")

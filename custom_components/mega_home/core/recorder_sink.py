@@ -157,9 +157,10 @@ class RecordSink:
     async def collect(self, final: bool = False) -> float:
         """Разобрать готовое; ответ — монотонное время последнего готового куска (прогресс читателя)."""
         await self._collect(final)
-        items = self.events.take()
-        if items:
-            await self.rec.env.run(self._write_events, items)
+        if not self.rec.problem():
+            items = self.events.take()
+            if items:
+                await self.rec.env.run(self._write_events, items)
         return self._last_ready
 
     def _write_events(self, items: list[dict[str, Any]]) -> None:

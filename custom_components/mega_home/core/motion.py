@@ -276,14 +276,15 @@ class MotionLoop:
         on_share: Callable[[float, float], None] | None = None,
         on_person_shot: Callable[[bytes], None] | None = None,
         on_person_score: Callable[[float], None] | None = None,
-        on_person_box: Callable[[tuple[int, int, int, int]], None] | None = None,
+        on_person_box: Callable[[tuple[float, float, float, float]], None] | None = None,
         on_object_best: Callable[[str, float, bytes | None], None] | None = None,
+        detect_sem: asyncio.Semaphore | None = None,
         load_key: str = "",
         person_load_key: str = "",
         person: tuple[Any, Any, PersonTune] | None = None,
     ) -> None:
-        self.np, self.emit, self.on_motion, self.on_share, self.on_person_shot, self.on_person_score, self.on_person_box, self.on_object_best, self.load_key = (
-            np, emit, on_motion, on_share, on_person_shot, on_person_score, on_person_box, on_object_best, load_key,
+        self.np, self.emit, self.on_motion, self.on_share, self.on_person_shot, self.on_person_score, self.on_person_box, self.on_object_best, self.detect_sem, self.load_key = (
+            np, emit, on_motion, on_share, on_person_shot, on_person_score, on_person_box, on_object_best, detect_sem, load_key,
         )
         self.person_load_key = person_load_key or load_key
         self.detector = Detector(
@@ -303,22 +304,39 @@ class MotionLoop:
         self.watch, self.model, self.tune = person if person is not None else (None, None, PersonTune())
         self.classes: dict[str, tuple[int, ...]] = dict(self.tune.classes) if self.tune.classes else dict(person_mod_classes())
         self.watches: dict[str, Any] = {}
+        holds = dict(self.tune.holds)
         if self.watch is not None:
             first_label = "person" if "person" in self.classes else next(iter(self.classes))
             watch_cls = type(self.watch)
             for label in self.classes:
+                lbl_hold = holds.get(label, self.watch.hold)
                 if label == first_label:
+                    self.watch.hold = lbl_hold
                     self.watches[label] = self.watch
                 else:
                     self.watches[label] = watch_cls(
-                        every=self.watch.every, threshold=self.watch.threshold, frames=self.watch.frames, hold=self.watch.hold,
+                        every=self.watch.every, threshold=self.watch.threshold, frames=self.watch.frames, hold=lbl_hold,
                     )
         self.ratio = max(round(fps * self.watch.every), 1) if self.watch is not None else 1
         self.big: deque[tuple[int, Any]] = deque(maxlen=4)
         self.boxes: deque[tuple[int, Any]] = deque(maxlen=4 * self.ratio)
         self.index = -1
         self.moving, self.peak, self.last_motion, self.active = 0, 0.0, 0.0, False
-        self.last_person_box: tuple[int, int, int, int] | None = None
+        self.last_person_box: tuple[float, float, float, float] | None = None
+        self._last_detect = -1e9
+
+    def _detect_due(self, now: float) -> bool:
+        if len(self.watches) == 1:
+            return next(iter(self.watches.values())).due(now)
+        every = min(w.every for w in self.watches.values())
+        present = [w for w in self.watches.values() if w.present]
+        rising = any(not w.present and w.hits > 0 for w in self.watches.values())
+        if present and not rising and all(now - w.started_at > person.BEST_SHOT_S for w in present):
+            min_hold = min(w.hold for w in present)
+            interval = max(every, min(max(every * 3.0, 3.0), min_hold / 3.0))
+        else:
+            interval = every
+        return now - self._last_detect >= interval * person._DUE_JITTER  # noqa: SLF001
 
     async def frame(self, raw: bytes) -> None:
         loop = asyncio.get_running_loop()
@@ -352,21 +370,29 @@ class MotionLoop:
             if chosen is None:
                 for w in self.watches.values():
                     w.miss()
-            elif any(w.due(now) for w in self.watches.values()):
+            elif self._detect_due(now):
                 frame, boxes = chosen
                 min_thr = min(w.threshold for w in self.watches.values())
-                found, decoded, spent = await loop.run_in_executor(
-                    None, _detect_objects, self.np, self.model, frame, self.classes, boxes, self.tune.min_size, min_thr,
-                )
+                self._last_detect = now
+                if self.detect_sem is not None:
+                    async with self.detect_sem:
+                        found, decoded, spent = await loop.run_in_executor(
+                            None, _detect_objects, self.np, self.model, frame, self.classes, boxes, self.tune.min_size, min_thr,
+                        )
+                else:
+                    found, decoded, spent = await loop.run_in_executor(
+                        None, _detect_objects, self.np, self.model, frame, self.classes, boxes, self.tune.min_size, min_thr,
+                    )
                 host_load.spent(self.person_load_key, spent)
                 for label, w in self.watches.items():
                     hit = found.get(label)
                     value, best_box = hit if hit is not None else (0.0, None)
-                    if label == "person" and best_box is not None and value >= w.threshold:
+                    started = w.seen(value, now)
+                    if label == "person" and w.present and best_box is not None and value >= w.threshold:
                         self.last_person_box = best_box
                         if self.on_person_box is not None:
                             self.on_person_box(best_box)
-                    if w.seen(value, now) and best_box is not None:
+                    if started and best_box is not None:
                         picture = await loop.run_in_executor(None, _person_shot, decoded if decoded is not None else frame, best_box, self.tune)
                         self.emit(label, {label: "start", "score": round(value, 3)}, ("image/jpeg", picture) if picture else None)
                     elif best_box is not None and w.better_shot(value, now):
@@ -381,11 +407,14 @@ class MotionLoop:
         for label, w in self.watches.items():
             last_hit = w.last_hit
             if w.gone(now):
+                if label == "person":
+                    self.last_person_box = None
                 ago = round(max(0.0, now - last_hit), 2) if last_hit > -1e8 else 0.0
                 self.emit(label, {label: "stop", "ago": ago}, None)
 
     def close(self) -> None:
         """Источник встал: окно записи и метка ленты не висят открытыми посреди движения."""
+        self.last_person_box = None
         if self.active:
             self._stop()
         else:
@@ -395,6 +424,8 @@ class MotionLoop:
 
     def _stop(self, now: float | None = None) -> None:
         self.active = False
+        self.last_person_box = None
+        self._last_detect = -1e9
         for label, w in self.watches.items():
             last_hit = w.last_hit
             if w.end():
@@ -431,6 +462,20 @@ def _parse_classes(raw: Any) -> tuple[tuple[str, tuple[int, ...]], ...]:
     return tuple(out) if out else tuple(person.DEFAULT_CLASSES.items())
 
 
+def _parse_holds(raw: Any) -> tuple[tuple[str, float], ...]:
+    if not isinstance(raw, dict):
+        return ()
+    out: list[tuple[str, float]] = []
+    for key, val in raw.items():
+        if not isinstance(key, str) or not key.isascii() or not key.isidentifier():
+            continue
+        try:
+            out.append((key, min(max(float(val), 5.0), 600.0)))
+        except (TypeError, ValueError):
+            continue
+    return tuple(out)
+
+
 class PersonTune(NamedTuple):
     """Параметры детектора объектов, снимка события и минимальной площади рамки (`minSize`, % кадра)."""
 
@@ -439,10 +484,11 @@ class PersonTune(NamedTuple):
     shot: int = SHOT_WIDTH
     min_size: float = 0.0
     classes: tuple[tuple[str, tuple[int, ...]], ...] = (("person", (0,)),)
+    holds: tuple[tuple[str, float], ...] = ()
 
 
 async def _person_setup(loop: asyncio.AbstractEventLoop, np: Any, spec: dict[str, Any]) -> tuple[Any, Any, PersonTune]:
-    """Детектор объектов по описанию (`person: {every, threshold, frames, hold, width, margin, shot, classes}`)."""
+    """Детектор объектов по описанию (`person: {every, threshold, frames, hold, width, margin, shot, classes, holds}`)."""
     options = spec.get("person")
     if not isinstance(options, dict):
         return None, None, PersonTune()
@@ -464,6 +510,7 @@ async def _person_setup(loop: asyncio.AbstractEventLoop, np: Any, spec: dict[str
         shot=int(_number(options, "shot", SHOT_WIDTH, 160, 1280)),
         min_size=_number(options, "minSize", 0.0, 0.0, 100.0),
         classes=_parse_classes(options.get("classes")),
+        holds=_parse_holds(options.get("holds")),
     )
     return watch, model, tune
 

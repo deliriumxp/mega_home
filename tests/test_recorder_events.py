@@ -115,6 +115,7 @@ def test_ярлык_человека_меняет_кадр_на_снимок_у�
 def test_метка_уходит_уборкой_вместе_с_днём_записи(tmp_path: Path) -> None:
     camera = _camera(tmp_path)
     _motion(camera, True, BASE)
+    _motion(camera, False, BASE + 10)
     camera.events.recorded(BASE, BASE + 10, camera.spec.pre_s, camera.spec.post_s)
     _flush(camera)
     day = camera.index.root / day_of(BASE)
@@ -127,6 +128,7 @@ def test_метка_уходит_уборкой_вместе_с_днём_зап�
 def test_служба_отдаёт_события_и_кадр_навсегда(tmp_path: Path) -> None:
     camera = _camera(tmp_path)
     _motion(camera, True, BASE)
+    _motion(camera, False, BASE + 10)
     camera.events.recorded(BASE, BASE + 10, camera.spec.pre_s, camera.spec.post_s)
     _flush(camera)
     recorder = camera.rec
@@ -191,6 +193,7 @@ def test_служба_отбирает_события_по_ярлыку_до_п�
 def test_пропавший_кадр_события_отдаёт_404(tmp_path: Path) -> None:
     camera = _camera(tmp_path)
     _motion(camera, True, BASE)
+    _motion(camera, False, BASE + 10)
     camera.events.recorded(BASE, BASE + 10, camera.spec.pre_s, camera.spec.post_s)
     _flush(camera)
     mark = str(int(BASE * 1000))

@@ -56,17 +56,20 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
     async def frame(request: web.Request) -> web.Response:
         sink = recorder.sink(request.query.get("camera", ""))
         mark_id = request.query.get("id", "")
+        if sink is not None:
+            raw = sink.events.live_picture(mark_id)
+            if raw is not None:
+                return web.Response(body=raw, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
         path = None if sink is None else await recorder.env.run(recorder_events.picture, sink.index.root, mark_id)
         if path is None:
-            raw = None if sink is None else sink.events.live_picture(mark_id)
-            if raw is None:
-                return web.json_response({"error": "кадра нет"}, status=404)
-            return web.Response(body=raw, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+            return web.json_response({"error": "кадра нет"}, status=404)
         try:
             body = await recorder.env.run(path.read_bytes)
         except OSError:
             return web.json_response({"error": "кадра нет"}, status=404)
-        return web.Response(body=body, content_type="image/jpeg", headers={"Cache-Control": "private, max-age=31536000, immutable"})
+        still_open = sink is not None and sink.events.is_open(mark_id)
+        cache = "no-store" if still_open else "private, max-age=31536000, immutable"
+        return web.Response(body=body, content_type="image/jpeg", headers={"Cache-Control": cache})
 
     async def live_detect(request: web.Request) -> web.Response:
         camera = request.query.get("camera", "")
