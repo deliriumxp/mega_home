@@ -125,7 +125,7 @@ class EventMarks:
         mark.dirty = True
 
     def identify(self, name: str) -> None:
-        """Подписать открытую (или только что закрытую, ≤ 60 с) метку именем опознанного жильца."""
+        """Подписать открытую (или только что закрытую, ≤ 60 с) метку именами опознанных жильцов."""
         if not name or not self.marks:
             return
         mark = self._open()
@@ -136,8 +136,10 @@ class EventMarks:
             mark = last
         if "person" not in mark.labels:
             return
-        if mark.person != name:
-            mark.person = name
+        existing = [part.strip() for part in (mark.person or "").split(",") if part.strip()]
+        if name not in existing:
+            existing.append(name)
+            mark.person = ", ".join(existing)
             mark.dirty = True
 
     def recorded(self, start: float, stop: float, pre_s: float, post_s: float) -> None:

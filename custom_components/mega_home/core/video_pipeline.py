@@ -83,7 +83,7 @@ class CameraPipeline:
         self._loops: dict[str, motion.MotionLoop] = {}
         self._consumers: dict[str, list[Any]] = {}
         self._face_task: asyncio.Task[None] | None = None
-        self._matched_face: tuple[str, str] | None = None
+        self._matched_faces: dict[str, str] = {}
 
     def latest(self) -> tuple[bytes, float] | None:
         return self.frame.jpeg()
@@ -131,10 +131,11 @@ class CameraPipeline:
         if self._face_task is not None and not self._face_task.done():
             self._face_task.cancel()
         self._face_task = None
-        if self._matched_face is not None:
-            pid, _name = self._matched_face
-            self._matched_face = None
-            self.rec.publish(self.plan.id, SOURCE, "face", {"face": "stop", "personId": pid}, local=True)
+        if self._matched_faces:
+            ids = list(self._matched_faces)
+            self._matched_faces.clear()
+            for pid in ids:
+                self.rec.publish(self.plan.id, SOURCE, "face", {"face": "stop", "personId": pid}, local=True)
 
     async def _face_frame(self) -> bytes | None:
         """Полноразмерный кадр основного потока у go2rtc для поиска лица; нет — последний кадр декодера."""
@@ -157,8 +158,9 @@ class CameraPipeline:
             np = await self.rec.env.run(importlib.import_module, "numpy")
         except ImportError:
             return
-        best_unknown: dict[str, Any] | None = None
-        matched = False
+        unknowns: list[dict[str, Any]] = []
+        matched_vecs: list[Any] = []
+        saw_face_on_0 = False
         try:
             for attempt in range(3):
                 if attempt:
@@ -167,8 +169,10 @@ class CameraPipeline:
                 raw = await self._face_frame()
                 if not raw:
                     continue
-                # Попытка 1: верхняя часть бокса (голова, 192px); 2: полный бокс; 3: весь кадр.
-                box = None if attempt == 2 else next((lp.last_person_box for lp in self._loops.values() if lp.last_person_box), None)
+                # Попытка 1: быстрый кроп головы; 2: полный кадр (если уже нашли лицо, чтобы поймать остальных)
+                # или полный бокс; 3: всегда полный кадр.
+                full_frame = attempt == 2 or (attempt == 1 and saw_face_on_0)
+                box = None if full_frame else next((lp.last_person_box for lp in self._loops.values() if lp.last_person_box), None)
                 head_only = attempt == 0
                 try:
                     async with self.rec.face_sem:
@@ -181,54 +185,70 @@ class CameraPipeline:
                     LOGGER.warning("Лицо %s (попытка %d): ошибка распознавания: %s", self.plan.id, attempt + 1, err)
                     continue
                 host_load.spent(f"face:{self.plan.id}", float(res.get("spent") or 0.0))
-                match = res.get("match")
+                det_ms = float(res.get("detMs") or 0.0)
+                rec_ms = float(res.get("recMs") or 0.0)
+                items = res.get("faces") or []
+                if attempt == 0 and items:
+                    saw_face_on_0 = True
+                found_names = [it["match"]["name"] for it in items if it.get("match")]
                 finfo = res.get("face")
                 LOGGER.info(
-                    "Лицо %s (попытка %d): %s (лучшее %.3f, лицо %s, det %.0f мс, rec %.0f мс)",
-                    self.plan.id, attempt + 1, match["name"] if match else "не опознано",
-                    float(res.get("bestScore") or 0.0),
+                    "Лицо %s (попытка %d): %s (лиц %d, лучшее %.3f, %s, det %.0f мс, rec %.0f мс)",
+                    self.plan.id, attempt + 1, ", ".join(found_names) if found_names else "не опознано",
+                    len(items), float(res.get("bestScore") or 0.0),
                     f"{finfo['w']}x{finfo['h']}px" if finfo else "нет",
-                    float(res.get("detMs") or 0.0), float(res.get("recMs") or 0.0),
+                    det_ms, rec_ms,
                 )
-                if match is not None:
-                    matched = True
-                    if res.get("vector") and res.get("crop") and finfo:
-                        self.rec.sightings.record(
-                            self.plan.id,
-                            match=match,
-                            best_score=float(res.get("bestScore") or 0.0),
-                            face_info=finfo,
-                            det_ms=float(res.get("detMs") or 0.0),
-                            rec_ms=float(res.get("recMs") or 0.0),
-                            vector=res["vector"],
-                            crop=res["crop"],
-                        )
-                    if self.record is not None:
-                        self.record.events.identify(match["name"])
-                    self._matched_face = (match["id"], match["name"])
-                    self.rec.publish(
-                        self.plan.id, SOURCE, "face",
-                        {"face": "start", "personId": match["id"], "name": match["name"], "score": match["score"]},
-                        local=True,
-                    )
-                    return
-                if res.get("vector") and res.get("crop") and finfo:
-                    area = int(finfo.get("w") or 0) * int(finfo.get("h") or 0)
-                    if best_unknown is None or area > best_unknown["_area"]:
-                        best_unknown = {**res, "_area": area}
-                    if not profiles:
+                unmatched_here = 0
+                for item in items:
+                    match = item.get("match")
+                    vec = item.get("vector")
+                    crop = item.get("crop")
+                    face_i = item.get("face")
+                    if match is not None:
+                        if vec:
+                            matched_vecs.append(np.asarray(vec, dtype=np.float32))
+                        pid, pname = str(match["id"]), str(match["name"])
+                        if pid not in self._matched_faces:
+                            if vec and crop and face_i:
+                                self.rec.sightings.record(
+                                    self.plan.id, match=match, best_score=float(item.get("bestScore") or 0.0),
+                                    face_info=face_i, det_ms=det_ms, rec_ms=rec_ms, vector=vec, crop=crop,
+                                )
+                            if self.record is not None:
+                                self.record.events.identify(pname)
+                            self._matched_faces[pid] = pname
+                            all_names = ", ".join(self._matched_faces.values())
+                            self.rec.publish(
+                                self.plan.id, SOURCE, "face",
+                                {"face": "start", "personId": pid, "name": all_names, "score": match["score"]},
+                                local=True,
+                            )
+                    elif vec and crop and face_i:
+                        unmatched_here += 1
+                        area = int(face_i.get("w") or 0) * int(face_i.get("h") or 0)
+                        vec_arr = np.asarray(vec, dtype=np.float32)
+                        merged = False
+                        for idx, prev in enumerate(unknowns):
+                            if len(prev["_vec"]) == len(vec_arr) and float(np.dot(prev["_vec"], vec_arr)) >= 0.55:
+                                if area > prev["_area"]:
+                                    unknowns[idx] = {**item, "detMs": det_ms, "recMs": rec_ms, "_area": area, "_vec": vec_arr}
+                                merged = True
+                                break
+                        if not merged and len(unknowns) < face.MAX_FACES_PER_FRAME:
+                            unknowns.append({**item, "detMs": det_ms, "recMs": rec_ms, "_area": area, "_vec": vec_arr})
+                if (full_frame or box is None) and items:
+                    if not profiles or unmatched_here == 0:
                         break
         finally:
-            if not matched and best_unknown is not None:
+            for item in unknowns:
+                vec_arr = item["_vec"]
+                if any(len(mv) == len(vec_arr) and float(np.dot(mv, vec_arr)) >= 0.55 for mv in matched_vecs):
+                    continue
                 self.rec.sightings.record(
-                    self.plan.id,
-                    match=None,
-                    best_score=float(best_unknown.get("bestScore") or 0.0),
-                    face_info=best_unknown["face"],
-                    det_ms=float(best_unknown.get("detMs") or 0.0),
-                    rec_ms=float(best_unknown.get("recMs") or 0.0),
-                    vector=best_unknown["vector"],
-                    crop=best_unknown["crop"],
+                    self.plan.id, match=None, best_score=float(item.get("bestScore") or 0.0),
+                    face_info=item["face"], det_ms=float(item.get("detMs") or 0.0),
+                    rec_ms=float(item.get("recMs") or 0.0), vector=item["vector"], crop=item["crop"],
                 )
 
     def person_shot(self, picture: bytes) -> None:

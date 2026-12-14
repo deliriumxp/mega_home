@@ -223,11 +223,13 @@ def test_интервалы_человека_внутри_окна_движен�
     camera.events.unlabel("person", BASE + 28)
     camera.events.label("person", b"p2", BASE + 70)
     camera.events.identify("Иван")
+    camera.events.identify("Мария")
+    camera.events.identify("Иван")
     _motion(camera, False, BASE + 95)
     _flush(camera)
     [closed_row] = recorder_events.read(camera.index.root, BASE - 60, BASE + 180)
     assert closed_row["labels"] == ["person"]
-    assert closed_row["person"] == "Иван"
+    assert closed_row["person"] == "Иван, Мария"
     assert closed_row["spans"] == {
         "person": [
             [int((BASE + 10) * 1000), int((BASE + 28) * 1000)],

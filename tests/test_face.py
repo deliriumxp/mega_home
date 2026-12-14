@@ -172,3 +172,128 @@ def test_битый_вектор_в_video_faces_не_роняет_раздел_�
     assert hub.value("mega_face_cam1") == "Иван"
     hub.on_event({"access": "onvif-cam1", "source": "motion", "event": "face", "data": {"face": "stop", "personId": "p1"}})
     assert hub.value("mega_face_cam1") is None
+
+
+def test_recognize_jpeg_распознаёт_несколько_лиц_в_кадре_и_не_теряет_жильца_за_крупным_чужим(monkeypatch) -> None:
+    import io
+    from PIL import Image
+    from mega_home.core import face
+
+    buf = io.BytesIO()
+    Image.new("RGB", (320, 240), (120, 120, 120)).save(buf, format="JPEG")
+    raw = buf.getvalue()
+
+    vec_stranger = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    vec_ivan = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    vec_maria = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)
+
+    # Самое крупное лицо — незнакомец, два поменьше — Иван и Мария.
+    fake_faces = [
+        (0.95, (10.0, 10.0, 130.0, 130.0), [(40, 50), (90, 50), (65, 80), (45, 105), (85, 105)]),
+        (0.90, (150.0, 20.0, 220.0, 90.0), [(165, 40), (200, 40), (182, 58), (170, 74), (195, 74)]),
+        (0.88, (230.0, 30.0, 290.0, 90.0), [(245, 50), (275, 50), (260, 66), (248, 78), (272, 78)]),
+    ]
+    calls = iter([vec_stranger, vec_ivan, vec_maria])
+    monkeypatch.setattr(face, "load_graph", lambda *_a, **_kw: {})
+    monkeypatch.setattr(face, "detect", lambda *_a, **_kw: list(fake_faces))
+    monkeypatch.setattr(face, "align", lambda _np, rgb, _pts: rgb.resize((112, 112)))
+    monkeypatch.setattr(face, "embed", lambda *_a, **_kw: next(calls))
+
+    profiles = (
+        {"id": "p1", "name": "Иван", "vectors": [[0.0, 1.0, 0.0, 0.0]]},
+        {"id": "p2", "name": "Мария", "vectors": [[0.0, 0.0, 1.0, 0.0]]},
+    )
+    res = face.recognize_jpeg(np, raw, profiles, threshold=0.5)
+    assert len(res["faces"]) == 3
+    assert [f["match"]["name"] if f["match"] else None for f in res["faces"]] == [None, "Иван", "Мария"]
+    assert res["match"]["name"] == "Иван"
+
+
+def test_конвейер_ведёт_независимые_датчики_нескольких_жильцов_и_дедупит_незнакомцев(monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from mega_home.core import face, video_pipeline
+
+    published: list[tuple[str, dict]] = []
+    identified: list[str] = []
+    sightings = face.FaceSightings()
+
+    class _Env:
+        async def run(self, fn, *args):
+            return fn(*args)
+
+    rec = SimpleNamespace(
+        env=_Env(),
+        faces=(
+            {"id": "p1", "name": "Иван", "vectors": [[0.0, 1.0, 0.0, 0.0]]},
+            {"id": "p2", "name": "Мария", "vectors": [[0.0, 0.0, 1.0, 0.0]]},
+        ),
+        face_sem=asyncio.Semaphore(1),
+        sightings=sightings,
+        publish=lambda _cid, _src, ev, data, **_kw: published.append((ev, data)),
+    )
+    plan = SimpleNamespace(id="onvif-door", streams={}, detect=None, record=None)
+    pipe = video_pipeline.CameraPipeline(rec, plan, Path("/tmp"))
+    pipe.record = SimpleNamespace(events=SimpleNamespace(identify=lambda name: identified.append(name)))
+    pipe._loops = {}
+
+    async def _fake_frame():
+        return b"\xff\xd8fake"
+
+    pipe._face_frame = _fake_frame
+
+    # Попытка 1: Иван опознан, Мария пока в профиль (не опознана, похожий вектор), плюс незнакомец.
+    # Попытка 2 (полный кадр): Иван, Мария опозналась (с вектором похожим на её попытку 1), тот же незнакомец.
+    # Попытка 3: те же (незнакомец остаётся, но не дублируется в sightings).
+    v_stranger = [1.0, 0.0, 0.0, 0.0]
+    v_ivan = [0.0, 1.0, 0.0, 0.0]
+    v_maria_1 = [0.0, 0.0, 0.95, 0.31]
+    v_maria_2 = [0.0, 0.0, 1.0, 0.0]
+    attempts = iter([
+        {
+            "detMs": 10.0, "recMs": 20.0, "spent": 0.03, "bestScore": 0.9,
+            "face": {"w": 60, "h": 60, "score": 0.9},
+            "faces": [
+                {"match": {"id": "p1", "name": "Иван", "score": 0.9}, "bestScore": 0.9, "face": {"w": 60, "h": 60, "score": 0.9}, "vector": v_ivan, "crop": b"i"},
+                {"match": None, "bestScore": 0.3, "face": {"w": 50, "h": 50, "score": 0.8}, "vector": v_maria_1, "crop": b"m1"},
+                {"match": None, "bestScore": 0.1, "face": {"w": 55, "h": 55, "score": 0.85}, "vector": v_stranger, "crop": b"s1"},
+            ],
+        },
+        {
+            "detMs": 12.0, "recMs": 25.0, "spent": 0.04, "bestScore": 0.92,
+            "face": {"w": 64, "h": 64, "score": 0.92},
+            "faces": [
+                {"match": {"id": "p1", "name": "Иван", "score": 0.9}, "bestScore": 0.9, "face": {"w": 60, "h": 60, "score": 0.9}, "vector": v_ivan, "crop": b"i"},
+                {"match": {"id": "p2", "name": "Мария", "score": 0.92}, "bestScore": 0.92, "face": {"w": 64, "h": 64, "score": 0.92}, "vector": v_maria_2, "crop": b"m2"},
+                {"match": None, "bestScore": 0.1, "face": {"w": 70, "h": 70, "score": 0.9}, "vector": v_stranger, "crop": b"s2"},
+            ],
+        },
+        {
+            "detMs": 12.0, "recMs": 10.0, "spent": 0.02, "bestScore": 0.1,
+            "face": {"w": 65, "h": 65, "score": 0.8},
+            "faces": [
+                {"match": None, "bestScore": 0.1, "face": {"w": 65, "h": 65, "score": 0.8}, "vector": v_stranger, "crop": b"s3"},
+            ],
+        },
+    ])
+    monkeypatch.setattr(face, "recognize_jpeg", lambda *_a, **_kw: next(attempts))
+
+    async def _fast_sleep(_sec):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+
+    asyncio.run(pipe._recognize_face(0.5))
+    assert identified == ["Иван", "Мария"]
+    starts = [d for ev, d in published if ev == "face" and d["face"] == "start"]
+    assert [(d["personId"], d["name"]) for d in starts] == [("p1", "Иван"), ("p2", "Иван, Мария")]
+
+    # В sightings: Иван, Мария и ровно ОДИН незнакомец (лучший кроп 70×70); профиль Марии с попытки 1 не попал как незнакомец.
+    items = sightings.list()
+    assert len(items) == 3
+    unknown_items = [it for it in items if it["match"] is None]
+    assert len(unknown_items) == 1 and unknown_items[0]["w"] == 70
+
+    pipe._stop_face()
+    stops = [d["personId"] for ev, d in published if ev == "face" and d["face"] == "stop"]
+    assert stops == ["p1", "p2"]

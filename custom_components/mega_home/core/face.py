@@ -28,6 +28,7 @@ _DST_5 = (
     (70.7299, 92.2041),
 )
 MIN_FACE_PX = 28
+MAX_FACES_PER_FRAME = 5
 
 _cache: dict[str, dict[str, Any]] = {}
 _cache_lock = threading.Lock()
@@ -471,52 +472,88 @@ def recognize_jpeg(
     scale_from: tuple[int, int] | None = None,
     head_only: bool = False,
 ) -> dict[str, Any]:
-    """Найти лицо на кадре камеры и сравнить с эталонами дома (в исполнителе)."""
+    """Найти до `MAX_FACES_PER_FRAME` лиц на кадре и сравнить каждое с эталонами дома (в исполнителе)."""
     began = time.thread_time()
     if not DET_MODEL.is_file() or not REC_MODEL.is_file():
-        return {"match": None, "face": None, "detMs": 0.0, "recMs": 0.0, "spent": 0.0}
+        return {"match": None, "face": None, "faces": [], "detMs": 0.0, "recMs": 0.0, "spent": 0.0}
     try:
         rgb = _crop_region(_open_rgb(raw), box, scale_from, head_only=head_only)
     except (OSError, ValueError):
-        return {"match": None, "face": None, "detMs": 0.0, "recMs": 0.0, "spent": time.thread_time() - began}
+        return {"match": None, "face": None, "faces": [], "detMs": 0.0, "recMs": 0.0, "spent": time.thread_time() - began}
     det = load_graph(np, DET_MODEL)
     rec = load_graph(np, REC_MODEL)
     t0 = time.perf_counter()
-    # В вырезе головы/человека лицо крупное: 192 px (головы) / 256 px (тела) в 2.8–6× быстрее 480 px на ARM.
     det_w = 192 if (box is not None and head_only) else (256 if box is not None else 320)
     faces = detect(np, det, rgb, score_thr=0.6, max_w=det_w)
     det_ms = (time.perf_counter() - t0) * 1000
     if not faces:
-        return {"match": None, "face": None, "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began}
+        return {"match": None, "face": None, "faces": [], "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began}
     faces.sort(key=lambda item: -((item[1][2] - item[1][0]) * (item[1][3] - item[1][1])))
-    fscore, fbox, pts = faces[0]
-    fw, fh = int(round(fbox[2] - fbox[0])), int(round(fbox[3] - fbox[1]))
-    face_info = {"w": fw, "h": fh, "score": round(fscore, 3)}
-    if fw < MIN_FACE_PX or fh < MIN_FACE_PX:
-        return {"match": None, "face": face_info, "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began}
+    largest_box = faces[0][1]
+    largest_info = {
+        "w": int(round(largest_box[2] - largest_box[0])),
+        "h": int(round(largest_box[3] - largest_box[1])),
+        "score": round(faces[0][0], 3),
+    }
+    eligible = [
+        item for item in faces
+        if int(round(item[1][2] - item[1][0])) >= MIN_FACE_PX and int(round(item[1][3] - item[1][1])) >= MIN_FACE_PX
+    ][:MAX_FACES_PER_FRAME]
+    if not eligible:
+        return {"match": None, "face": largest_info, "faces": [], "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began}
+
     t1 = time.perf_counter()
-    vec = embed(np, rec, align(np, rgb, pts))
+    items: list[dict[str, Any]] = []
+    for fscore, fbox, pts in eligible:
+        fw, fh = int(round(fbox[2] - fbox[0])), int(round(fbox[3] - fbox[1]))
+        vec = embed(np, rec, align(np, rgb, pts))
+        crop = _crop_face_jpeg(rgb, fbox)
+        best_sim, best_profile = -1.0, None
+        for profile in profiles:
+            for ref in profile.get("vectors") or ():
+                if len(ref) != len(vec):
+                    continue
+                sim = float(np.dot(vec, np.asarray(ref, dtype=np.float32)))
+                if sim > best_sim:
+                    best_sim, best_profile = sim, profile
+        match = (
+            {"id": str(best_profile["id"]), "name": str(best_profile["name"]), "score": round(best_sim, 3)}
+            if best_profile is not None and best_sim >= threshold
+            else None
+        )
+        items.append({
+            "match": match,
+            "face": {"w": fw, "h": fh, "score": round(fscore, 3)},
+            "bestScore": round(best_sim, 3) if best_profile is not None else 0.0,
+            "vector": [round(float(v), 4) for v in vec],
+            "crop": crop,
+        })
     rec_ms = (time.perf_counter() - t1) * 1000
-    crop = _crop_face_jpeg(rgb, fbox)
-    best_sim, best_profile = -1.0, None
-    for profile in profiles:
-        for ref in profile.get("vectors") or ():
-            if len(ref) != len(vec):
-                continue
-            sim = float(np.dot(vec, np.asarray(ref, dtype=np.float32)))
-            if sim > best_sim:
-                best_sim, best_profile = sim, profile
-    match = (
-        {"id": str(best_profile["id"]), "name": str(best_profile["name"]), "score": round(best_sim, 3)}
-        if best_profile is not None and best_sim >= threshold
-        else None
-    )
+
+    # Одно и то же имя на одном кадре не дублируем — оставляем лучшее совпадение.
+    best_by_pid: dict[str, tuple[float, int]] = {}
+    for idx, item in enumerate(items):
+        m = item["match"]
+        if m is None:
+            continue
+        pid, sc = m["id"], float(m["score"])
+        prev = best_by_pid.get(pid)
+        if prev is None:
+            best_by_pid[pid] = (sc, idx)
+        elif sc > prev[0]:
+            items[prev[1]]["match"] = None
+            best_by_pid[pid] = (sc, idx)
+        else:
+            item["match"] = None
+
+    primary = next((it for it in items if it["match"] is not None), items[0])
     return {
-        "match": match,
-        "face": face_info,
-        "bestScore": round(best_sim, 3) if best_profile is not None else 0.0,
-        "vector": [round(float(v), 4) for v in vec],
-        "crop": crop,
+        "match": primary["match"],
+        "face": primary["face"],
+        "bestScore": primary["bestScore"],
+        "vector": primary["vector"],
+        "crop": primary["crop"],
+        "faces": items,
         "detMs": round(det_ms, 1),
         "recMs": round(rec_ms, 1),
         "spent": time.thread_time() - began,
