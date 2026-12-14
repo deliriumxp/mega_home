@@ -588,6 +588,10 @@ def test_размер_ядра_не_растёт_прикладной_логик
     `-c copy` обзора (`recorder_overview.py`), каскад декодера с общим MJPEG (`video_reader.py`, `latest_frame.py`, `motion.py`,
     `person.py` без `einsum`), обратный скан `TsTrack`/нулевое копирование `ts_sps.py`, `FileResponse` и `latest-wins`
     перемотки сессий. Замер — 13 266; планка — замер плюс 40.
+    ⚠ 13 306 → 13 519 (0.6.87), п. 2 закрытого списка — доработка детекции людей:
+    поддержка MobileNetV2 Wake Vision (`add`, явный `pad`, `scale`, быстрые `dw`/2D-`conv`, один декод кадра на все
+    области в `person.py`), разбиение движения на связные области за 3 кадра, допуск джиттера и сброс серии в
+    `motion.py`, обновление лучшего снимка открытой метки в `recorder_events.py`. Замер — 13 479; планка — замер плюс 40.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 13306
+    assert total <= 13519

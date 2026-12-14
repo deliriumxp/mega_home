@@ -21,10 +21,10 @@ from test_motion import _Ctx, _frame
 
 def test_сеть_из_пакета_грузится_и_отвечает_как_при_сверке() -> None:
     model = person.load(np)
-    assert model["size"] == 96 and model["person"] == 1
-    # Ровная серая картинка — не человек; числа — прогон исполнителя на весах пакета.
-    for value, expected in ((0.0, 0.0202), (0.5, 0.0355), (1.0, 0.0185)):
-        out = person.forward(np, model["layers"], np.full((96, 96, 3), value, np.float32))
+    assert model["size"] == 160 and model["person"] == 1 and model["scale"] == 1.0
+    # Ровная картинка — не человек; числа — прогон исполнителя на весах Wake Vision MobileNetV2 (160×160).
+    for value, expected in ((0.0, 0.4344), (128.0, 0.2377), (255.0, 0.2845)):
+        out = person.forward(np, model["layers"], np.full((160, 160, 3), value, np.float32))
         assert out.shape == (2,) and out.sum() == pytest.approx(1.0, abs=1e-5)
         assert out[1] == pytest.approx(expected, abs=1e-3)
 
@@ -131,10 +131,13 @@ def test_крупный_кадр_берёт_рамку_своего_момент
     assert list(big) == [(2, "кадр2")]
 
 
-def _person_run(monkeypatch, spec: dict, scores: list[float]) -> tuple[list[dict], mo.PersonTune]:
+def _person_run(monkeypatch, spec: dict, scores: list[float], on_shot=None) -> tuple[list[dict], mo.PersonTune]:
     """`MotionLoop` + `_person_frames`: маленькие кадры в цикл, крупные BMP — через трубу."""
     answers = iter(scores)
-    monkeypatch.setattr(mo, "_person_score", lambda *_args: (next(answers, 0.0), 0.001))
+    monkeypatch.setattr(
+        mo, "_person_score_boxes",
+        lambda _np, _m, frame, boxes, _margin, _stop: (next(answers, 0.0), boxes[0], frame, 0.001),
+    )
     ctx = _Ctx()
     big = _bmp(np.zeros((36, 64, 3), np.uint8))
 
@@ -145,6 +148,7 @@ def _person_run(monkeypatch, spec: dict, scores: list[float]) -> tuple[list[dict
         run = mo.MotionLoop(
             np, spec,
             emit=lambda event, data, file: ctx.emit(None, "motion", spec, event, data, file=file),
+            on_person_shot=on_shot,
             person=(watch, model, tune),
         )
         pipe_in, pipe_out = os.pipe()
@@ -152,7 +156,7 @@ def _person_run(monkeypatch, spec: dict, scores: list[float]) -> tuple[list[dict
         frames = [_frame() for _ in range(60)] + [_frame(spot_x=10 + i * 3) for i in range(30)] + [_frame() for _ in range(40)]
         try:
             for i, raw in enumerate(frames):
-                if i % 5 == 0:
+                if i % run.ratio == 0:
                     os.write(pipe_out, big)
                     await asyncio.sleep(0.01)
                 await run.frame(raw)
@@ -242,3 +246,45 @@ def test_кадр_jpeg_из_трубы_и_оценка_через_pillow() -> No
 
     count, seen = asyncio.run(pipe_scenario())
     assert count == 2 and seen == [jpg, jpg]
+
+
+def test_связные_области_разделяют_независимые_пятна_движения() -> None:
+    """Ветка в углу и человек в противоположном не сливаются в один общий квадрат на весь кадр."""
+    grid = np.zeros((mo.HEIGHT // mo.CELL - 1, mo.WIDTH // mo.CELL - 1), dtype=bool)
+    grid[0:2, 0:2] = True  # 4 ячейки слева сверху
+    grid[7:10, 16:20] = True  # 12 ячеек справа снизу
+    boxes = mo._connected_boxes(grid)  # noqa: SLF001
+    assert len(boxes) == 2
+    # Крупнейшая область идёт первой, обе компактны и не покрывают пустую середину кадра.
+    assert boxes[0] == (16 * mo.CELL, 7 * mo.CELL, 21 * mo.CELL, 11 * mo.CELL)
+    assert boxes[1] == (0, 0, 3 * mo.CELL, 3 * mo.CELL)
+
+
+def test_допуск_джиттера_и_сброс_серии_на_пустом_кадре() -> None:
+    watch = person.PersonWatch(every=1.0, threshold=0.5, frames=2)
+    assert watch.seen(0.8, 10.0) is False
+    # Кадр пришёл на 100 мс раньше секунды из-за джиттера трубы — не теряется.
+    assert watch.due(10.9) and not watch.due(10.5)
+    # Пустой кадр без движения сбрасывает накопленную единицу.
+    watch.miss()
+    assert watch.seen(0.8, 12.0) is False
+    assert watch.seen(0.8, 12.9) is True
+
+
+def test_лучший_снимок_обновляется_в_первые_секунды_без_дубля_события(monkeypatch) -> None:
+    shots: list[bytes] = []
+    spec = {"offDelay": 1, "person": {"every": 0.4, "threshold": 0.5, "frames": 2}}
+    # Подтверждение на 0.55, затем более чёткий кадр 0.92 — обновляет снимок без второго события `start`.
+    events, _tune = _person_run(monkeypatch, spec, [0.55, 0.55, 0.92, 0.95], on_shot=shots.append)
+    assert len([e for e in events if e.get("person") == "start"]) == 1
+    assert len(shots) == 1 and shots[0][:2] == b"\xff\xd8"
+
+
+def test_score_boxes_останавливается_на_первом_уверенном_пятне(monkeypatch) -> None:
+    calls: list[tuple] = []
+    answers = iter([0.2, 0.85, 0.95])
+    monkeypatch.setattr(person, "_score_prepared", lambda _np, _m, _s, _w, _h, _p, box, _mg, _sf: (calls.append(box) or next(answers)))
+    frame = np.zeros((180, 320, 3), np.uint8)
+    boxes = [(0.0, 0.0, 40.0, 40.0), (100.0, 20.0, 150.0, 80.0), (10.0, 50.0, 30.0, 80.0)]
+    val, best, _decoded = person.score_boxes(np, {"size": 160, "person": 1, "layers": []}, frame, boxes, stop_at=0.5)
+    assert val == pytest.approx(0.85) and best == boxes[1] and len(calls) == 2

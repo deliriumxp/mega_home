@@ -105,6 +105,11 @@ def test_ярлык_человека_меняет_кадр_на_снимок_у�
     assert row["labels"] == ["person"]
     path = recorder_events.picture(camera.index.root, row["id"])
     assert path is not None and path.read_bytes() == b"person-shot"
+    # Более чёткий снимок того же окна обновляет кадр, но не меняет ярлыки.
+    camera.events.update_picture("person", b"better-shot")
+    _flush(camera)
+    assert path.read_bytes() == b"better-shot"
+    assert recorder_events.read(camera.index.root, BASE - 60, BASE + 60)[0]["labels"] == ["person"]
 
 
 def test_метка_уходит_уборкой_вместе_с_днём_записи(tmp_path: Path) -> None:

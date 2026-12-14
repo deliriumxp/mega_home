@@ -77,6 +77,14 @@ class EventMarks:
             mark.picture = picture
         mark.dirty = True
 
+    def update_picture(self, name: str, picture: bytes) -> None:
+        """Обновить снимок открытой метки с ярлыком `name` (более чёткий кадр того же человека)."""
+        mark = self._open()
+        if mark is None or name not in mark.labels or not picture:
+            return
+        mark.picture = picture
+        mark.dirty = True
+
     def recorded(self, start: float, stop: float, pre_s: float, post_s: float) -> None:
         """Кусок записи `[start, stop]` лёг в хранилище: метки, чьё окно с запасом он задевает, — записанные."""
         for mark in self.marks:

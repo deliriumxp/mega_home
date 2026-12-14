@@ -1,15 +1,13 @@
 """Человек в окне движения: маленькая сеть «есть / нет» на вырезе, где детектор (`motion.py`) видит движение.
 
-Решение заказчика 2026-10-24 (менеджер: `docs/superpowers/specs/2026-10-24-person-detection-design.md`): на
-контроллерах объектов (4 слабых ядра ARM без ускорителя) полный детектор на кадр не тянет, а так же
-устроено и в камерах — движение, потом маленькая сеть на уменьшенной картинке.
+Архитектура (`docs/superpowers/specs/2026-10-24-person-detection-design.md`): на контроллерах объектов
+(4 слабых ядра ARM без ускорителя) полный детектор на кадр не тянет — сначала движение, затем лёгкий
+классификатор на квадратном вырезе вокруг каждой области движения.
 
-⚠ Сеть — эталон MLPerf Tiny «Visual Wake Words» (MobileNetV1 α = 0,25, вход 96×96 RGB, Apache-2.0), веса —
-`person_model.npz` (`scripts/person_model.py`). Исполнитель — голый numpy: `onnxruntime`, `tflite` и OpenCV
-в образ HA (Alpine, musl) не ставятся, а объекты бывают офлайн. Сверка с LiteRT — до 10⁻⁸; кадр — ~5 мс
-на ядре x86.
-⚠ Вырез — КВАДРАТ вокруг пятна движения с запасом: растянутая в квадрат фигура в рост сеть узнаёт хуже
-(замер 2026-10-24: человек на остановке — 0,40 растянутым, 1,00 квадратом).
+⚠ Сеть — MobileNetV2 α=0,25, обученная на Wake Vision (6 млн изображений, Apache-2.0, вход 160×160 RGB),
+веса — `person_model.npz` (`scripts/person_model.py`). Исполнитель — голый numpy: `onnxruntime`, `tflite`
+и OpenCV в образ HA (Alpine, musl) не ставятся, а объекты бывают офлайн.
+⚠ Вырез — КВАДРАТ вокруг пятна движения с запасом: растянутая в квадрат фигура в рост сеть узнаёт хуже.
 """
 
 from __future__ import annotations
@@ -25,6 +23,11 @@ MODEL = Path(__file__).with_name("person_model.npz")
 MARGIN = 0.2
 # BMP: заголовок файла 14 байт, размер файла — в байтах 2..6.
 _BMP_HEAD = 14
+# Допуск к интервалу `every`: поток ffmpeg приходит с джиттером в единицы мс, без допуска терялась половина кадров.
+_DUE_JITTER = 0.85
+# Сколько секунд после подтверждения человека обновляем снимок события, если пришёл заметно более чёткий кадр.
+BEST_SHOT_S = 10.0
+BEST_SHOT_DELTA = 0.12
 
 _cache: dict[str, Any] = {}
 
@@ -40,61 +43,110 @@ def load(np: Any, path: Path = MODEL) -> dict[str, Any]:
     if key not in _cache:
         with np.load(path) as data:
             layers = []
+            saves = data["saves"] if "saves" in data else None
+            pads = data["pads"] if "pads" in data else None
             for i, kind in enumerate(data["kinds"]):
                 kname = str(kind)
                 w = data[f"w{i}"].astype(np.float32) if f"w{i}" in data else None
+                pad = tuple(int(v) for v in pads[i]) if pads is not None else (0, 0, 0, 0)
                 layer: dict[str, Any] = {
-                    "kind": kname, "stride": int(data["strides"][i]), "same": bool(data["same"][i]),
-                    "act": int(data["acts"][i]), "w": w,
+                    "kind": kname,
+                    "stride": int(data["strides"][i]),
+                    "same": bool(data["same"][i]),
+                    "pad": pad if any(pad) else None,
+                    "act": int(data["acts"][i]),
+                    "save": bool(saves[i]) if saves is not None else False,
+                    "w": w,
                     "b": data[f"b{i}"].astype(np.float32) if f"b{i}" in data else None,
                 }
                 if w is not None and kname == "conv":
-                    layer["wt"] = np.ascontiguousarray(w.reshape(w.shape[0], -1).T)
+                    if w.shape[1] == 1:
+                        layer["wt"] = np.ascontiguousarray(w.reshape(w.shape[0], -1).T)
+                    else:
+                        layer["wk"] = np.ascontiguousarray(w.transpose(1, 2, 3, 0))
                 elif w is not None and kname == "dw":
                     layer["dw_w"] = np.ascontiguousarray(w[0])
+                elif w is not None and kname == "fc":
+                    layer["wt"] = np.ascontiguousarray(w.T)
                 layers.append(layer)
-            _cache[key] = {"layers": layers, "size": int(data["size"]), "person": int(data["person"])}
+            scale = float(data["scale"]) if "scale" in data else 1.0 / 255.0
+            _cache[key] = {
+                "layers": layers,
+                "size": int(data["size"]),
+                "person": int(data["person"]),
+                "scale": scale,
+            }
     return _cache[key]
 
 
-def _pad_same(np: Any, x: Any, k: int, s: int) -> Any:
-    h, w = x.shape[:2]
+def _pad(np: Any, x: Any, k: int, s: int, same: bool, pad: tuple[int, int, int, int] | None) -> Any:
+    h, w, c = x.shape
+    if pad is not None:
+        pt, pb, pl, pr = pad
+        out = np.zeros((h + pt + pb, w + pl + pr, c), dtype=np.float32)
+        out[pt : pt + h, pl : pl + w] = x
+        return out
+    if not same:
+        return x
     ph = max((-(-h // s) - 1) * s + k - h, 0)
     pw = max((-(-w // s) - 1) * s + k - w, 0)
-    return np.pad(x, ((ph // 2, ph - ph // 2), (pw // 2, pw - pw // 2), (0, 0)))
+    if ph == 0 and pw == 0:
+        return x
+    pt, pl = ph // 2, pw // 2
+    out = np.zeros((h + ph, w + pw, c), dtype=np.float32)
+    out[pt : pt + h, pl : pl + w] = x
+    return out
 
 
 def forward(np: Any, layers: list[dict[str, Any]], x: Any) -> Any:
     """Прямой проход, раскладка NHWC без N (как у TFLite)."""
     x = np.array(x, dtype=np.float32, copy=True)
+    skip = None
     for layer in layers:
         kind, w = layer["kind"], layer["w"]
         if kind == "conv":
             k, s = w.shape[1], layer["stride"]
-            wt = layer.get("wt")
-            if wt is None:
-                wt = np.ascontiguousarray(w.reshape(w.shape[0], -1).T)
+            h, wi, c = x.shape
             if k == 1 and s == 1:
-                x = x @ wt
+                wt = layer.get("wt")
+                if wt is None:
+                    wt = np.ascontiguousarray(w.reshape(w.shape[0], -1).T)
+                x = (x.reshape(h * wi, c) @ wt).reshape(h, wi, -1)
             else:
-                src = _pad_same(np, x, k, s) if layer["same"] else x
-                win = np.lib.stride_tricks.sliding_window_view(src, (k, k), axis=(0, 1))[::s, ::s]
-                x = (win.transpose(0, 1, 3, 4, 2).reshape(win.shape[0] * win.shape[1], -1) @ wt).reshape(win.shape[0], win.shape[1], -1)
+                src = _pad(np, x, k, s, layer["same"], layer.get("pad"))
+                oh, ow = (src.shape[0] - k) // s + 1, (src.shape[1] - k) // s + 1
+                wk = layer.get("wk")
+                if wk is None:
+                    wk = np.ascontiguousarray(w.transpose(1, 2, 3, 0))
+                out = src[0 : oh * s : s, 0 : ow * s : s] @ wk[0, 0]
+                for dy in range(k):
+                    for dx in range(k):
+                        if dy or dx:
+                            out += src[dy : dy + oh * s : s, dx : dx + ow * s : s] @ wk[dy, dx]
+                x = out
         elif kind == "dw":
             k, s = w.shape[1], layer["stride"]
-            src = _pad_same(np, x, k, s) if layer["same"] else x
+            src = _pad(np, x, k, s, layer["same"], layer.get("pad"))
             oh, ow = (src.shape[0] - k) // s + 1, (src.shape[1] - k) // s + 1
             dw = layer["dw_w"] if "dw_w" in layer else np.ascontiguousarray(w[0])
-            out = np.zeros((oh, ow, src.shape[2]), dtype=np.float32)
+            out = np.empty((oh, ow, src.shape[2]), dtype=np.float32)
+            tmp = np.empty_like(out)
+            np.multiply(src[0 : oh * s : s, 0 : ow * s : s], dw[0, 0], out=out)
             for dy in range(k):
                 for dx in range(k):
-                    out += src[dy : dy + oh * s : s, dx : dx + ow * s : s] * dw[dy, dx]
+                    if dy or dx:
+                        np.multiply(src[dy : dy + oh * s : s, dx : dx + ow * s : s], dw[dy, dx], out=tmp)
+                        out += tmp
             x = out
+        elif kind == "add":
+            x = x + skip
         elif kind == "pool":
             x = x.mean(axis=(0, 1), keepdims=True)
         elif kind == "fc":
-            x = x.reshape(-1) @ w.T
+            wt = layer.get("wt")
+            x = x.reshape(-1) @ (wt if wt is not None else w.T)
         elif kind == "softmax":
+            x = x.reshape(-1)
             e = np.exp(x - x.max())
             x = e / e.sum()
         if layer["b"] is not None:
@@ -103,6 +155,8 @@ def forward(np: Any, layers: list[dict[str, Any]], x: Any) -> Any:
             np.clip(x, 0.0, 6.0, out=x)
         elif layer["act"] == 1:
             np.maximum(x, 0.0, out=x)
+        if layer.get("save"):
+            skip = x
     return x
 
 
@@ -130,20 +184,25 @@ def _scale_box(box: tuple[float, float, float, float], w_px: int, h_px: int, sca
     return box if scale_from is None else (box[0] * w_px / scale_from[0], box[1] * h_px / scale_from[1], box[2] * w_px / scale_from[0], box[3] * h_px / scale_from[1])
 
 
-def _prep_image(frame: Any, box: tuple[float, float, float, float], scale_from: tuple[int, int] | None) -> tuple[Any, int, int, tuple[float, float, float, float]]:
+def open_frame(frame: Any) -> tuple[Any, int, int, bool]:
+    """Подготовить кадр один раз (байты JPEG → PIL RGB, готовый PIL или numpy) → `(src, width, height, is_pil)`."""
     if isinstance(frame, (bytes, bytearray)):
         from PIL import Image  # noqa: PLC0415
 
-        with Image.open(io.BytesIO(frame)) as opened:
-            rgb = opened.convert("RGB")
-        return rgb, rgb.width, rgb.height, _scale_box(box, rgb.width, rgb.height, scale_from)
+        opened = Image.open(io.BytesIO(frame))
+        rgb = opened if opened.mode == "RGB" else opened.convert("RGB")
+        rgb.load()
+        return rgb, rgb.width, rgb.height, True
+    if hasattr(frame, "crop") and hasattr(frame, "width"):
+        return frame, frame.width, frame.height, True
     h, w = frame.shape[:2]
-    return frame, w, h, _scale_box(box, w, h, scale_from)
+    return frame, w, h, False
 
 
 def decode_jpeg(np: Any, raw: bytes) -> Any:
     """Декодировать JPEG в HxWx3 RGB uint8 (в исполнителе)."""
-    return np.asarray(_prep_image(raw, (0.0, 0.0, 0.0, 0.0), None)[0], dtype=np.uint8)
+    src, _, _, _ = open_frame(raw)
+    return np.asarray(src, dtype=np.uint8)
 
 
 def shot(
@@ -156,12 +215,13 @@ def shot(
         from PIL import Image  # noqa: PLC0415 — Pillow есть у HA, ядру без HA не обещан
     except ImportError:
         return None
-    src, w_px, h_px, scaled = _prep_image(frame, box, scale_from)
+    src, w_px, h_px, is_pil = open_frame(frame)
+    scaled = _scale_box(box, w_px, h_px, scale_from)
     left, top, right, bottom = wide(square(scaled, w_px, h_px, margin), w_px, h_px)
     if right - left < 2 or bottom - top < 2:
         return None
     # Копия — непрерывная: кадр из BMP перевёрнут видом (`read_bmp`).
-    image = src.crop((left, top, right, bottom)) if isinstance(frame, (bytes, bytearray)) else Image.fromarray(src[top:bottom, left:right].copy())
+    image = src.crop((left, top, right, bottom)) if is_pil else Image.fromarray(src[top:bottom, left:right].copy())
     if image.width > width:
         image = image.resize((width, round(width * image.height / image.width)), Image.Resampling.BILINEAR)
     out = io.BytesIO()
@@ -181,23 +241,58 @@ def resize(np: Any, image: Any, size: int) -> Any:
     return (r0[:, x0] * (1.0 - fx) + r0[:, x1] * fx) * (1.0 - fy) + (r1[:, x0] * (1.0 - fx) + r1[:, x1] * fx) * fy
 
 
+def _score_prepared(
+    np: Any, model: dict[str, Any], src: Any, w_px: int, h_px: int, is_pil: bool,
+    box: tuple[float, float, float, float], margin: float, scale_from: tuple[int, int] | None,
+) -> float:
+    scaled = _scale_box(box, w_px, h_px, scale_from)
+    left, top, right, bottom = square(scaled, w_px, h_px, margin)
+    if right - left < 2 or bottom - top < 2:
+        return 0.0
+    size = model["size"]
+    if is_pil:
+        from PIL import Image  # noqa: PLC0415
+
+        resized = src.resize((size, size), Image.Resampling.BILINEAR, box=(left, top, right, bottom))
+        crop = np.asarray(resized, dtype=np.float32)
+    else:
+        crop = resize(np, src[top:bottom, left:right], size)
+    in_scale = model.get("scale", 1.0 / 255.0)
+    if in_scale != 1.0:
+        crop = crop * in_scale
+    return float(forward(np, model["layers"], crop)[model["person"]])
+
+
 def score(
     np: Any, model: dict[str, Any], frame: Any, box: tuple[float, float, float, float], margin: float = MARGIN,
     scale_from: tuple[int, int] | None = None,
 ) -> float:
-    """Уверенность «человек» в квадрате вокруг `box` (пиксели кадра `frame`, HxWx3 RGB или JPEG-байты)."""
-    src, w_px, h_px, scaled = _prep_image(frame, box, scale_from)
-    left, top, right, bottom = square(scaled, w_px, h_px, margin)
-    if right - left < 2 or bottom - top < 2:
-        return 0.0
-    if isinstance(frame, (bytes, bytearray)):
-        from PIL import Image  # noqa: PLC0415
+    """Уверенность «человек» в квадрате вокруг `box` (пиксели кадра `frame`, HxWx3 RGB, PIL или JPEG-байты)."""
+    src, w_px, h_px, is_pil = open_frame(frame)
+    return _score_prepared(np, model, src, w_px, h_px, is_pil, box, margin, scale_from)
 
-        resized = src.crop((left, top, right, bottom)).resize((model["size"], model["size"]), Image.Resampling.BILINEAR)
-        crop = np.asarray(resized, dtype=np.float32) * (1.0 / 255.0)
-    else:
-        crop = resize(np, src[top:bottom, left:right], model["size"]) * (1.0 / 255.0)
-    return float(forward(np, model["layers"], crop)[model["person"]])
+
+def score_boxes(
+    np: Any,
+    model: dict[str, Any],
+    frame: Any,
+    boxes: list[tuple[float, float, float, float]],
+    margin: float = MARGIN,
+    scale_from: tuple[int, int] | None = None,
+    stop_at: float | None = None,
+) -> tuple[float, tuple[float, float, float, float] | None, Any]:
+    """Оценить несколько областей движения за один декод кадра; вернуть `(лучшая уверенность, рамка, открытый кадр)`."""
+    if not boxes:
+        return 0.0, None, None
+    src, w_px, h_px, is_pil = open_frame(frame)
+    best_val, best_box = 0.0, boxes[0]
+    for box in boxes:
+        val = _score_prepared(np, model, src, w_px, h_px, is_pil, box, margin, scale_from)
+        if val > best_val:
+            best_val, best_box = val, box
+        if stop_at is not None and val >= stop_at:
+            break
+    return best_val, best_box, src
 
 
 async def read_bmp(np: Any, reader: asyncio.StreamReader) -> Any:
@@ -230,9 +325,16 @@ class PersonWatch:
         self.hits = 0
         self.present = False
         self.last_hit = -1e9
+        self.started_at = -1e9
+        self.best_score = 0.0
 
     def due(self, now: float) -> bool:
-        return now - self.checked >= self.every
+        return now - self.checked >= self.every * _DUE_JITTER
+
+    def miss(self) -> None:
+        """На очередном кадре нет движения нужного размера: серия попаданий подряд прервалась."""
+        if not self.present:
+            self.hits = 0
 
     def seen(self, value: float, now: float) -> bool:
         """Ответ сети; True — человек подтвердился сейчас (событие «началось»)."""
@@ -240,25 +342,32 @@ class PersonWatch:
         hit = value >= self.threshold
         self.hits = self.hits + 1 if hit else 0
         if self.present:
-            # Уже подтверждённому человеку хватает одного попадания: `frames` подряд — защита от случайного
-            # «есть», а не условие «ещё здесь».
             if hit:
                 self.last_hit = now
             return False
         if self.hits >= self.frames:
-            self.present, self.last_hit = True, now
+            self.present, self.last_hit, self.started_at, self.best_score = True, now, now, value
             return True
         return False
+
+    def better_shot(self, value: float, now: float) -> bool:
+        """True — в первые секунды окна пришёл заметно более чёткий кадр того же человека: можно обновить снимок."""
+        if not self.present or now - self.started_at > BEST_SHOT_S:
+            return False
+        if value < self.threshold or value < self.best_score + BEST_SHOT_DELTA:
+            return False
+        self.best_score = value
+        return True
 
     def gone(self, now: float) -> bool:
         """True — человек не подтверждался `hold` секунд (событие «кончилось»), окно движения идёт дальше."""
         if not self.present or now - self.last_hit < self.hold:
             return False
-        self.hits, self.present = 0, False
+        self.hits, self.present, self.best_score = 0, False, 0.0
         return True
 
     def end(self) -> bool:
         """Окно движения закрылось; True — был человек (событие «кончилось»)."""
         was = self.present
-        self.hits, self.present, self.checked, self.last_hit = 0, False, -1e9, -1e9
+        self.hits, self.present, self.checked, self.last_hit, self.started_at, self.best_score = 0, False, -1e9, -1e9, -1e9, 0.0
         return was

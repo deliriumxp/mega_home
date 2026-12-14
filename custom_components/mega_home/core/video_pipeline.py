@@ -100,6 +100,10 @@ class CameraPipeline:
         if event == "person" and data.get("person") == "start" and self.record is not None:
             self.record.events.label("person", file[1] if file else None)
 
+    def person_shot(self, picture: bytes) -> None:
+        if self.record is not None:
+            self.record.events.update_picture("person", picture)
+
     async def _restore(self) -> None:
         """Завести в go2rtc потоки камеры, которых там НЕТ (сняты, go2rtc перезапущен) или чей источник сменился.
         Живые не трогать — почему и как это узнаётся: `go2rtc_streams.py`."""
@@ -250,6 +254,7 @@ class CameraPipeline:
         own = params.get("motionEvents") is not False
         run = motion.MotionLoop(
             np, params, emit=self.emit, on_motion=self.motion_changed if own else None, on_share=self.share,
+            on_person_shot=self.person_shot,
             load_key=f"cam:{self.plan.id}:{spec.key}", person=(watch, model, tune) if watch is not None else None,
         )
         self._loops[spec.key] = run

@@ -47,6 +47,9 @@ SHOT_WIDTH = 480
 FRAME = WIDTH * HEIGHT
 # Окно живое, если оно менялось от кадра к кадру в 2 из 3 последних кадров (см. шапку).
 LIVELY_OF, LIVELY_NEED = 3, 2
+# Сколько последних кадров объединять для выреза человека и сколько отдельных областей движения проверять.
+BOX_HISTORY = 3
+MAX_BOXES = 3
 
 
 class Detector:
@@ -80,9 +83,11 @@ class Detector:
         self.calibrating = True
         self.moving_frames = 0
         self.lively: deque[Any] = deque(maxlen=LIVELY_OF)
-        # Рамка живого движения последнего кадра (пиксели кадра 176×96); None — движения нет. Из неё
-        # вырезается кусок для сети «человек» (`person.py`).
+        self._live_history: deque[Any] = deque(maxlen=BOX_HISTORY)
+        # Рамка живого движения последнего кадра (пиксели кадра 176×96); None — движения нет.
         self.box: tuple[int, int, int, int] | None = None
+        # Связные области движения за короткое окно (до MAX_BOXES крупнейших) — кандидаты для сети «человек».
+        self.boxes: list[tuple[int, int, int, int]] = []
 
     def _windows(self, mask: Any) -> Any:
         """Окна 16×16 с шагом 8, где точек маски не меньше `area`."""
@@ -151,6 +156,16 @@ class Detector:
             self.background += self._diff
         if self.calibrating:
             self.box = None
+            self.boxes = []
+            self._live_history.clear()
+        elif live is not None:
+            self._live_history.append(live)
+            union = self._live_history[0].copy()
+            for prev in list(self._live_history)[1:]:
+                union |= prev
+            self.boxes = _connected_boxes(union)
+        else:
+            self.boxes = []
         return 0.0 if self.calibrating or not alive else float(share)
 
 
@@ -160,6 +175,48 @@ def _live_box(np: Any, windows: Any) -> tuple[int, int, int, int] | None:
     if not len(rows):
         return None
     return int(cols.min()) * CELL, int(rows.min()) * CELL, (int(cols.max()) + 2) * CELL, (int(rows.max()) + 2) * CELL
+
+
+def _connected_boxes(windows: Any, limit: int = MAX_BOXES) -> list[tuple[int, int, int, int]]:
+    """Связные области движения на сетке окон (8-связность), отсортированные по размеру (не больше `limit`)."""
+    h, w = windows.shape
+    if not windows.any():
+        return []
+    seen = [[False] * w for _ in range(h)]
+    grid = windows.tolist()
+    found: list[tuple[int, tuple[int, int, int, int]]] = []
+    for r in range(h):
+        for c in range(w):
+            if not grid[r][c] or seen[r][c]:
+                continue
+            stack = [(r, c)]
+            seen[r][c] = True
+            r0 = r1 = r
+            c0 = c1 = c
+            count = 0
+            while stack:
+                cr, cc = stack.pop()
+                count += 1
+                if cr < r0:
+                    r0 = cr
+                if cr > r1:
+                    r1 = cr
+                if cc < c0:
+                    c0 = cc
+                if cc > c1:
+                    c1 = cc
+                for dr in (-1, 0, 1):
+                    nr = cr + dr
+                    if nr < 0 or nr >= h:
+                        continue
+                    for dc in (-1, 0, 1):
+                        nc = cc + dc
+                        if 0 <= nc < w and grid[nr][nc] and not seen[nr][nc]:
+                            seen[nr][nc] = True
+                            stack.append((nr, nc))
+            found.append((count, (c0 * CELL, r0 * CELL, (c1 + 2) * CELL, (r1 + 2) * CELL)))
+    found.sort(key=lambda item: -item[0])
+    return [box for _, box in found[:limit]]
 
 
 def box_share(box: tuple[int, int, int, int]) -> float:
@@ -217,10 +274,13 @@ class MotionLoop:
         emit: Callable[[str, dict[str, Any], tuple[str, bytes] | None], None],
         on_motion: Callable[[bool, float], None] | None = None,
         on_share: Callable[[float, float], None] | None = None,
+        on_person_shot: Callable[[bytes], None] | None = None,
         load_key: str = "",
         person: tuple[Any, Any, PersonTune] | None = None,
     ) -> None:
-        self.np, self.emit, self.on_motion, self.on_share, self.load_key = np, emit, on_motion, on_share, load_key
+        self.np, self.emit, self.on_motion, self.on_share, self.on_person_shot, self.load_key = (
+            np, emit, on_motion, on_share, on_person_shot, load_key,
+        )
         self.detector = Detector(
             np,
             threshold=_number(spec, "threshold", 30, 5, 120),
@@ -251,10 +311,9 @@ class MotionLoop:
         host_load.spent(self.load_key, time.thread_time() - began)
         self.index += 1
         if self.watch is not None:
-            # Повтор кадра — тоже кадр потока: номер растёт, рамка — прежняя. Рамка меньше `minSize` сети не идёт
-            # (далёкий человек, кошка): окно движения и запись она не трогает.
-            box = self.detector.box if share != 0.0 else None
-            self.boxes.append((self.index, box if box is not None and box_share(box) >= self.tune.min_size else None))
+            # Каждая связная область проверяется по `minSize` отдельно: шум в углу не надувает общую рамку.
+            boxes = [b for b in self.detector.boxes if box_share(b) >= self.tune.min_size]
+            self.boxes.append((self.index, boxes))
         if share is None:
             return
         now = loop.time()
@@ -270,18 +329,25 @@ class MotionLoop:
             # Сила движения для ленты архива (`activity.py`) — только внутри окна, как полоса движения.
             self.on_share(time.time(), share)
         watch = self.watch
-        for frame, box in _person_pairs(self.big, self.boxes, self.ratio, self.index) if watch is not None else ():
-            if not (self.active and box and watch.due(now)):
-                continue
-            value, spent = await loop.run_in_executor(None, _person_score, self.np, self.model, frame, box, self.tune.margin)
-            # Счёт сети — в строке камеры, как счёт кадра; пишется в цикле событий (`host_load.spent`).
-            host_load.spent(self.load_key, spent)
-            if watch.seen(value, now):
-                # Снимок события — крупный участок ТОГО кадра, где сеть увидела человека (заказчик
-                # 2026-10-24): снимок камеры правилом вложения пришёл бы секундами позже.
-                picture = await loop.run_in_executor(None, _person_shot, frame, box, self.tune)
-                # ⚠ Своё имя события и свой ключ данных (`person`, а не `state`).
-                self.emit("person", {"person": "start", "score": round(value, 3)}, ("image/jpeg", picture) if picture else None)
+        pairs = _person_pairs(self.big, self.boxes, self.ratio, self.index) if watch is not None else ()
+        if watch is not None and self.active and pairs:
+            # Из пачки пришедших кадров берём самый свежий с областями движения; пустой кадр сбрасывает серию попаданий.
+            chosen = next(((f, b) for f, b in reversed(pairs) if b), None)
+            if chosen is None:
+                watch.miss()
+            elif watch.due(now):
+                frame, boxes = chosen
+                value, best_box, decoded, spent = await loop.run_in_executor(
+                    None, _person_score_boxes, self.np, self.model, frame, boxes, self.tune.margin, watch.threshold,
+                )
+                host_load.spent(self.load_key, spent)
+                if watch.seen(value, now) and best_box is not None:
+                    picture = await loop.run_in_executor(None, _person_shot, decoded if decoded is not None else frame, best_box, self.tune)
+                    self.emit("person", {"person": "start", "score": round(value, 3)}, ("image/jpeg", picture) if picture else None)
+                elif best_box is not None and self.on_person_shot is not None and watch.better_shot(value, now):
+                    picture = await loop.run_in_executor(None, _person_shot, decoded if decoded is not None else frame, best_box, self.tune)
+                    if picture:
+                        self.on_person_shot(picture)
         if watch is not None and watch.gone(now):
             self.emit("person", {"person": "stop"}, None)
 
@@ -412,12 +478,25 @@ def _person_score(np: Any, model: Any, frame: Any, box: tuple[int, int, int, int
     return value, time.thread_time() - began
 
 
+def _person_score_boxes(
+    np: Any, model: Any, frame: Any, boxes: list[tuple[int, int, int, int]], margin: float, stop_at: float,
+) -> tuple[float, tuple[int, int, int, int] | None, Any, float]:
+    """Оценить связные области движения за один декод кадра (в исполнителе)."""
+    began = time.thread_time()
+    try:
+        value, best, decoded = person.score_boxes(
+            np, model, frame, boxes, margin, scale_from=(WIDTH, HEIGHT), stop_at=stop_at,
+        )
+    except (OSError, ValueError) as err:
+        LOGGER.debug("Кадр «человек» не разобрался: %s", err)
+        value, best, decoded = 0.0, None, None
+    return value, best, decoded, time.thread_time() - began
+
+
 def _person_shot(frame: Any, box: tuple[int, int, int, int], tune: PersonTune) -> bytes | None:
     """JPEG снимка события (в исполнителе); не вышло — None, событие уходит без своего снимка."""
     try:
-        if isinstance(frame, (bytes, bytearray)):
-            return person.shot(frame, box, tune.margin, tune.shot, scale_from=(WIDTH, HEIGHT))
-        return person.shot(frame, _scaled(frame, box), tune.margin, tune.shot)
+        return person.shot(frame, box, tune.margin, tune.shot, scale_from=(WIDTH, HEIGHT))
     except (OSError, ValueError) as err:
         LOGGER.warning("Снимок «человек» не сжался: %s", err)
         return None
