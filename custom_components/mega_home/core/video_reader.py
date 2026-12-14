@@ -116,6 +116,11 @@ def reader_plan(camera: CameraPlan, cache: Path, record_on: bool, preview_root: 
     return out
 
 
+def _height_16x9(width: int) -> int:
+    """Чётная высота 16:9: субпотоки D1 (704×576) приходят сжатыми по ширине, приводим их до детекции и кропа."""
+    return max(2, round(width * 9 / 16 / 2) * 2)
+
+
 def _cascade_branches(
     spec: ReaderSpec, tune: PreviewTune, fds: ReaderFds, full: bool,
 ) -> tuple[list[tuple[str, str]], list[str], list[tuple[str, list[str]]]]:
@@ -133,6 +138,7 @@ def _cascade_branches(
     if has_big:
         assert spec.detect_fps is not None and spec.person_width is not None and fds.person is not None
         big_fps = spec.detect_fps / spec.person_ratio
+        big_h = _height_16x9(spec.person_width)
         big_out = (
             ["-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "4", f"pipe:{fds.person}"]
             if spec.person_jpeg
@@ -140,27 +146,28 @@ def _cascade_branches(
         )
         if spec.share_latest and has_pv:
             assert spec.preview_dir is not None
-            nodes.append(("hi", f"fps={big_fps:g},scale={spec.person_width}:-2:flags=fast_bilinear,split=2[big][pv_in]"))
+            nodes.append(("hi", f"fps={big_fps:g},scale={spec.person_width}:{big_h}:flags=fast_bilinear,split=2[big][pv_in]"))
             pv_rate = f"fps={PREVIEW_FPS:g}," if big_fps > PREVIEW_FPS else ""
             extra.append(f"[pv_in]{pv_rate}scale=-2:{tune.height}:flags=fast_bilinear,format=yuv420p[pv]")
             maps.append(("[big]", big_out))
             maps.append(("[pv]", preview_output_args(tune, spec.preview_dir.parent)))
             has_pv = False
         else:
-            nodes.append(("big", f"fps={big_fps:g},scale={spec.person_width}:-2:flags=fast_bilinear[big]"))
+            nodes.append(("big", f"fps={big_fps:g},scale={spec.person_width}:{big_h}:flags=fast_bilinear[big]"))
             maps.append(("[big]", big_out))
     lf_out = ([] if full else ["-fps_mode", "passthrough"]) + [
         "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5", f"pipe:{fds.latest}",
     ] if has_lf else []
+    lf_h = _height_16x9(LATEST_WIDTH)
     if has_lf and has_pv:
         assert spec.preview_dir is not None
         rate = f"fps={LATEST_FPS:g}," if full else ""
-        nodes.append(("hi", f"{rate}scale={LATEST_WIDTH}:-2:flags=fast_bilinear,split=2[lf][pv_in]"))
+        nodes.append(("hi", f"{rate}scale={LATEST_WIDTH}:{lf_h}:flags=fast_bilinear,split=2[lf][pv_in]"))
         extra.append(f"[pv_in]scale=-2:{tune.height}:flags=fast_bilinear,format=yuv420p[pv]")
         maps += [("[lf]", lf_out), ("[pv]", preview_output_args(tune, spec.preview_dir.parent))]
     elif has_lf:
         rate = f"fps={LATEST_FPS:g}," if full else ""
-        nodes.append(("lf", f"{rate}scale={LATEST_WIDTH}:-2:flags=fast_bilinear[lf]"))
+        nodes.append(("lf", f"{rate}scale={LATEST_WIDTH}:{lf_h}:flags=fast_bilinear[lf]"))
         maps.append(("[lf]", lf_out))
     elif has_pv:
         assert spec.preview_dir is not None

@@ -117,7 +117,7 @@ def test_выходы_детекции_на_своих_дескрипторах(
     (sub,) = reader_plan(CAM_DETECT_ONLY, CACHE, True)
     argv = reader_command("nice", "", sub, PreviewTune(), ReaderFds(5, 9))
     graph = _value(argv, "-filter_complex")
-    assert "fps=5,split=3" in graph and "extractplanes=y,scale=176:96:flags=fast_bilinear,boxblur=1:1" in graph and "fps=0.5,scale=640:-2:flags=fast_bilinear" in graph
+    assert "fps=5,split=3" in graph and "extractplanes=y,scale=176:96:flags=fast_bilinear,boxblur=1:1" in graph and "fps=0.5,scale=640:360:flags=fast_bilinear" in graph
     assert "pipe:1" in argv and "pipe:5" in argv and "pipe:9" in argv
     assert argv[argv.index("pipe:5") - 4 : argv.index("pipe:5")] == ["-c:v", "mjpeg", "-q:v", "4"]
     assert argv[argv.index("pipe:9") - 4 : argv.index("pipe:9")] == ["-c:v", "mjpeg", "-q:v", "5"]
@@ -138,20 +138,20 @@ def test_общий_поток_человека_и_кадра_с_каскадо�
     graph = _value(argv, "-filter_complex")
     assert "pipe:9" not in argv and "pipe:5" in argv
     assert "fps=5,split=2[det_in][hi_in]" in graph
-    assert "fps=1,scale=640:-2:flags=fast_bilinear,split=2[big][pv_in]" in graph
+    assert "fps=1,scale=640:360:flags=fast_bilinear,split=2[big][pv_in]" in graph
     assert "[pv_in]fps=0.5,scale=-2:180:flags=fast_bilinear,format=yuv420p[pv]" in graph
 
 
 def test_каскад_превью_и_кадра_без_людей_и_ключевые_кадры() -> None:
     _rec, det = reader_plan(CAM_MAIN_SUB, CACHE, True, preview_root=PREVIEW_ROOT)
     det_graph = _value(reader_command("ffmpeg", "", det, PreviewTune(), ReaderFds(None, 9)), "-filter_complex")
-    assert "fps=5,split=2[det_in][hi_in]" in det_graph and "fps=0.5,scale=640:-2:flags=fast_bilinear,split=2[lf][pv_in]" in det_graph
+    assert "fps=5,split=2[det_in][hi_in]" in det_graph and "fps=0.5,scale=640:360:flags=fast_bilinear,split=2[lf][pv_in]" in det_graph
     assert "[pv_in]scale=-2:180:flags=fast_bilinear,format=yuv420p[pv]" in det_graph
     # Без детекции (`-skip_frame nokey`): без искусственного fps=0.5 и с `passthrough` на JPEG.
     _rec2, key_only = reader_plan(CAM_RECORD_ONLY, CACHE, True, preview_root=PREVIEW_ROOT)
     argv = reader_command("ffmpeg", "", key_only, PreviewTune(), ReaderFds(None, 9))
     graph = _value(argv, "-filter_complex")
-    assert graph == "[0:v]scale=640:-2:flags=fast_bilinear,split=2[lf][pv_in];[pv_in]scale=-2:180:flags=fast_bilinear,format=yuv420p[pv]"
+    assert graph == "[0:v]scale=640:360:flags=fast_bilinear,split=2[lf][pv_in];[pv_in]scale=-2:180:flags=fast_bilinear,format=yuv420p[pv]"
     assert argv[argv.index("pipe:9") - 6 : argv.index("pipe:9")] == ["-fps_mode", "passthrough", "-f", "image2pipe", "-c:v", "mjpeg"] or "-fps_mode" in argv[: argv.index("pipe:9")]
 
 
@@ -160,7 +160,7 @@ def test_крупный_кадр_в_такт_сводки_с_маленьким(
     camera = _camera({"main": MAIN, "sub": SUB}, None, {"stream": "sub", "fps": 4, "person": {"every": 2}})
     (sub,) = reader_plan(camera, CACHE, True)
     assert sub.person_ratio == 8
-    assert "fps=0.5,scale=640:-2:flags=fast_bilinear[big]" in _value(reader_command("ffmpeg", "", sub, PreviewTune(), ReaderFds(5, 9)), "-filter_complex")
+    assert "fps=0.5,scale=640:360:flags=fast_bilinear[big]" in _value(reader_command("ffmpeg", "", sub, PreviewTune(), ReaderFds(5, 9)), "-filter_complex")
 
 
 def test_приоритет_ниже_дома() -> None:
