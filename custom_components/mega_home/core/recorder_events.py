@@ -188,6 +188,26 @@ class EventMarks:
         self.marks = [m for m in self.marks if not (m.recorded and m.stop is not None and not m.dirty)]
         return out
 
+    def active_rows(self, start: float, stop: float, labels: set[str] | None = None) -> list[dict[str, Any]]:
+        """Открытые или ещё не сброшенные на диск метки в окне `[start, stop)` для показа идущих событий."""
+        out: list[dict[str, Any]] = []
+        for mark in self.marks:
+            if mark.stop is not None and not (mark.recorded and mark.dirty):
+                continue
+            if not (start <= mark.start < stop):
+                continue
+            if labels and not (labels & set(mark.labels)):
+                continue
+            out.append({**mark.row(), "frame": mark.picture is not None})
+        return out
+
+    def live_picture(self, mark_id: str) -> bytes | None:
+        """Кадр активной метки из памяти, пока файл ещё не записан на диск."""
+        for mark in reversed(self.marks):
+            if mark.id == mark_id:
+                return mark.picture
+        return None
+
     def _open(self) -> Mark | None:
         return self.marks[-1] if self.marks and self.marks[-1].stop is None else None
 

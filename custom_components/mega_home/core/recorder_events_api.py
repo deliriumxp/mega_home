@@ -40,20 +40,40 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
             return web.json_response({"error": "нет чисел from и to"}, status=400)
         labels = set(filter(None, request.query.get("labels", "").split(",")))
         rows = await recorder.env.run(recorder_events.read, sink.index.root, start, stop, labels)
-        # Метки, ещё не легшие на диск (кусок окна в кэше), — не отдаём: события без записи нет.
+        live = sink.events.active_rows(start, stop, labels)
+        if live:
+            by_id = {str(r["id"]): r for r in rows}
+            for item in live:
+                key = str(item["id"])
+                prev = by_id.get(key)
+                if prev is not None and prev.get("frame") and not item.get("frame"):
+                    item = {**item, "frame": True}
+                by_id[key] = item
+            rows = sorted(by_id.values(), key=lambda r: -int(r["start"]))
         # `limit` — самые новые: лента листает назад, ставя `to` на начало последней строки.
         return web.json_response({"events": rows[:limit]}, headers={"Cache-Control": "no-store"})
 
     async def frame(request: web.Request) -> web.Response:
         sink = recorder.sink(request.query.get("camera", ""))
-        path = None if sink is None else await recorder.env.run(recorder_events.picture, sink.index.root, request.query.get("id", ""))
+        mark_id = request.query.get("id", "")
+        path = None if sink is None else await recorder.env.run(recorder_events.picture, sink.index.root, mark_id)
         if path is None:
-            return web.json_response({"error": "кадра нет"}, status=404)
+            raw = None if sink is None else sink.events.live_picture(mark_id)
+            if raw is None:
+                return web.json_response({"error": "кадра нет"}, status=404)
+            return web.Response(body=raw, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
         try:
             body = await recorder.env.run(path.read_bytes)
         except OSError:
             return web.json_response({"error": "кадра нет"}, status=404)
         return web.Response(body=body, content_type="image/jpeg", headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
+    async def live_detect(request: web.Request) -> web.Response:
+        pipeline = recorder.pipelines.get(request.query.get("camera", ""))
+        if pipeline is None:
+            return web.json_response({"error": "такой камеры нет"}, status=404)
+        return web.json_response(pipeline.live_detect(), headers={"Cache-Control": "no-store"})
+
     app.router.add_get("/events", events)
     app.router.add_get("/event-frame", frame)
+    app.router.add_get("/live-detect", live_detect)

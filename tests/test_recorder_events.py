@@ -253,3 +253,40 @@ def test_подпись_имени_после_закрытия_окна(tmp_path
     _flush(camera)
     [row] = recorder_events.read(camera.index.root, BASE - 60, BASE + 60)
     assert row["person"] == "Кирилл"
+
+
+def test_текущее_событие_и_живые_координаты_отдаются_сразу_из_памяти(tmp_path: Path) -> None:
+    camera = _camera(tmp_path)
+    pipeline = camera.rec.pipelines["onvif-aa"]
+    _motion(camera, True, BASE)
+    pipeline.person_box((44, 19, 88, 77))
+    pipeline.emit("person", {"person": "start", "score": 0.81}, ("image/jpeg", b"live-jpg"))
+    camera.events.identify("Кирилл")
+    pipeline._matched_faces["f_1"] = "Кирилл"
+    pipeline._face_boxes["f_1"] = [0.32, 0.22, 0.1, 0.12]
+    pipeline._face_rel["f_1"] = (0.5, 0.1)
+    pipeline.person_box((88, 19, 132, 77))
+
+    async def scenario() -> tuple[list[dict], bytes, str, dict, list[dict]]:
+        runner = await start_api(camera.rec)
+        try:
+            async with TestClient(TestServer(runner.app)) as client:
+                ev = await (await client.get(f"/events?camera=onvif-aa&from={BASE - 60}&to={BASE + 60}&labels=person")).json()
+                mid = ev["events"][0]["id"]
+                fr = await client.get(f"/event-frame?camera=onvif-aa&id={mid}")
+                body, cc = await fr.read(), fr.headers.get("Cache-Control", "")
+                live = await (await client.get("/live-detect?camera=onvif-aa")).json()
+                _motion(camera, False, BASE + 10)
+                pipeline.emit("person", {"person": "stop"}, None)
+                after = await (await client.get(f"/events?camera=onvif-aa&from={BASE - 60}&to={BASE + 60}")).json()
+                return ev["events"], body, cc, live, after["events"]
+        finally:
+            await runner.cleanup()
+            services.unregister(rec.SERVICE)
+
+    rows, body, cc, live, after = asyncio.run(scenario())
+    assert len(rows) == 1 and rows[0]["stop"] is None and rows[0]["person"] == "Кирилл" and rows[0]["frame"] is True
+    assert body == b"live-jpg" and cc == "no-store"
+    assert live["person"] is True and live["personBox"][0] == 0.5 and live["personBox"][2] == 0.25
+    assert live["faces"][0]["name"] == "Кирилл" and live["faces"][0]["box"][0] > 0.5
+    assert after == []

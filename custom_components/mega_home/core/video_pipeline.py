@@ -84,6 +84,10 @@ class CameraPipeline:
         self._consumers: dict[str, list[Any]] = {}
         self._face_task: asyncio.Task[None] | None = None
         self._matched_faces: dict[str, str] = {}
+        self._person_active = False
+        self._person_box: list[float] | None = None
+        self._face_boxes: dict[str, list[float]] = {}
+        self._face_rel: dict[str, tuple[float, float]] = {}
 
     def latest(self) -> tuple[bytes, float] | None:
         return self.frame.jpeg()
@@ -100,11 +104,14 @@ class CameraPipeline:
         self.rec.publish(self.plan.id, SOURCE, event, data, local=True, file=file)
         # Человек в окне движения — ярлык метки события, её кадр — снимок участка с человеком.
         if event == "person" and data.get("person") == "start":
+            self._person_active = True
             if self.record is not None:
                 score = data.get("score")
                 self.record.events.label("person", file[1] if file else None, time.time(), float(score) if isinstance(score, (int, float)) else None)
             self._start_face()
         elif event == "person" and data.get("person") == "stop":
+            self._person_active = False
+            self._person_box = None
             if self.record is not None:
                 ago = max(0.0, float(data.get("ago") or 0.0))
                 self.record.events.unlabel("person", time.time() - ago)
@@ -137,6 +144,8 @@ class CameraPipeline:
             self._matched_faces.clear()
             for pid in ids:
                 self.rec.publish(self.plan.id, SOURCE, "face", {"face": "stop", "personId": pid}, local=True)
+        self._face_boxes.clear()
+        self._face_rel.clear()
 
     async def _face_frame(self) -> bytes | None:
         """Полноразмерный кадр основного потока у go2rtc для поиска лица; нет — последний кадр декодера."""
@@ -210,6 +219,14 @@ class CameraPipeline:
                         if vec:
                             matched_vecs.append(np.asarray(vec, dtype=np.float32))
                         pid, pname = str(match["id"]), str(match["name"])
+                        fbox = face_i.get("box") if isinstance(face_i, dict) else None
+                        if isinstance(fbox, list) and len(fbox) == 4:
+                            self._face_boxes[pid] = fbox
+                            if self._person_box is not None and self._person_box[2] > 0 and self._person_box[3] > 0:
+                                px, py, pw, ph = self._person_box
+                                rx = min(max(((fbox[0] + fbox[2] / 2) - px) / pw, 0.1), 0.9)
+                                ry = min(max((fbox[1] - py) / ph, 0.0), 0.6)
+                                self._face_rel[pid] = (rx, ry)
                         if pid not in self._matched_faces:
                             if vec and crop and face_i:
                                 self.rec.sightings.record(
@@ -259,6 +276,36 @@ class CameraPipeline:
     def person_score(self, value: float) -> None:
         if self.record is not None:
             self.record.events.note_score("person", value)
+
+    def person_box(self, box: tuple[int, int, int, int]) -> None:
+        x1, y1, x2, y2 = box
+        w = max((x2 - x1) / motion.WIDTH, 0.0)
+        h = max((y2 - y1) / motion.HEIGHT, 0.0)
+        if w <= 0 or h <= 0:
+            return
+        nx = round(min(max(x1 / motion.WIDTH, 0.0), 1.0), 4)
+        ny = round(min(max(y1 / motion.HEIGHT, 0.0), 1.0), 4)
+        nw, nh = round(min(w, 1.0 - nx), 4), round(min(h, 1.0 - ny), 4)
+        self._person_box = [nx, ny, nw, nh]
+        if len(self._matched_faces) == 1:
+            pid = next(iter(self._matched_faces))
+            prev = self._face_boxes.get(pid)
+            fw = prev[2] if prev else round(min(nw * 0.45, 0.18), 4)
+            fh = prev[3] if prev else round(min(nh * 0.25, 0.18), 4)
+            rx, ry = self._face_rel.get(pid, (0.5, 0.08))
+            fx = round(min(max(nx + nw * rx - fw / 2, 0.0), max(0.0, 1.0 - fw)), 4)
+            fy = round(min(max(ny + nh * ry, 0.0), max(0.0, 1.0 - fh)), 4)
+            self._face_boxes[pid] = [fx, fy, fw, fh]
+
+    def live_detect(self) -> dict[str, Any]:
+        return {
+            "person": self._person_active,
+            "personBox": self._person_box,
+            "faces": [
+                {"id": pid, "name": name, "box": self._face_boxes.get(pid)}
+                for pid, name in self._matched_faces.items()
+            ],
+        }
 
     async def _restore(self) -> None:
         """Завести в go2rtc потоки камеры, которых там НЕТ (сняты, go2rtc перезапущен) или чей источник сменился.
@@ -413,6 +460,7 @@ class CameraPipeline:
             np, params, emit=self.emit, on_motion=self.motion_changed if own else None, on_share=self.share,
             on_person_shot=self.person_shot,
             on_person_score=self.person_score,
+            on_person_box=self.person_box,
             load_key=f"cam:{self.plan.id}:{spec.key}",
             person_load_key=f"person:{self.plan.id}",
             person=(watch, model, tune) if watch is not None else None,

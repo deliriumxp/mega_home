@@ -320,28 +320,26 @@ def _crop_region(
     box: tuple[float, float, float, float] | None,
     scale_from: tuple[int, int] | None,
     head_only: bool = False,
-) -> Any:
-    if box is None or scale_from is None:
-        return img_rgb
+) -> tuple[Any, int, int, int, int]:
     w, h = img_rgb.size
+    if box is None or scale_from is None:
+        return img_rgb, 0, 0, w, h
     x0, y0 = box[0] * w / scale_from[0], box[1] * h / scale_from[1]
     x1, y1 = box[2] * w / scale_from[0], box[3] * h / scale_from[1]
     bw, bh = x1 - x0, y1 - y0
     if head_only and bh > bw * 1.15:
-        # Верхняя часть вертикальной рамки человека: голова крупнее на входе YuNet и в 2–3× меньше пикселей.
         side = min(max(bw * 1.6, bh * 0.65), w, h)
         if side < 160:
             side = min(max(side, 220.0), w, h)
         left = int(min(max((x0 + x1 - side) / 2, 0), w - side))
         top = int(min(max(y0 - side * 0.12, 0), h - side))
-        return img_rgb.crop((left, top, int(left + side), int(top + side)))
-    # Запас ×1,4 вокруг области движения, чтобы голова и лицо точно вошли в вырез.
+        return img_rgb.crop((left, top, int(left + side), int(top + side))), left, top, w, h
     side = min(max(bw, bh) * 1.4, w, h)
     if side < 160:
         side = min(max(side, 240.0), w, h)
     left = int(min(max((x0 + x1 - side) / 2, 0), w - side))
     top = int(min(max((y0 + y1 - side) / 2, 0), h - side))
-    return img_rgb.crop((left, top, int(left + side), int(top + side)))
+    return img_rgb.crop((left, top, int(left + side), int(top + side))), left, top, w, h
 
 
 def embed_jpeg(np: Any, raw: bytes, score_thr: float = 0.6) -> dict[str, Any]:
@@ -477,7 +475,7 @@ def recognize_jpeg(
     if not DET_MODEL.is_file() or not REC_MODEL.is_file():
         return {"match": None, "face": None, "faces": [], "detMs": 0.0, "recMs": 0.0, "spent": 0.0}
     try:
-        rgb = _crop_region(_open_rgb(raw), box, scale_from, head_only=head_only)
+        rgb, off_x, off_y, full_w, full_h = _crop_region(_open_rgb(raw), box, scale_from, head_only=head_only)
     except (OSError, ValueError):
         return {"match": None, "face": None, "faces": [], "detMs": 0.0, "recMs": 0.0, "spent": time.thread_time() - began}
     det = load_graph(np, DET_MODEL)
@@ -521,9 +519,13 @@ def recognize_jpeg(
             if best_profile is not None and best_sim >= threshold
             else None
         )
+        nx = round(min(max((off_x + fbox[0]) / max(full_w, 1), 0.0), 1.0), 4)
+        ny = round(min(max((off_y + fbox[1]) / max(full_h, 1), 0.0), 1.0), 4)
+        nw = round(min(max((fbox[2] - fbox[0]) / max(full_w, 1), 0.0), 1.0), 4)
+        nh = round(min(max((fbox[3] - fbox[1]) / max(full_h, 1), 0.0), 1.0), 4)
         items.append({
             "match": match,
-            "face": {"w": fw, "h": fh, "score": round(fscore, 3)},
+            "face": {"w": fw, "h": fh, "score": round(fscore, 3), "box": [nx, ny, nw, nh]},
             "bestScore": round(best_sim, 3) if best_profile is not None else 0.0,
             "vector": [round(float(v), 4) for v in vec],
             "crop": crop,

@@ -124,7 +124,7 @@ def test_recognize_jpeg_вырезает_миниатюру_из_pil_image_и_в
 
     res = face.recognize_jpeg(np, buf.getvalue(), (), threshold=0.35)
     assert res["match"] is None
-    assert res["face"] == {"w": 80, "h": 90, "score": 0.92}
+    assert res["face"] == {"w": 80, "h": 90, "score": 0.92, "box": [0.3438, 0.2917, 0.25, 0.375]}
     assert len(res["vector"]) == 512
     assert isinstance(res["crop"], bytes) and res["crop"].startswith(b"\xff\xd8")
     crop_img = Image.open(io.BytesIO(res["crop"]))
