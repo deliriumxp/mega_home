@@ -622,6 +622,10 @@ def test_размер_ядра_не_растёт_прикладной_логик
     ⚠ 14 731 → 14 875, п. 2 закрытого списка — конфиг процесса go2rtc (`config.streams` в `go2rtc_embed.py` и
     `go2rtc_streams.sync`) и ожидание активного потока в `connect` (`waitStream` в `connect.py` и
     `go2rtc_streams.wait_active`). Смысла вендора нет — транспорт и конфиг встроенного процесса. Замер — 14 835; планка — +40.
+    ⚠ 14 875 → 14 940 (0.6.102), п. 2 закрытого списка — общий движок NCHW+BLAS (`core/nn.py`, снят дубль из
+    `face.py`), детектор объектов YOLOX-nano (`core/person.py`, классы данными от менеджера, фильтр неподвижных
+    по движению) и синхронное обновление пикового процента со снимком (`recorder_events.py`, `motion.py`).
+    Замер — 14 899; планка — +40.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 14875
+    assert total <= 14940

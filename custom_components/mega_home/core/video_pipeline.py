@@ -102,20 +102,25 @@ class CameraPipeline:
     def emit(self, event: str, data: dict[str, Any], file: tuple[str, bytes] | None) -> None:
         # `local` — запись по движению и лента внутри дома видят событие без менеджера.
         self.rec.publish(self.plan.id, SOURCE, event, data, local=True, file=file)
-        # Человек в окне движения — ярлык метки события, её кадр — снимок участка с человеком.
-        if event == "person" and data.get("person") == "start":
-            self._person_active = True
+        # Объект в окне движения (`person`, `animal`, `vehicle`…) — ярлык метки события и его снимок.
+        state = data.get(event) if event not in ("motion", "face") else None
+        if state == "start":
+            if event == "person":
+                self._person_active = True
             if self.record is not None:
                 score = data.get("score")
-                self.record.events.label("person", file[1] if file else None, time.time(), float(score) if isinstance(score, (int, float)) else None)
-            self._start_face()
-        elif event == "person" and data.get("person") == "stop":
-            self._person_active = False
-            self._person_box = None
+                self.record.events.label(event, file[1] if file else None, time.time(), float(score) if isinstance(score, (int, float)) else None)
+            if event == "person":
+                self._start_face()
+        elif state == "stop":
+            if event == "person":
+                self._person_active = False
+                self._person_box = None
             if self.record is not None:
                 ago = max(0.0, float(data.get("ago") or 0.0))
-                self.record.events.unlabel("person", time.time() - ago)
-            self._stop_face()
+                self.record.events.unlabel(event, time.time() - ago)
+            if event == "person":
+                self._stop_face()
 
     def _face_cfg(self) -> float | None:
         person_cfg = (self.plan.detect.params.get("person") if self.plan.detect else None) or {}
@@ -268,6 +273,10 @@ class CameraPipeline:
                     face_info=item["face"], det_ms=float(item.get("detMs") or 0.0),
                     rec_ms=float(item.get("recMs") or 0.0), vector=item["vector"], crop=item["crop"],
                 )
+
+    def object_best(self, label: str, value: float, picture: bytes | None) -> None:
+        if self.record is not None:
+            self.record.events.update_best(label, picture, value)
 
     def person_shot(self, picture: bytes) -> None:
         if self.record is not None:
@@ -461,6 +470,7 @@ class CameraPipeline:
             on_person_shot=self.person_shot,
             on_person_score=self.person_score,
             on_person_box=self.person_box,
+            on_object_best=self.object_best,
             load_key=f"cam:{self.plan.id}:{spec.key}",
             person_load_key=f"person:{self.plan.id}",
             person=(watch, model, tune) if watch is not None else None,

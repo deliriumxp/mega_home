@@ -68,6 +68,15 @@ class Mark:
         return out
 
 
+# Приоритет ярлыков для кадра события: человек не перекрывается машиной или животным в том же окне.
+_LABEL_PRIORITY = {"person": 3, "animal": 2, "vehicle": 1}
+
+
+def _can_own_picture(mark: Mark, name: str) -> bool:
+    rank = _LABEL_PRIORITY.get(name, 0)
+    return all(_LABEL_PRIORITY.get(other, 0) <= rank for other in mark.labels)
+
+
 class EventMarks:
     """Метки одной камеры: открыть с окном движения, закрыть, ярлык; на диск — с первым куском записи."""
 
@@ -108,7 +117,7 @@ class EventMarks:
         scored = self._raise_score(mark, name, score)
         if not added and not opened and not scored:
             return
-        if picture and (added or opened):
+        if picture and (added or opened) and _can_own_picture(mark, name):
             mark.picture = picture
         mark.dirty = True
 
@@ -143,12 +152,24 @@ class EventMarks:
         mark.dirty = True
 
     def update_picture(self, name: str, picture: bytes) -> None:
-        """Обновить снимок открытой метки с ярлыком `name` (более чёткий кадр того же человека)."""
+        """Обновить снимок открытой метки с ярлыком `name` (более чёткий кадр того же объекта)."""
         mark = self._open()
-        if mark is None or name not in mark.labels or not picture:
+        if mark is None or name not in mark.labels or not picture or not _can_own_picture(mark, name):
             return
         mark.picture = picture
         mark.dirty = True
+
+    def update_best(self, name: str, picture: bytes | None, score: float | None) -> None:
+        """Синхронно обновить пиковую уверенность и снимок подтверждённого объекта (один кадр → один процент)."""
+        mark = self._open()
+        if mark is None or name not in mark.labels:
+            return
+        scored = self._raise_score(mark, name, score)
+        pictured = bool(picture) and _can_own_picture(mark, name)
+        if pictured:
+            mark.picture = picture
+        if scored or pictured:
+            mark.dirty = True
 
     def identify(self, name: str) -> None:
         """Подписать открытую (или только что закрытую, ≤ 60 с) метку именами опознанных жильцов."""

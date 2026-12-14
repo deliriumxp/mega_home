@@ -1,58 +1,48 @@
-"""Детекция людей (`core/person.py`, источник `motion` с разделом `person`): сеть, вырез, BMP из ffmpeg,
-одно событие на окно движения, кадр и рамка ОДНОГО момента.
-
-⚠ Ответы сети сверены с LiteRT на эталонной модели до 10⁻⁸ (2026-10-24, одноразовый прогон: в образе
-HA пакета нет, в спеках — тоже); здесь — замок исполнителя на файле весов пакета.
+"""Детекция объектов (`core/person.py`, YOLOX-nano): загрузка в двух режимах (320×192 / 256×160),
+вырез, BMP из ffmpeg, фильтр неподвижных объектов по движению, мультиклассовость (`person`/`animal`/`vehicle`),
+синхронное обновление пиковой уверенности и снимка события.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+from typing import Any
 
 import numpy as np
 import pytest
 
 from mega_home.core import motion as mo
 from mega_home.core import person
+from mega_home.core.recorder_events import EventMarks
 
 from test_motion import _Ctx, _frame
 
 
-def test_сеть_из_пакета_грузится_и_отвечает_как_при_сверке() -> None:
-    model = person.load(np)
-    assert model["size"] == 160 and model["person"] == 1 and model["scale"] == 1.0
-    # Ровная картинка — не человек; числа — прогон исполнителя на весах Wake Vision MobileNetV2 (160×160).
-    for value, expected in ((0.0, 0.4344), (128.0, 0.2377), (255.0, 0.2845)):
-        out = person.forward(np, model["layers"], np.full((160, 160, 3), value, np.float32))
-        assert out.shape == (2,) and out.sum() == pytest.approx(1.0, abs=1e-5)
-        assert out[1] == pytest.approx(expected, abs=1e-3)
-
-
-def test_быстрая_сеть_грузится_по_варианту_fast() -> None:
-    model = person.load(np, variant="fast")
-    assert model["size"] == 96 and model["person"] == 1 and model["scale"] == pytest.approx(1.0 / 255.0)
-    for value, expected in ((0.0, 0.0202), (0.5, 0.0355), (1.0, 0.0185)):
-        out = person.forward(np, model["layers"], np.full((96, 96, 3), value, np.float32))
-        assert out.shape == (2,) and out.sum() == pytest.approx(1.0, abs=1e-5)
-        assert out[1] == pytest.approx(expected, abs=1e-3)
+def test_сеть_из_пакета_грузится_в_точном_и_быстром_режимах() -> None:
+    accurate = person.load(np)
+    fast = person.load(np, variant="fast")
+    assert (accurate["width"], accurate["height"]) == (320, 192)
+    assert (fast["width"], fast["height"]) == (256, 160)
+    # Один и тот же граф весов в кэше для обоих режимов.
+    assert accurate["graph"] is fast["graph"]
+    # Ровный пустой кадр — никого (уверенность << 0.1).
+    for value in (0, 128, 255):
+        blank = np.full((180, 320, 3), value, np.uint8)
+        found, _ = person.detect_objects(np, fast, blank, {"person": (0,), "animal": (15, 16), "vehicle": (2, 7)}, threshold=0.2)
+        assert found == {}
 
 
 def test_вырез_квадратный_с_запасом_и_внутри_кадра() -> None:
-    # Узкая фигура в рост — квадрат по большей стороне с запасом 20 %.
     assert person.square((100, 100, 140, 300), 1000, 800) == (0, 80, 240, 320)
-    # У края — сдвинут внутрь, не обрезан.
     left, top, right, bottom = person.square((900, 700, 1000, 800), 1000, 800)
     assert (right, bottom) == (1000, 800) and right - left == bottom - top == 120
-    # Больше кадра не бывает.
     left, top, right, bottom = person.square((0, 0, 1000, 800), 1000, 800)
     assert right - left == 800 and (top, bottom) == (0, 800)
 
 
 def test_снимок_события_16_9_вокруг_квадрата_сети() -> None:
-    """Кадр ленты — 16:9 и `fill`: квадрат там растянулся бы. Высота — по квадрату, сдвиг внутрь кадра."""
     assert person.wide((0, 80, 240, 320), 1000, 800) == (0, 80, 426, 320)
-    # Квадрат во всю высоту узкого кадра — снимок не шире кадра.
     left, top, right, bottom = person.wide((0, 0, 400, 400), 400, 400)
     assert (left, right) == (0, 400) and bottom - top == 225
 
@@ -69,8 +59,8 @@ def test_снимок_события_jpeg_не_шире_заданного() -> 
 
 def test_уменьшение_без_pillow_сохраняет_ровный_цвет() -> None:
     image = np.full((300, 500, 3), (10, 120, 250), np.uint8)
-    small = person.resize(np, image, 96)
-    assert small.shape == (96, 96, 3)
+    small = person._resize_np(np, image, 160, 96)  # noqa: SLF001
+    assert small.shape == (96, 160, 3)
     assert np.allclose(small, (10, 120, 250))
 
 
@@ -99,16 +89,47 @@ def test_кадр_bmp_из_трубы_rgb_сверху_вниз() -> None:
     assert np.array_equal(asyncio.run(scenario()), pixels)
 
 
+def test_детектор_отсекает_неподвижные_объекты_и_мелкие_по_min_size(monkeypatch) -> None:
+    """Припаркованная машина в углу без пересечения с движением игнорируется; движущаяся и крупная — проходит."""
+    head = np.zeros((85, 6, 10), dtype=np.float32)
+    # Ячейка (gx=1, gy=1, stride=32) → центр (32, 32), размер 64×64 (левый верхний угол) — класс 2 (car)
+    head[0, 1, 1], head[1, 1, 1] = 0.0, 0.0
+    head[2, 1, 1], head[3, 1, 1] = np.log(2.0), np.log(2.0)
+    head[4, 1, 1] = 0.9
+    head[5 + 2, 1, 1] = 0.9
+    # Ячейка (gx=8, gy=4, stride=32) → центр (256, 128), размер 64×64 (правый нижний угол) — класс 0 (person)
+    head[0, 4, 8], head[1, 4, 8] = 0.0, 0.0
+    head[2, 4, 8], head[3, 4, 8] = np.log(2.0), np.log(2.0)
+    head[4, 4, 8] = 0.85
+    head[5 + 0, 4, 8] = 0.95
+
+    monkeypatch.setattr(person.nn, "run_graph", lambda _np, _g, _x: [head])
+    model = {"graph": {"strides": (32,)}, "width": 320, "height": 192}
+    frame = np.zeros((192, 320, 3), dtype=np.uint8)
+    classes = {"person": (0,), "vehicle": (2, 7)}
+
+    # Движение только в правом нижнем углу — неподвижная машина слева отсечена, человек найден.
+    found, _ = person.detect_objects(
+        np, model, frame, classes, threshold=0.5, motion_boxes=[(220.0, 100.0, 290.0, 160.0)],
+    )
+    assert "person" in found and found["person"][0] == pytest.approx(0.85 * 0.95, abs=1e-4)
+    assert "vehicle" not in found
+
+    # minSize = 20 % кадра отсекает объект площадью ~6.7 %.
+    too_small, _ = person.detect_objects(
+        np, model, frame, classes, threshold=0.5, min_size=20.0, motion_boxes=[(220.0, 100.0, 290.0, 160.0)],
+    )
+    assert too_small == {}
+
+
 def test_одно_событие_на_окно_после_попаданий_подряд() -> None:
     watch = person.PersonWatch(every=1.0, threshold=0.5, frames=2)
     assert watch.due(0.0)
     assert watch.seen(0.9, 0.0) is False
-    # Промах сбрасывает счёт: «подряд», а не «всего».
     assert watch.seen(0.2, 1.0) is False
     assert watch.seen(0.9, 2.0) is False
     assert not watch.due(2.5)
     assert watch.seen(0.9, 3.0) is True
-    # Человек уже есть — в первые 10 с проверки идут каждую секунду, затем раз в 3 с для экономии CPU.
     assert watch.due(10.0)
     assert watch.seen(0.9, 10.0) is False
     assert watch.seen(0.9, 14.0) is False
@@ -119,38 +140,41 @@ def test_одно_событие_на_окно_после_попаданий_п�
 
 
 def test_человек_ушёл_по_тишине_сети_посреди_движения() -> None:
-    """Датчик «человек» (`event_sensors.py`) не держит ушедшего до конца движения: `hold` секунд без попадания —
-    «кончилось», а вернувшийся — новое окно человека."""
     watch = person.PersonWatch(every=1.0, threshold=0.5, frames=2, hold=30.0)
     watch.seen(0.9, 0.0)
     assert watch.seen(0.9, 1.0) is True
-    # Подтверждённому хватает одного попадания: оно продлевает «здесь».
     watch.seen(0.2, 2.0)
     watch.seen(0.9, 20.0)
     assert not watch.gone(49.0)
     assert watch.gone(50.0) is True and not watch.gone(51.0)
-    # Конец движения после «ушёл» второго «кончилось» не даёт.
     assert watch.end() is False
     watch.seen(0.9, 60.0)
     assert watch.seen(0.9, 61.0) is True
 
 
 def test_крупный_кадр_берёт_рамку_своего_момента() -> None:
-    """Выходы ffmpeg приходят пачками: крупный № j — момент маленького № j·ratio, а не последнего пришедшего."""
     big = mo.deque([(0, "кадр0"), (1, "кадр1"), (2, "кадр2")])
     boxes = mo.deque([(i, (i, 0, i + 1, 1)) for i in range(0, 12)], maxlen=20)
     assert mo._person_pairs(big, boxes, 5, 7) == [("кадр0", (0, 0, 1, 1)), ("кадр1", (5, 0, 6, 1))]  # noqa: SLF001
-    # Двойник крупного № 2 (маленький № 10) ещё не разобран — кадр ждёт.
     assert list(big) == [(2, "кадр2")]
 
 
-def _person_run(monkeypatch, spec: dict, scores: list[float], on_shot=None) -> tuple[list[dict], mo.PersonTune]:
+def _person_run(
+    monkeypatch, spec: dict, results: list[dict[str, float]], on_best=None,
+) -> tuple[list[dict], mo.PersonTune]:
     """`MotionLoop` + `_person_frames`: маленькие кадры в цикл, крупные BMP — через трубу."""
-    answers = iter(scores)
-    monkeypatch.setattr(
-        mo, "_person_score_boxes",
-        lambda _np, _m, frame, boxes, _margin, _stop: (next(answers, 0.0), boxes[0], frame, 0.001),
-    )
+    answers = iter(results)
+
+    def fake_detect(_np, _m, frame, _classes, boxes, min_size, _thr):
+        row = next(answers, {})
+        found = {}
+        box = boxes[0]
+        if min_size <= 0.0 or mo.box_share(box) >= min_size:
+            for k, v in row.items():
+                found[k] = (v, box)
+        return found, frame, 0.001
+
+    monkeypatch.setattr(mo, "_detect_objects", fake_detect)
     ctx = _Ctx()
     big = _bmp(np.zeros((36, 64, 3), np.uint8))
 
@@ -161,7 +185,7 @@ def _person_run(monkeypatch, spec: dict, scores: list[float], on_shot=None) -> t
         run = mo.MotionLoop(
             np, spec,
             emit=lambda event, data, file: ctx.emit(None, "motion", spec, event, data, file=file),
-            on_person_shot=on_shot,
+            on_object_best=on_best,
             person=(watch, model, tune),
         )
         pipe_in, pipe_out = os.pipe()
@@ -187,17 +211,35 @@ def _person_run(monkeypatch, spec: dict, scores: list[float], on_shot=None) -> t
 
 def test_источник_с_людьми_говорит_человек_один_раз(monkeypatch) -> None:
     spec = {"offDelay": 1, "person": {"every": 1, "threshold": 0.5, "frames": 2}}
-    events, _tune = _person_run(monkeypatch, spec, [0.9, 0.9, 0.9, 0.9])
+    events, _tune = _person_run(monkeypatch, spec, [{"person": 0.9}] * 4)
     kinds = [(e["kind"], e.get("state") or e.get("person")) for e in events]
     assert kinds.count(("person", "start")) == 1 and kinds.count(("person", "stop")) == 1
     assert kinds.index(("motion", "start")) < kinds.index(("person", "start")) < kinds.index(("person", "stop"))
-    # К «человек появился» — свой снимок: крупный участок кадра, где сеть его увидела.
     start = next(e for e in events if e.get("person") == "start")
     assert start["file"][0] == "image/jpeg" and start["file"][1][:2] == b"\xff\xd8"
 
 
+def test_несколько_видов_объектов_за_один_проход(monkeypatch) -> None:
+    """Люди, животные и транспорт отслеживаются независимо за один вызов сети."""
+    spec = {
+        "offDelay": 1,
+        "person": {
+            "every": 0.4, "threshold": 0.5, "frames": 2,
+            "classes": {"person": [0], "animal": [15, 16], "vehicle": [2, 7]},
+        },
+    }
+    events, tune = _person_run(
+        monkeypatch, spec,
+        [{"animal": 0.8}, {"animal": 0.82, "vehicle": 0.75}, {"vehicle": 0.78}],
+    )
+    assert dict(tune.classes) == {"person": (0,), "animal": (15, 16), "vehicle": (2, 7)}
+    starts = [(e["kind"], e.get(e["kind"])) for e in events if e["kind"] in ("person", "animal", "vehicle")]
+    assert ("animal", "start") in starts and ("animal", "stop") in starts
+    assert ("vehicle", "start") in starts and ("vehicle", "stop") in starts
+    assert not any(k == "person" for k, _ in starts)
+
+
 def test_кадр_выреза_данными_описания(monkeypatch) -> None:
-    """Ширина кадра выреза — из описания (подстройка без релиза), чётная и в пределах."""
     spec = {"offDelay": 1, "person": {"every": 1, "frames": 2, "width": 801}}
     _events, tune = _person_run(monkeypatch, spec, [])
     assert tune.width == 800
@@ -205,15 +247,13 @@ def test_кадр_выреза_данными_описания(monkeypatch) -> N
 
 def test_без_человека_события_нет(monkeypatch) -> None:
     spec = {"offDelay": 1, "person": {"every": 1, "threshold": 0.5, "frames": 2}}
-    events, _tune = _person_run(monkeypatch, spec, [0.9, 0.2, 0.9, 0.3, 0.1])
+    events, _tune = _person_run(monkeypatch, spec, [{"person": 0.9}, {"person": 0.2}, {"person": 0.9}, {"person": 0.3}])
     assert not [e for e in events if e["kind"] == "person"]
 
 
-def test_рамка_меньше_min_size_сети_не_идёт_а_движение_остаётся(monkeypatch) -> None:
-    """`person.minSize` — площадь рамки в % кадра (как `min_area` объекта у Frigate): пятно 12×12 — малая рамка,
-    человека нет, но окно движения и его событие на месте."""
+def test_рамка_меньше_min_size_отсекает_объект_но_движение_остаётся(monkeypatch) -> None:
     spec = {"offDelay": 1, "person": {"every": 1, "threshold": 0.5, "frames": 2, "minSize": 50}}
-    events, _tune = _person_run(monkeypatch, spec, [0.9, 0.9, 0.9, 0.9])
+    events, _tune = _person_run(monkeypatch, spec, [{"person": 0.9}] * 4)
     assert not [e for e in events if e["kind"] == "person"]
     assert ("motion", "start") in [(e["kind"], e.get("state")) for e in events]
 
@@ -224,14 +264,12 @@ def test_площадь_рамки_в_процентах_кадра() -> None:
 
 
 def test_только_люди_движение_не_публикуется(monkeypatch) -> None:
-    """Движение камеры приходит от неё самой: детекция дома — ради людей, строк движения дважды нет."""
     spec = {"offDelay": 1, "motionEvents": False, "person": {"every": 1, "frames": 1}}
-    events, _tune = _person_run(monkeypatch, spec, [0.9])
+    events, _tune = _person_run(monkeypatch, spec, [{"person": 0.9}])
     assert [e["kind"] for e in events] == ["person", "person"]
 
 
 def test_кадр_jpeg_из_трубы_и_оценка_через_pillow() -> None:
-    """Поток MJPEG в трубе декодируется лениво при проверке человека, а колбэк получает сырые байты кадра."""
     import io
     from PIL import Image
 
@@ -239,7 +277,7 @@ def test_кадр_jpeg_из_трубы_и_оценка_через_pillow() -> No
     buf = io.BytesIO()
     Image.fromarray(arr).save(buf, "JPEG", quality=90)
     jpg = buf.getvalue()
-    model = person.load(np)
+    model = person.load(np, variant="fast")
     val = person.score(np, model, jpg, (20.0, 10.0, 90.0, 80.0), scale_from=(176, 96))
     assert 0.0 <= val <= 1.0
     assert person.decode_jpeg(np, jpg).shape == (72, 128, 3)
@@ -262,13 +300,11 @@ def test_кадр_jpeg_из_трубы_и_оценка_через_pillow() -> No
 
 
 def test_связные_области_разделяют_независимые_пятна_движения() -> None:
-    """Ветка в углу и человек в противоположном не сливаются в один общий квадрат на весь кадр."""
     grid = np.zeros((mo.HEIGHT // mo.CELL - 1, mo.WIDTH // mo.CELL - 1), dtype=bool)
-    grid[0:2, 0:2] = True  # 4 ячейки слева сверху
-    grid[7:10, 16:20] = True  # 12 ячеек справа снизу
+    grid[0:2, 0:2] = True
+    grid[7:10, 16:20] = True
     boxes = mo._connected_boxes(grid)  # noqa: SLF001
     assert len(boxes) == 2
-    # Крупнейшая область идёт первой, обе компактны и не покрывают пустую середину кадра.
     assert boxes[0] == (16 * mo.CELL, 7 * mo.CELL, 21 * mo.CELL, 11 * mo.CELL)
     assert boxes[1] == (0, 0, 3 * mo.CELL, 3 * mo.CELL)
 
@@ -276,28 +312,40 @@ def test_связные_области_разделяют_независимые
 def test_допуск_джиттера_и_сброс_серии_на_пустом_кадре() -> None:
     watch = person.PersonWatch(every=1.0, threshold=0.5, frames=2)
     assert watch.seen(0.8, 10.0) is False
-    # Кадр пришёл на 100 мс раньше секунды из-за джиттера трубы — не теряется.
     assert watch.due(10.9) and not watch.due(10.5)
-    # Пустой кадр без движения сбрасывает накопленную единицу.
     watch.miss()
     assert watch.seen(0.8, 12.0) is False
     assert watch.seen(0.8, 12.9) is True
 
 
-def test_лучший_снимок_обновляется_в_первые_секунды_без_дубля_события(monkeypatch) -> None:
-    shots: list[bytes] = []
+def test_пиковый_процент_и_снимок_обновляются_синхронно_только_после_подтверждения(monkeypatch) -> None:
+    """Одиночный неподтверждённый кадр процент не поднимает; после подтверждения кадр и процент растут вместе."""
+    updates: list[tuple[str, float, bytes | None]] = []
     spec = {"offDelay": 1, "person": {"every": 0.4, "threshold": 0.5, "frames": 2}}
-    # Подтверждение на 0.55, затем более чёткий кадр 0.92 — обновляет снимок без второго события `start`.
-    events, _tune = _person_run(monkeypatch, spec, [0.55, 0.55, 0.92, 0.95], on_shot=shots.append)
-    assert len([e for e in events if e.get("person") == "start"]) == 1
-    assert len(shots) == 1 and shots[0][:2] == b"\xff\xd8"
+    events, _tune = _person_run(
+        monkeypatch, spec,
+        [{"person": 0.99}, {"person": 0.1}, {"person": 0.55}, {"person": 0.55}, {"person": 0.88}],
+        on_best=lambda lbl, val, pic: updates.append((lbl, val, pic)),
+    )
+    starts = [e for e in events if e.get("person") == "start"]
+    assert len(starts) == 1 and starts[0]["score"] == pytest.approx(0.55, abs=1e-3)
+    assert len(updates) == 1 and updates[0][0] == "person" and updates[0][1] == pytest.approx(0.88, abs=1e-3)
+    assert updates[0][2] is not None and updates[0][2][:2] == b"\xff\xd8"
 
 
-def test_score_boxes_останавливается_на_первом_уверенном_пятне(monkeypatch) -> None:
-    calls: list[tuple] = []
-    answers = iter([0.2, 0.85, 0.95])
-    monkeypatch.setattr(person, "_score_prepared", lambda _np, _m, _s, _w, _h, _p, box, _mg, _sf: (calls.append(box) or next(answers)))
-    frame = np.zeros((180, 320, 3), np.uint8)
-    boxes = [(0.0, 0.0, 40.0, 40.0), (100.0, 20.0, 150.0, 80.0), (10.0, 50.0, 30.0, 80.0)]
-    val, best, _decoded = person.score_boxes(np, {"size": 160, "person": 1, "layers": []}, frame, boxes, stop_at=0.5)
-    assert val == pytest.approx(0.85) and best == boxes[1] and len(calls) == 2
+def test_приоритет_кадра_метки_и_update_best(tmp_path) -> None:
+    marks = EventMarks(tmp_path)
+    marks.open(100.0, b"motion")
+    marks.label("vehicle", b"car-frame", 101.0, 0.72)
+    assert marks.marks[-1].picture == b"car-frame"
+    # Человек важнее транспорта: заменяет кадр.
+    marks.label("person", b"person-frame-1", 102.0, 0.65)
+    assert marks.marks[-1].picture == b"person-frame-1"
+    # Рост уверенности транспорта кадр человека не затирает, но свой процент обновляет.
+    marks.update_best("vehicle", b"car-frame-2", 0.91)
+    assert marks.marks[-1].picture == b"person-frame-1"
+    assert marks.marks[-1].scores["vehicle"] == 0.91
+    # Рост уверенности человека обновляет и процент, и кадр вместе.
+    marks.update_best("person", b"person-frame-2", 0.89)
+    assert marks.marks[-1].picture == b"person-frame-2"
+    assert marks.marks[-1].scores["person"] == 0.89

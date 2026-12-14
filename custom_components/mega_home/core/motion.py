@@ -277,12 +277,13 @@ class MotionLoop:
         on_person_shot: Callable[[bytes], None] | None = None,
         on_person_score: Callable[[float], None] | None = None,
         on_person_box: Callable[[tuple[int, int, int, int]], None] | None = None,
+        on_object_best: Callable[[str, float, bytes | None], None] | None = None,
         load_key: str = "",
         person_load_key: str = "",
         person: tuple[Any, Any, PersonTune] | None = None,
     ) -> None:
-        self.np, self.emit, self.on_motion, self.on_share, self.on_person_shot, self.on_person_score, self.on_person_box, self.load_key = (
-            np, emit, on_motion, on_share, on_person_shot, on_person_score, on_person_box, load_key,
+        self.np, self.emit, self.on_motion, self.on_share, self.on_person_shot, self.on_person_score, self.on_person_box, self.on_object_best, self.load_key = (
+            np, emit, on_motion, on_share, on_person_shot, on_person_score, on_person_box, on_object_best, load_key,
         )
         self.person_load_key = person_load_key or load_key
         self.detector = Detector(
@@ -300,6 +301,18 @@ class MotionLoop:
         # самой, детекция дома нужна только ради людей (`motionEvents: false`), и строк движения дважды нет.
         self.publish = spec.get("motionEvents") is not False
         self.watch, self.model, self.tune = person if person is not None else (None, None, PersonTune())
+        self.classes: dict[str, tuple[int, ...]] = dict(self.tune.classes) if self.tune.classes else dict(person_mod_classes())
+        self.watches: dict[str, Any] = {}
+        if self.watch is not None:
+            first_label = "person" if "person" in self.classes else next(iter(self.classes))
+            watch_cls = type(self.watch)
+            for label in self.classes:
+                if label == first_label:
+                    self.watches[label] = self.watch
+                else:
+                    self.watches[label] = watch_cls(
+                        every=self.watch.every, threshold=self.watch.threshold, frames=self.watch.frames, hold=self.watch.hold,
+                    )
         self.ratio = max(round(fps * self.watch.every), 1) if self.watch is not None else 1
         self.big: deque[tuple[int, Any]] = deque(maxlen=4)
         self.boxes: deque[tuple[int, Any]] = deque(maxlen=4 * self.ratio)
@@ -315,10 +328,10 @@ class MotionLoop:
         share = self.detector.detect(raw)
         host_load.spent(self.load_key, time.thread_time() - began)
         self.index += 1
-        if self.watch is not None:
-            # Каждая связная область проверяется по `minSize` отдельно: шум в углу не надувает общую рамку.
-            boxes = [b for b in self.detector.boxes if box_share(b) >= self.tune.min_size]
-            self.boxes.append((self.index, boxes))
+        if self.watches:
+            # Все области движения передаются детектору для пересечения с рамками объектов; `minSize`
+            # применяется к фактической рамке найденного объекта (а не к пятну движения).
+            self.boxes.append((self.index, list(self.detector.boxes)))
         if share is None:
             return
         now = loop.time()
@@ -333,54 +346,62 @@ class MotionLoop:
         if self.active and share and self.on_share is not None:
             # Сила движения для ленты архива (`activity.py`) — только внутри окна, как полоса движения.
             self.on_share(time.time(), share)
-        watch = self.watch
-        pairs = _person_pairs(self.big, self.boxes, self.ratio, self.index) if watch is not None else ()
-        if watch is not None and self.active and pairs:
-            # Из пачки пришедших кадров берём самый свежий с областями движения; пустой кадр сбрасывает серию попаданий.
+        pairs = _person_pairs(self.big, self.boxes, self.ratio, self.index) if self.watches else ()
+        if self.watches and self.active and pairs:
             chosen = next(((f, b) for f, b in reversed(pairs) if b), None)
             if chosen is None:
-                watch.miss()
-            elif watch.due(now):
+                for w in self.watches.values():
+                    w.miss()
+            elif any(w.due(now) for w in self.watches.values()):
                 frame, boxes = chosen
-                value, best_box, decoded, spent = await loop.run_in_executor(
-                    None, _person_score_boxes, self.np, self.model, frame, boxes, self.tune.margin, watch.threshold,
+                min_thr = min(w.threshold for w in self.watches.values())
+                found, decoded, spent = await loop.run_in_executor(
+                    None, _detect_objects, self.np, self.model, frame, self.classes, boxes, self.tune.min_size, min_thr,
                 )
                 host_load.spent(self.person_load_key, spent)
-                if best_box is not None and value >= watch.threshold:
-                    self.last_person_box = best_box
-                    if self.on_person_box is not None:
-                        self.on_person_box(best_box)
-                    if self.on_person_score is not None:
-                        self.on_person_score(value)
-                if watch.seen(value, now) and best_box is not None:
-                    picture = await loop.run_in_executor(None, _person_shot, decoded if decoded is not None else frame, best_box, self.tune)
-                    self.emit("person", {"person": "start", "score": round(value, 3)}, ("image/jpeg", picture) if picture else None)
-                elif best_box is not None and self.on_person_shot is not None and watch.better_shot(value, now):
-                    picture = await loop.run_in_executor(None, _person_shot, decoded if decoded is not None else frame, best_box, self.tune)
-                    if picture:
-                        self.on_person_shot(picture)
-        if watch is not None:
-            last_hit = watch.last_hit
-            if watch.gone(now):
+                for label, w in self.watches.items():
+                    hit = found.get(label)
+                    value, best_box = hit if hit is not None else (0.0, None)
+                    if label == "person" and best_box is not None and value >= w.threshold:
+                        self.last_person_box = best_box
+                        if self.on_person_box is not None:
+                            self.on_person_box(best_box)
+                    if w.seen(value, now) and best_box is not None:
+                        picture = await loop.run_in_executor(None, _person_shot, decoded if decoded is not None else frame, best_box, self.tune)
+                        self.emit(label, {label: "start", "score": round(value, 3)}, ("image/jpeg", picture) if picture else None)
+                    elif best_box is not None and w.better_shot(value, now):
+                        picture = await loop.run_in_executor(None, _person_shot, decoded if decoded is not None else frame, best_box, self.tune)
+                        if self.on_object_best is not None:
+                            self.on_object_best(label, value, picture)
+                        elif label == "person":
+                            if self.on_person_score is not None:
+                                self.on_person_score(value)
+                            if picture and self.on_person_shot is not None:
+                                self.on_person_shot(picture)
+        for label, w in self.watches.items():
+            last_hit = w.last_hit
+            if w.gone(now):
                 ago = round(max(0.0, now - last_hit), 2) if last_hit > -1e8 else 0.0
-                self.emit("person", {"person": "stop", "ago": ago}, None)
+                self.emit(label, {label: "stop", "ago": ago}, None)
 
     def close(self) -> None:
         """Источник встал: окно записи и метка ленты не висят открытыми посреди движения."""
         if self.active:
             self._stop()
-        elif self.watch is not None and self.watch.end():
-            self.emit("person", {"person": "stop"}, None)
+        else:
+            for label, w in self.watches.items():
+                if w.end():
+                    self.emit(label, {label: "stop"}, None)
 
     def _stop(self, now: float | None = None) -> None:
         self.active = False
-        if self.watch is not None:
-            last_hit = self.watch.last_hit
-            if self.watch.end():
-                data: dict[str, Any] = {"person": "stop"}
+        for label, w in self.watches.items():
+            last_hit = w.last_hit
+            if w.end():
+                data: dict[str, Any] = {label: "stop"}
                 if now is not None and last_hit > -1e8:
                     data["ago"] = round(max(0.0, now - last_hit), 2)
-                self.emit("person", data, None)
+                self.emit(label, data, None)
         self._changed(False, {"state": "stop", "share": round(self.peak, 4)})
         self.peak = 0.0
 
@@ -391,18 +412,37 @@ class MotionLoop:
             self.on_motion(on, time.time())
 
 
+def person_mod_classes() -> dict[str, tuple[int, ...]]:
+    return dict(person.DEFAULT_CLASSES)
+
+
+def _parse_classes(raw: Any) -> tuple[tuple[str, tuple[int, ...]], ...]:
+    if not isinstance(raw, dict):
+        return tuple(person.DEFAULT_CLASSES.items())
+    out: list[tuple[str, tuple[int, ...]]] = []
+    for key, vals in raw.items():
+        if not isinstance(key, str) or not key.isascii() or not key.isidentifier() or len(key) > 24 or key in ("motion", "face"):
+            continue
+        if not isinstance(vals, list):
+            continue
+        cids = tuple(int(v) for v in vals if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 80)
+        if cids:
+            out.append((key, cids))
+    return tuple(out) if out else tuple(person.DEFAULT_CLASSES.items())
+
+
 class PersonTune(NamedTuple):
-    """Кадр выреза, снимок события и наименьшая рамка человека (`minSize`, % кадра) — из раздела `person` описания."""
+    """Параметры детектора объектов, снимка события и минимальной площади рамки (`minSize`, % кадра)."""
 
     width: int = PERSON_WIDTH
     margin: float = person.MARGIN
     shot: int = SHOT_WIDTH
     min_size: float = 0.0
+    classes: tuple[tuple[str, tuple[int, ...]], ...] = (("person", (0,)),)
 
 
 async def _person_setup(loop: asyncio.AbstractEventLoop, np: Any, spec: dict[str, Any]) -> tuple[Any, Any, PersonTune]:
-    """Сеть «человек» по описанию (`person: {every, threshold, frames, hold, width, margin, shot}`); нет раздела или
-    весов — без сети: движение работает как прежде."""
+    """Детектор объектов по описанию (`person: {every, threshold, frames, hold, width, margin, shot, classes}`)."""
     options = spec.get("person")
     if not isinstance(options, dict):
         return None, None, PersonTune()
@@ -410,21 +450,20 @@ async def _person_setup(loop: asyncio.AbstractEventLoop, np: Any, spec: dict[str
     try:
         model = await loop.run_in_executor(None, lambda: person.load(np, variant=variant))
     except (OSError, KeyError, ValueError) as err:
-        LOGGER.warning("Сеть «человек» не загрузилась, детекция людей выключена: %s", err)
+        LOGGER.warning("Сеть детекции объектов не загрузилась, распознавание выключено: %s", err)
         return None, None, PersonTune()
     watch = person.PersonWatch(
         every=_number(options, "every", 1.0, 0.2, 10.0),
         threshold=_number(options, "threshold", 0.5, 0.05, 0.99),
         frames=int(_number(options, "frames", 2, 1, 10)),
-        # «Ушёл» — столько секунд без подтверждения сетью; умолчание — пауза «нет движения» (`offDelay`).
         hold=_number(options, "hold", 30, 5, 600),
     )
-    # Ширина — чётная: `scale=W:-2` ffmpeg.
     tune = PersonTune(
         width=int(_number(options, "width", PERSON_WIDTH, 320, 1920)) // 2 * 2,
         margin=_number(options, "margin", person.MARGIN, 0.0, 1.0),
         shot=int(_number(options, "shot", SHOT_WIDTH, 160, 1280)),
         min_size=_number(options, "minSize", 0.0, 0.0, 100.0),
+        classes=_parse_classes(options.get("classes")),
     )
     return watch, model, tune
 
@@ -498,25 +537,31 @@ def _person_score(np: Any, model: Any, frame: Any, box: tuple[int, int, int, int
     return value, time.thread_time() - began
 
 
-def _person_score_boxes(
-    np: Any, model: Any, frame: Any, boxes: list[tuple[int, int, int, int]], margin: float, stop_at: float,
-) -> tuple[float, tuple[int, int, int, int] | None, Any, float]:
-    """Оценить связные области движения за один декод кадра (в исполнителе)."""
+def _detect_objects(
+    np: Any,
+    model: Any,
+    frame: Any,
+    classes: dict[str, tuple[int, ...]],
+    boxes: list[tuple[int, int, int, int]],
+    min_size: float,
+    threshold: float,
+) -> tuple[dict[str, tuple[float, tuple[float, float, float, float]]], Any, float]:
+    """Найти движущиеся объекты всех включённых типов за один проход сети (в исполнителе)."""
     began = time.thread_time()
     try:
-        value, best, decoded = person.score_boxes(
-            np, model, frame, boxes, margin, scale_from=(WIDTH, HEIGHT), stop_at=stop_at,
+        found, decoded = person.detect_objects(
+            np, model, frame, classes, threshold=threshold, min_size=min_size, motion_boxes=boxes, scale_from=(WIDTH, HEIGHT),
         )
     except (OSError, ValueError) as err:
-        LOGGER.debug("Кадр «человек» не разобрался: %s", err)
-        value, best, decoded = 0.0, None, None
-    return value, best, decoded, time.thread_time() - began
+        LOGGER.debug("Кадр детектора объектов не разобрался: %s", err)
+        found, decoded = {}, None
+    return found, decoded, time.thread_time() - began
 
 
-def _person_shot(frame: Any, box: tuple[int, int, int, int], tune: PersonTune) -> bytes | None:
+def _person_shot(frame: Any, box: tuple[float, float, float, float], tune: PersonTune) -> bytes | None:
     """JPEG снимка события (в исполнителе); не вышло — None, событие уходит без своего снимка."""
     try:
         return person.shot(frame, box, tune.margin, tune.shot, scale_from=(WIDTH, HEIGHT))
     except (OSError, ValueError) as err:
-        LOGGER.warning("Снимок «человек» не сжался: %s", err)
+        LOGGER.warning("Снимок объекта не сжался: %s", err)
         return None
