@@ -240,3 +240,16 @@ def test_интервалы_человека_внутри_окна_движен�
             [int((BASE + 70) * 1000), int((BASE + 95) * 1000)],
         ],
     }
+
+
+def test_подпись_имени_после_закрытия_окна(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    camera = _camera(tmp_path)
+    _motion(camera, True, BASE)
+    camera.events.label("person", b"p1", BASE + 2)
+    _motion(camera, False, BASE + 10)
+    monkeypatch.setattr(recorder_events.time, "time", lambda: BASE + 25)
+    camera.events.identify("Кирилл")
+    camera.events.recorded(BASE, BASE + 15, camera.spec.pre_s, camera.spec.post_s)
+    _flush(camera)
+    [row] = recorder_events.read(camera.index.root, BASE - 60, BASE + 60)
+    assert row["person"] == "Кирилл"

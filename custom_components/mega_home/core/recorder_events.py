@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ class Mark:
     labels: list[str] = field(default_factory=list)
     spans: dict[str, list[list[int | None]]] = field(default_factory=dict)
     scores: dict[str, float] = field(default_factory=dict)
+    meta: dict[str, Any] = field(default_factory=dict)
     person: str | None = None
     picture: bytes | None = None
     # Лёг ли кусок записи в окно; записано ли в файл то, что знаем сейчас.
@@ -59,6 +61,8 @@ class Mark:
             out["spans"] = {k: [list(pair) for pair in pairs] for k, pairs in self.spans.items()}
         if self.scores:
             out["scores"] = dict(self.scores)
+        if self.meta:
+            out["meta"] = dict(self.meta)
         if self.person:
             out["person"] = self.person
         return out

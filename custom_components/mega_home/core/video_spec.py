@@ -115,7 +115,7 @@ def _faces(raw: Any) -> tuple[dict[str, Any], ...]:
     for item in raw[:16]:
         if not isinstance(item, dict) or not item.get("id") or not item.get("name"):
             continue
-        vecs = [v for v in (_clean_vector(vec) for vec in (item.get("vectors") or [])[:5]) if v is not None]
+        vecs = [v for v in (_clean_vector(vec) for vec in (item.get("vectors") or [])[:32]) if v is not None]
         if vecs:
             out.append({"id": str(item["id"]), "name": str(item["name"]), "vectors": vecs})
     return tuple(out)
