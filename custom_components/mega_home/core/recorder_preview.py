@@ -64,7 +64,7 @@ def tune_of(raw: Any) -> PreviewTune:
 def preview_output_args(tune: PreviewTune, cache: Path) -> list[str]:
     """Кодировщик и куски превью для выхода читателя конвейера (`video_reader.py`)."""
     return [
-        "-c:v", "libx264", "-threads", "1", "-preset", "veryfast", "-tune", "zerolatency",
+        "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast", "-tune", "zerolatency",
         "-crf", str(tune.crf), "-g", str(tune.gop), "-bf", "0", "-fps_mode", "passthrough",
         "-f", "segment", "-segment_time", str(PREVIEW_S), "-segment_atclocktime", "1", "-reset_timestamps", "1",
         "-strftime", "1", "-segment_format", "mp4",

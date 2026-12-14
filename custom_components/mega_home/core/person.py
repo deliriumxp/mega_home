@@ -44,6 +44,9 @@ def load(np: Any, path: Path = MODEL, *, variant: str | None = None) -> dict[str
     target = MODELS.get(variant, path) if variant else path
     key = str(target)
     if key not in _cache:
+        from .face import limit_blas_threads  # noqa: PLC0415
+
+        limit_blas_threads()
         with np.load(target) as data:
             layers = []
             saves = data["saves"] if "saves" in data else None
@@ -332,7 +335,11 @@ class PersonWatch:
         self.best_score = 0.0
 
     def due(self, now: float) -> bool:
-        return now - self.checked >= self.every * _DUE_JITTER
+        interval = self.every
+        if self.present and now - self.started_at > BEST_SHOT_S:
+            # После окна лучшего снимка держим датчик присутствия реже, экономя CPU на ARM.
+            interval = max(self.every, min(max(self.every * 3.0, 3.0), self.hold / 3.0))
+        return now - self.checked >= interval * _DUE_JITTER
 
     def miss(self) -> None:
         """На очередном кадре нет движения нужного размера: серия попаданий подряд прервалась."""

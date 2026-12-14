@@ -108,9 +108,13 @@ def test_одно_событие_на_окно_после_попаданий_п�
     assert watch.seen(0.9, 2.0) is False
     assert not watch.due(2.5)
     assert watch.seen(0.9, 3.0) is True
-    # Человек уже есть — проверки идут дальше (держат «ещё здесь»), но «началось» второй раз не говорится.
+    # Человек уже есть — в первые 10 с проверки идут каждую секунду, затем раз в 3 с для экономии CPU.
     assert watch.due(10.0)
     assert watch.seen(0.9, 10.0) is False
+    assert watch.seen(0.9, 14.0) is False
+    assert not watch.due(15.5)
+    assert watch.due(17.0)
+    assert watch.seen(0.9, 17.0) is False
     assert watch.end() is True and watch.end() is False
 
 

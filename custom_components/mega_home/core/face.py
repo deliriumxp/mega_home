@@ -31,15 +31,50 @@ MIN_FACE_PX = 28
 
 _cache: dict[str, dict[str, Any]] = {}
 _cache_lock = threading.Lock()
+_blas_limited = False
+
+
+def limit_blas_threads() -> None:
+    """Ограничить потоки OpenBLAS до 1: на мелких матрицах нейросетей многопоточный BLAS тормозит в 1.5–3×."""
+    global _blas_limited
+    if _blas_limited:
+        return
+    _blas_limited = True
+    try:
+        import ctypes  # noqa: PLC0415
+
+        libs: list[str | None] = [None]
+        try:
+            for line in Path("/proc/self/maps").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if "openblas" in line.lower() and ".so" in line:
+                    p = line.split()[-1]
+                    if p not in libs:
+                        libs.append(p)
+        except OSError:
+            pass
+        for path in libs:
+            try:
+                lib = ctypes.CDLL(path)
+            except OSError:
+                continue
+            for sym in ("openblas_set_num_threads", "scipy_openblas_set_num_threads"):
+                fn = getattr(lib, sym, None)
+                if fn is not None:
+                    fn.argtypes = [ctypes.c_int]
+                    fn(1)
+                    return
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def load_graph(np: Any, path: Path) -> dict[str, Any]:
-    """Загрузить ONNX-граф из `.npz` один раз на процесс (в исполнителе)."""
+    """Загрузить ONNX-граф из `.npz` в раскладке NCHW один раз на процесс (в исполнителе)."""
     key = str(path)
     with _cache_lock:
         cached = _cache.get(key)
     if cached is not None:
         return cached
+    limit_blas_threads()
     with np.load(path) as data:
         meta = json.loads(data["meta"].tobytes().decode("utf-8"))
         ops = []
@@ -57,21 +92,28 @@ def load_graph(np: Any, path: Path) -> dict[str, Any]:
                     cout, kh, kw, cin_g = w.shape
                     if item["g"] == 1:
                         if kh == 1 and kw == 1:
-                            item["wt"] = np.ascontiguousarray(w.reshape(cout, cin_g).T)
+                            item["w1"] = np.ascontiguousarray(w.reshape(cout, cin_g))
                         else:
-                            item["wk"] = np.ascontiguousarray(w.transpose(1, 2, 3, 0))
+                            item["w2"] = np.ascontiguousarray(w.transpose(0, 3, 1, 2).reshape(cout, cin_g * kh * kw))
+                            item["k"] = (kh, kw)
                     elif item["g"] == cout and cin_g == 1:
-                        item["dw"] = np.ascontiguousarray(w.transpose(1, 2, 0, 3).reshape(kh, kw, cout))
+                        item["dw"] = np.ascontiguousarray(w.reshape(cout, kh, kw))
                     else:
+                        g = item["g"]
+                        cout_g = cout // g
                         item["gw"] = np.ascontiguousarray(
-                            w.reshape(item["g"], cout // item["g"], kh, kw, cin_g).transpose(2, 3, 0, 4, 1)
+                            w.reshape(g, cout_g, kh, kw, cin_g).transpose(0, 1, 4, 2, 3).reshape(g, cout_g, cin_g * kh * kw)
                         )
+                        item["gk"] = (g, cin_g, kh, kw)
                 elif item["op"] == "fc":
                     item["wt"] = np.ascontiguousarray(w.T)
+                elif item["op"] == "prelu":
+                    item["w"] = np.ascontiguousarray(w.reshape(-1, 1, 1)) if w.size > 1 else w
                 else:
                     item["w"] = w
             if f"b{idx}" in data:
-                item["bias"] = data[f"b{idx}"].astype(np.float32)
+                b = data[f"b{idx}"].astype(np.float32)
+                item["bias"] = b.reshape(-1, 1, 1) if item["op"] == "conv" else b
             ops.append(item)
         # Последний шаг, читающий каждый тензор: сразу после него тензор удаляется из `reg` (экономит ~70 МБ RAM).
         outputs = set(meta["outputs"])
@@ -80,9 +122,9 @@ def load_graph(np: Any, path: Path) -> dict[str, Any]:
             for tid in op_item["in"]:
                 if tid not in outputs:
                     last_use[tid] = step_idx
-        drop_at: list[tuple[int, ...]] = [[] for _ in ops]  # type: ignore[misc]
+        drop_at: list[list[int]] = [[] for _ in ops]
         for tid, step_idx in last_use.items():
-            drop_at[step_idx].append(tid)  # type: ignore[attr-defined]
+            drop_at[step_idx].append(tid)
         for step_idx, op_item in enumerate(ops):
             op_item["drop"] = tuple(drop_at[step_idx])
         graph = {"ops": ops, "outputs": meta["outputs"]}
@@ -91,78 +133,98 @@ def load_graph(np: Any, path: Path) -> dict[str, Any]:
 
 
 def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
-    """Прямой проход NHWC-графа (YuNet / MobileFaceNet) на чистом numpy."""
+    """Прямой проход NCHW-графа (YuNet / MobileFaceNet) на чистом numpy + BLAS SGEMM."""
     reg: dict[int, Any] = {0: x}
     for item in graph["ops"]:
         op = item["op"]
-        inp = reg[item["in"][0]]
+        in0 = item["in"][0]
+        inp = reg[in0]
+        drops = item.get("drop", ())
         if op == "conv":
             s = item["s"]
             pt, pl, pb, pr = item["p"]
-            h, wi, c = inp.shape
+            c, h, wi = inp.shape
             if pt or pb or pl or pr:
-                src = np.zeros((h + pt + pb, wi + pl + pr, c), dtype=np.float32)
-                src[pt : pt + h, pl : pl + wi] = inp
+                src = np.zeros((c, h + pt + pb, wi + pl + pr), dtype=np.float32)
+                src[:, pt : pt + h, pl : pl + wi] = inp
             else:
                 src = inp
-            if "wt" in item:
-                y = (src.reshape(src.shape[0] * src.shape[1], c) @ item["wt"]).reshape(src.shape[0], src.shape[1], -1)
-            elif "wk" in item:
-                wk = item["wk"]
-                kh, kw = wk.shape[:2]
-                oh, ow = (src.shape[0] - kh) // s + 1, (src.shape[1] - kw) // s + 1
-                y = src[0 : oh * s : s, 0 : ow * s : s] @ wk[0, 0]
+            sh, sw = src.shape[1], src.shape[2]
+            if "w1" in item:
+                src_s = src if s == 1 else np.ascontiguousarray(src[:, ::s, ::s])
+                oh, ow = src_s.shape[1], src_s.shape[2]
+                y = (item["w1"] @ src_s.reshape(c, oh * ow)).reshape(-1, oh, ow)
+            elif "w2" in item:
+                kh, kw = item["k"]
+                oh, ow = (sh - kh) // s + 1, (sw - kw) // s + 1
+                col = np.empty((c, kh, kw, oh, ow), dtype=np.float32)
                 for dy in range(kh):
                     for dx in range(kw):
-                        if dy or dx:
-                            y += src[dy : dy + oh * s : s, dx : dx + ow * s : s] @ wk[dy, dx]
+                        col[:, dy, dx] = src[:, dy : dy + oh * s : s, dx : dx + ow * s : s]
+                y = (item["w2"] @ col.reshape(c * kh * kw, oh * ow)).reshape(-1, oh, ow)
             elif "dw" in item:
                 dw = item["dw"]
-                kh, kw = dw.shape[:2]
-                oh, ow = (src.shape[0] - kh) // s + 1, (src.shape[1] - kw) // s + 1
-                y = np.empty((oh, ow, c), dtype=np.float32)
+                kh, kw = dw.shape[1], dw.shape[2]
+                oh, ow = (sh - kh) // s + 1, (sw - kw) // s + 1
+                y = np.empty((c, oh, ow), dtype=np.float32)
                 tmp = np.empty_like(y)
-                np.multiply(src[0 : oh * s : s, 0 : ow * s : s], dw[0, 0], out=y)
+                np.multiply(src[:, 0 : oh * s : s, 0 : ow * s : s], dw[:, 0, 0, None, None], out=y)
                 for dy in range(kh):
                     for dx in range(kw):
                         if dy or dx:
-                            np.multiply(src[dy : dy + oh * s : s, dx : dx + ow * s : s], dw[dy, dx], out=tmp)
+                            np.multiply(src[:, dy : dy + oh * s : s, dx : dx + ow * s : s], dw[:, dy, dx, None, None], out=tmp)
                             y += tmp
             else:
-                gw = item["gw"]
-                kh, kw, g, cin_g, cout_g = gw.shape
-                oh, ow = (src.shape[0] - kh) // s + 1, (src.shape[1] - kw) // s + 1
-                y = np.zeros((oh, ow, g, cout_g), dtype=np.float32)
-                tmp = np.empty_like(y)
+                g, cin_g, kh, kw = item["gk"]
+                oh, ow = (sh - kh) // s + 1, (sw - kw) // s + 1
+                s4 = src.reshape(g, cin_g, sh, sw)
+                col = np.empty((g, cin_g, kh, kw, oh, ow), dtype=np.float32)
                 for dy in range(kh):
                     for dx in range(kw):
-                        sl = src[dy : dy + oh * s : s, dx : dx + ow * s : s].reshape(oh, ow, g, cin_g)
-                        for ic in range(cin_g):
-                            np.multiply(sl[:, :, :, ic : ic + 1], gw[dy, dx, :, ic, :], out=tmp)
-                            y += tmp
-                y = y.reshape(oh, ow, g * cout_g)
+                        col[:, :, dy, dx] = s4[:, :, dy : dy + oh * s : s, dx : dx + ow * s : s]
+                gw = item["gw"]
+                y = (gw @ col.reshape(g, cin_g * kh * kw, oh * ow)).reshape(g * gw.shape[1], oh, ow)
             if "bias" in item:
                 y += item["bias"]
         elif op == "relu":
-            y = np.maximum(inp, 0.0)
+            if in0 in drops:
+                np.maximum(inp, 0.0, out=inp)
+                y = inp
+            else:
+                y = np.maximum(inp, 0.0)
         elif op == "prelu":
             neg = np.minimum(inp, 0.0)
             neg *= item["w"]
-            y = np.maximum(inp, 0.0)
-            y += neg
+            if in0 in drops:
+                np.maximum(inp, 0.0, out=inp)
+                inp += neg
+                y = inp
+            else:
+                y = np.maximum(inp, 0.0)
+                y += neg
         elif op == "sigmoid":
             y = 1.0 / (1.0 + np.exp(-np.clip(inp, -50.0, 50.0)))
         elif op == "maxpool":
-            h, wi, c = inp.shape
             s = item["s"]
-            oh, ow = h // s, wi // s
-            y = inp[: oh * s, : ow * s].reshape(oh, s, ow, s, c).max(axis=(1, 3))
+            oh, ow = inp.shape[1] // s, inp.shape[2] // s
+            if s == 2:
+                a = inp[:, 0 : oh * 2 : 2, 0 : ow * 2 : 2]
+                b = inp[:, 0 : oh * 2 : 2, 1 : ow * 2 : 2]
+                c_ = inp[:, 1 : oh * 2 : 2, 0 : ow * 2 : 2]
+                d = inp[:, 1 : oh * 2 : 2, 1 : ow * 2 : 2]
+                y = np.maximum(np.maximum(a, b), np.maximum(c_, d))
+            else:
+                y = inp[:, : oh * s, : ow * s].reshape(inp.shape[0], oh, s, ow, s).max(axis=(2, 4))
         elif op == "upsample2":
-            y = np.repeat(np.repeat(inp, 2, axis=0), 2, axis=1)
+            y = np.repeat(np.repeat(inp, 2, axis=1), 2, axis=2)
         elif op == "add":
-            y = inp + reg[item["in"][1]]
+            if in0 in drops:
+                inp += reg[item["in"][1]]
+                y = inp
+            else:
+                y = inp + reg[item["in"][1]]
         elif op == "flatten":
-            y = inp.transpose(2, 0, 1).reshape(-1)
+            y = inp.reshape(-1)
         elif op == "fc":
             y = inp @ item["wt"]
             if "bias" in item:
@@ -170,8 +232,9 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
         else:
             raise ValueError(f"неизвестная операция {op}")
         reg[item["out"]] = y
-        for tid in item.get("drop", ()):
-            reg.pop(tid, None)
+        for tid in drops:
+            if tid != item["out"]:
+                reg.pop(tid, None)
     return [reg[o] for o in graph["outputs"]]
 
 
@@ -190,15 +253,15 @@ def detect(np: Any, det_model: dict[str, Any], img_rgb: Any, score_thr: float = 
     w, h = max(int(round(orig_w * scale)), 1), max(int(round(orig_h * scale)), 1)
     small = img_rgb.resize((w, h), Image.Resampling.BILINEAR) if scale < 1.0 else img_rgb
     pw, ph = (w + 31) // 32 * 32, (h + 31) // 32 * 32
-    arr = np.zeros((ph, pw, 3), dtype=np.float32)
-    arr[:h, :w] = np.asarray(small, dtype=np.float32)[:, :, ::-1]
+    arr = np.zeros((3, ph, pw), dtype=np.float32)
+    arr[:, :h, :w] = np.asarray(small, dtype=np.float32)[:, :, ::-1].transpose(2, 0, 1)
     outs = run_graph(np, det_model, arr)
     found = []
     for idx, stride in enumerate((8, 16, 32)):
-        cls = outs[idx].reshape(-1)
-        obj = outs[idx + 3].reshape(-1)
-        bbox = outs[idx + 6].reshape(-1, 4)
-        kps = outs[idx + 9].reshape(-1, 10)
+        cls = outs[idx].transpose(1, 2, 0).reshape(-1)
+        obj = outs[idx + 3].transpose(1, 2, 0).reshape(-1)
+        bbox = outs[idx + 6].transpose(1, 2, 0).reshape(-1, 4)
+        kps = outs[idx + 9].transpose(1, 2, 0).reshape(-1, 10)
         scores = np.sqrt(np.clip(cls, 0.0, 1.0) * np.clip(obj, 0.0, 1.0))
         cols = pw // stride
         for k in np.where(scores >= score_thr)[0]:
@@ -236,7 +299,7 @@ def align(np: Any, img_rgb: Any, pts: Any) -> Any:
 
 def embed(np: Any, rec_model: dict[str, Any], aligned_rgb: Any) -> Any:
     """Нормированный 512-мерный вектор выровненного лица 112×112 RGB."""
-    arr = (np.asarray(aligned_rgb, dtype=np.float32) - 127.5) * (1.0 / 127.5)
+    arr = np.ascontiguousarray(((np.asarray(aligned_rgb, dtype=np.float32) - 127.5) * (1.0 / 127.5)).transpose(2, 0, 1))
     vec = run_graph(np, rec_model, arr)[0].reshape(-1)
     norm = float(np.linalg.norm(vec))
     return vec / norm if norm > 1e-8 else vec
@@ -251,14 +314,28 @@ def _open_rgb(raw: bytes) -> Any:
     return rgb
 
 
-def _crop_region(img_rgb: Any, box: tuple[float, float, float, float] | None, scale_from: tuple[int, int] | None) -> Any:
+def _crop_region(
+    img_rgb: Any,
+    box: tuple[float, float, float, float] | None,
+    scale_from: tuple[int, int] | None,
+    head_only: bool = False,
+) -> Any:
     if box is None or scale_from is None:
         return img_rgb
     w, h = img_rgb.size
     x0, y0 = box[0] * w / scale_from[0], box[1] * h / scale_from[1]
     x1, y1 = box[2] * w / scale_from[0], box[3] * h / scale_from[1]
+    bw, bh = x1 - x0, y1 - y0
+    if head_only and bh > bw * 1.15:
+        # Верхняя часть вертикальной рамки человека: голова крупнее на входе YuNet и в 2–3× меньше пикселей.
+        side = min(max(bw * 1.6, bh * 0.65), w, h)
+        if side < 160:
+            side = min(max(side, 220.0), w, h)
+        left = int(min(max((x0 + x1 - side) / 2, 0), w - side))
+        top = int(min(max(y0 - side * 0.12, 0), h - side))
+        return img_rgb.crop((left, top, int(left + side), int(top + side)))
     # Запас ×1,4 вокруг области движения, чтобы голова и лицо точно вошли в вырез.
-    side = min(max(x1 - x0, y1 - y0) * 1.4, w, h)
+    side = min(max(bw, bh) * 1.4, w, h)
     if side < 160:
         side = min(max(side, 240.0), w, h)
     left = int(min(max((x0 + x1 - side) / 2, 0), w - side))
@@ -392,19 +469,22 @@ def recognize_jpeg(
     threshold: float = 0.35,
     box: tuple[float, float, float, float] | None = None,
     scale_from: tuple[int, int] | None = None,
+    head_only: bool = False,
 ) -> dict[str, Any]:
     """Найти лицо на кадре камеры и сравнить с эталонами дома (в исполнителе)."""
     began = time.thread_time()
     if not DET_MODEL.is_file() or not REC_MODEL.is_file():
         return {"match": None, "face": None, "detMs": 0.0, "recMs": 0.0, "spent": 0.0}
     try:
-        rgb = _crop_region(_open_rgb(raw), box, scale_from)
+        rgb = _crop_region(_open_rgb(raw), box, scale_from, head_only=head_only)
     except (OSError, ValueError):
         return {"match": None, "face": None, "detMs": 0.0, "recMs": 0.0, "spent": time.thread_time() - began}
     det = load_graph(np, DET_MODEL)
     rec = load_graph(np, REC_MODEL)
     t0 = time.perf_counter()
-    faces = detect(np, det, rgb, score_thr=0.6, max_w=320)
+    # В вырезе головы/человека лицо крупное: 192 px (головы) / 256 px (тела) в 2.8–6× быстрее 480 px на ARM.
+    det_w = 192 if (box is not None and head_only) else (256 if box is not None else 320)
+    faces = detect(np, det, rgb, score_thr=0.6, max_w=det_w)
     det_ms = (time.perf_counter() - t0) * 1000
     if not faces:
         return {"match": None, "face": None, "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began}

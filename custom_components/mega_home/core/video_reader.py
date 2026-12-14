@@ -123,7 +123,8 @@ def _cascade_branches(
     extra: list[str] = []
     maps: list[tuple[str, list[str]]] = []
     if spec.detect_fps is not None:
-        small = f"fps={spec.detect_fps:g},format=gray,scale={WIDTH}:{HEIGHT}:flags=area,gblur=sigma=1:steps=1"
+        # `fps={detect_fps}` стоит до `split` (в `reader_command`), здесь только яркость, быстрый рескейл и boxblur.
+        small = f"extractplanes=y,scale={WIDTH}:{HEIGHT}:flags=fast_bilinear,boxblur=1:1"
         nodes.append(("det", f"{small}[det]"))
         maps.append(("[det]", ["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]))
     has_big = spec.detect_fps is not None and spec.person_width is not None and fds.person is not None
@@ -139,14 +140,14 @@ def _cascade_branches(
         )
         if spec.share_latest and has_pv:
             assert spec.preview_dir is not None
-            nodes.append(("hi", f"fps={big_fps:g},scale={spec.person_width}:-2:flags=area,split=2[big][pv_in]"))
+            nodes.append(("hi", f"fps={big_fps:g},scale={spec.person_width}:-2:flags=fast_bilinear,split=2[big][pv_in]"))
             pv_rate = f"fps={PREVIEW_FPS:g}," if big_fps > PREVIEW_FPS else ""
-            extra.append(f"[pv_in]{pv_rate}scale=-2:{tune.height},format=yuv420p[pv]")
+            extra.append(f"[pv_in]{pv_rate}scale=-2:{tune.height}:flags=fast_bilinear,format=yuv420p[pv]")
             maps.append(("[big]", big_out))
             maps.append(("[pv]", preview_output_args(tune, spec.preview_dir.parent)))
             has_pv = False
         else:
-            nodes.append(("big", f"fps={big_fps:g},scale={spec.person_width}:-2:flags=area[big]"))
+            nodes.append(("big", f"fps={big_fps:g},scale={spec.person_width}:-2:flags=fast_bilinear[big]"))
             maps.append(("[big]", big_out))
     lf_out = ([] if full else ["-fps_mode", "passthrough"]) + [
         "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5", f"pipe:{fds.latest}",
@@ -154,17 +155,17 @@ def _cascade_branches(
     if has_lf and has_pv:
         assert spec.preview_dir is not None
         rate = f"fps={LATEST_FPS:g}," if full else ""
-        nodes.append(("hi", f"{rate}scale={LATEST_WIDTH}:-2,split=2[lf][pv_in]"))
-        extra.append(f"[pv_in]scale=-2:{tune.height},format=yuv420p[pv]")
+        nodes.append(("hi", f"{rate}scale={LATEST_WIDTH}:-2:flags=fast_bilinear,split=2[lf][pv_in]"))
+        extra.append(f"[pv_in]scale=-2:{tune.height}:flags=fast_bilinear,format=yuv420p[pv]")
         maps += [("[lf]", lf_out), ("[pv]", preview_output_args(tune, spec.preview_dir.parent))]
     elif has_lf:
         rate = f"fps={LATEST_FPS:g}," if full else ""
-        nodes.append(("lf", f"{rate}scale={LATEST_WIDTH}:-2[lf]"))
+        nodes.append(("lf", f"{rate}scale={LATEST_WIDTH}:-2:flags=fast_bilinear[lf]"))
         maps.append(("[lf]", lf_out))
     elif has_pv:
         assert spec.preview_dir is not None
         rate = f"fps={PREVIEW_FPS:g}," if full else ""
-        nodes.append(("pv", f"{rate}scale=-2:{tune.height},format=yuv420p[pv]"))
+        nodes.append(("pv", f"{rate}scale=-2:{tune.height}:flags=fast_bilinear,format=yuv420p[pv]"))
         maps.append(("[pv]", preview_output_args(tune, spec.preview_dir.parent)))
     return nodes, extra, maps
 
@@ -174,8 +175,8 @@ def reader_command(binary: str, nice: str, spec: ReaderSpec, tune: PreviewTune, 
     full = spec.detect_fps is not None
     argv = [*([nice, "-n", "10"] if nice else []), binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-rtsp_transport", "tcp"]
     if full:
-        # Деблокинг движению не нужен (−15…25 % процессора), декодер в один поток (`motion.py`, замер 2026-10-23).
-        argv += ["-threads", "1", "-skip_loop_filter", "all", "-flags2", "+fast"]
+        # Деблокинг и неопорные кадры движению не нужны, декодер в один поток.
+        argv += ["-threads", "1", "-skip_loop_filter", "all", "-skip_frame", "noref", "-flags2", "+fast"]
     elif decode:
         argv += ["-skip_frame", "nokey"]
     argv += [*spec.input, "-i", f"rtsp://127.0.0.1:{RTSP_PORT}/{spec.stream}"]
@@ -192,11 +193,12 @@ def reader_command(binary: str, nice: str, spec: ReaderSpec, tune: PreviewTune, 
     nodes, extra, maps = _cascade_branches(spec, tune, fds, full)
     if not maps:
         return argv
+    pre = f"fps={spec.detect_fps:g}," if spec.detect_fps is not None else ""
     if len(nodes) == 1:
-        graph = [f"[0:v]{nodes[0][1]}", *extra]
+        graph = [f"[0:v]{pre}{nodes[0][1]}", *extra]
     else:
         labels = "".join(f"[{name}_in]" for name, _body in nodes)
-        graph = [f"[0:v]split={len(nodes)}{labels}", *(f"[{name}_in]{body}" for name, body in nodes), *extra]
+        graph = [f"[0:v]{pre}split={len(nodes)}{labels}", *(f"[{name}_in]{body}" for name, body in nodes), *extra]
     argv += ["-filter_complex", ";".join(graph)]
     for label, output in maps:
         argv += ["-map", label, *output]

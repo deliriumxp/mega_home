@@ -606,6 +606,10 @@ def test_размер_ядра_не_растёт_прикладной_логик
     вырезание миниатюры из `PIL.Image`, освобождение отработавших тензоров и лишних весов в `face.py`, семафор
     `face_sem`, обновление рамки человека в `motion.py`, сброс текстового датчика на `face: stop` и защита
     разбора векторов в `video_spec.py`. Замер — 14 171; планка — замер плюс 40.
+    ⚠ 14 211 → 14 293 (0.6.92), п. 2 закрытого списка — оптимизация видео и детекции на ARM (Этап 1):
+    `fps` до `split`, `extractplanes=y`/`fast_bilinear`/`boxblur`/`-skip_frame noref` и `ultrafast` превью;
+    перевод `face.py` на NCHW + BLAS SGEMM (`im2col`, `gw3x3`, `maxpool`, in-place `relu`/`prelu`), кроп головы
+    192 px, `limit_blas_threads()` и разрежение `PersonWatch.due()` после подтверждения. Замер — 14 253; планка — +40.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 14211
+    assert total <= 14293

@@ -167,12 +167,13 @@ class CameraPipeline:
                 raw = await self._face_frame()
                 if not raw:
                     continue
-                # На 3-й попытке проверяем весь кадр на случай, если рамка движения не захватила голову.
+                # Попытка 1: верхняя часть бокса (голова, 192px); 2: полный бокс; 3: весь кадр.
                 box = None if attempt == 2 else next((lp.last_person_box for lp in self._loops.values() if lp.last_person_box), None)
+                head_only = attempt == 0
                 try:
                     async with self.rec.face_sem:
                         res = await self.rec.env.run(
-                            face.recognize_jpeg, np, raw, profiles, threshold, box, (motion.WIDTH, motion.HEIGHT),
+                            face.recognize_jpeg, np, raw, profiles, threshold, box, (motion.WIDTH, motion.HEIGHT), head_only,
                         )
                 except asyncio.CancelledError:
                     raise
