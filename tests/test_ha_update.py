@@ -373,3 +373,39 @@ def test_отказ_службы_не_роняет_дом_и_пишется_в_�
     ha_update.async_watch_update_entity(hass, _disk(tmp_path))
     hass.run()
     assert "Не удалось скрыть ложное обновление" in caplog.text
+
+
+def test_при_перезапуске_вызывается_on_restart_для_локальных_потоков(tmp_path: Path) -> None:
+    package = _package(tmp_path, "0.4.9")
+    notified: list[str] = []
+    answer = asyncio.run(
+        ha_update.async_self_update(
+            _Hass(),
+            _Client("0.5.0", _new("0.5.0")),
+            "0.5.0",
+            package,
+            on_restart=lambda: notified.append("updating"),
+        )
+    )
+    assert answer["restarting"] is True
+    assert notified == ["updating"]
+
+
+def test_без_перезапуска_on_restart_не_вызывается(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ha_update, "INTEGRATION_VERSION", "0.5.0")
+    package = _package(tmp_path, "0.5.0")
+    (package / "__init__.py").write_text("new", "utf-8")
+    (package / "core").mkdir()
+    (package / "core" / "new.py").write_text("new", "utf-8")
+    notified: list[str] = []
+    answer = asyncio.run(
+        ha_update.async_self_update(
+            _Hass(),
+            _Client("0.5.0", _new("0.5.0")),
+            "0.5.0",
+            package,
+            on_restart=lambda: notified.append("updating"),
+        )
+    )
+    assert answer["restarting"] is False
+    assert notified == []

@@ -262,7 +262,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: MegaHomeConfigEntry) -> 
     coordinator.routes = sorted(getattr(view, "url", "") for view in HTTP_VIEWS)
     # Обновление по кнопке менеджера (`ha_update.py`): ядро зовёт его операцией
     # `self-update`; файлы качает тот же клиент менеджера, что и бандл.
-    coordinator.self_update = partial(async_self_update, hass, coordinator.client)
+    def _notify_updating() -> None:
+        payload = {
+            "reason": "Обновляем систему дома — обычно это занимает 1–2 минуты, приложение подключится само",
+            "outage": "home-updating",
+        }
+        for stream in list(coordinator.streams):
+            stream.notify("offline", payload)
+            # Отписываемся от датчиков до перезапуска HA, чтобы за 2 с паузы экран не мигнул обратно.
+            stream.stop()
+
+    coordinator.self_update = partial(async_self_update, hass, coordinator.client, on_restart=_notify_updating)
     entry.async_on_unload(async_watch_update_entity(hass))
     # Службы хоста по кнопке менеджера (операция `host-unit`): systemd по D-Bus,
     # без HA — `host_system.py`.

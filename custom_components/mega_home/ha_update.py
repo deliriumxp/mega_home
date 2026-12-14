@@ -84,6 +84,7 @@ async def async_self_update(
     client: ManagerClient,
     wanted: str | None = None,
     package_dir: Path = PACKAGE_DIR,
+    on_restart: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Поставить то, что раздаёт менеджер, и перезапустить HA, если есть что загрузить.
 
@@ -98,11 +99,15 @@ async def async_self_update(
     if _LOCK.locked():
         raise OpError("Обновление Mega Home уже идёт", HTTPStatus.CONFLICT)
     async with _LOCK:
-        return await _self_update(hass, client, wanted, package_dir)
+        return await _self_update(hass, client, wanted, package_dir, on_restart)
 
 
 async def _self_update(
-    hass: HomeAssistant, client: ManagerClient, wanted: str | None, package_dir: Path
+    hass: HomeAssistant,
+    client: ManagerClient,
+    wanted: str | None,
+    package_dir: Path,
+    on_restart: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     installed = await hass.async_add_executor_job(_manifest_version, package_dir)
     try:
@@ -149,6 +154,11 @@ async def _self_update(
 
     restarting = installing or bool(on_disk and on_disk != INTEGRATION_VERSION)
     if restarting:
+        if on_restart is not None:
+            try:
+                on_restart()
+            except Exception as err:  # noqa: BLE001 - ошибка оповещения не отменяет перезапуск
+                LOGGER.debug("Не удалось оповестить потоки об обновлении дома: %s", err)
         hass.async_create_background_task(_restart_later(hass), "mega_home self-update restart")
     return {
         "loaded": INTEGRATION_VERSION,

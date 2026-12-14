@@ -141,6 +141,10 @@ class StateStream:
         self._subscribe_entities()
         self._put("config", {"configVersion": self.coordinator.version})
 
+    def notify(self, name: str, payload: Any) -> None:
+        """Отправить служебное событие клиенту потока (например, плановое обновление дома)."""
+        self._put(name, payload)
+
     def _put(self, name: str, payload: Any) -> None:
         if self._ended:
             return
