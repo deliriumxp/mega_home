@@ -6,22 +6,29 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, unquote
 
 from . import reduce as reduce_mod
+from . import services
 from .host import Host, PeriodicSave
+from .ops_base import OpError
 
 STORE_KEY = "mega_home_reduce_cache"
 RETENTION_MS = 7 * 86_400_000
 CLOSED_MARGIN_MS = 60_000
 MAX_KEYS = 256
-MAX_SLOTS_PER_KEY = 700
+MAX_SLOTS_PER_KEY = 800
+
+_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}|\d{10,})$")
+_SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "x-api-key"})
 
 SlotData = dict[str, list[Any]] | None
 FetchOne = Callable[[dict[str, Any], reduce_mod.Plan], Awaitable[dict[str, Any]]]
@@ -29,13 +36,53 @@ FetchOne = Callable[[dict[str, Any], reduce_mod.Plan], Awaitable[dict[str, Any]]
 
 def _host_key(payload: dict[str, Any]) -> str:
     host = str(payload.get("host") or "").strip().lower()
+    if services.entry(host) is not None:
+        return f"svc:{host}"
     port = payload.get("port")
     return f"{host}:{port if port is not None else ''}"
 
 
-def _namespace(host_key: str, key: str, plan: reduce_mod.Plan) -> str:
+def _auth_sig(payload: dict[str, Any]) -> str:
+    auth = payload.get("auth") if isinstance(payload.get("auth"), dict) else None
+    headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
+    sec = sorted((str(k).lower(), str(v)) for k, v in headers.items() if str(k).lower() in _SENSITIVE_HEADERS)
+    if not auth and not sec:
+        return ""
+    raw = json.dumps([auth, sec], sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()[:16]
+
+
+def _path_scope(path: str, key: str) -> list[Any]:
+    head, _, query = path.split("#", 1)[0].partition("?")
+    prefix_parts: list[str] = []
+    for raw_seg in head.split("/"):
+        seg = unquote(raw_seg)
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            prefix_parts = prefix_parts[:-1]
+            continue
+        if "{from}" in seg or "{to}" in seg or _TS_RE.match(seg):
+            break
+        prefix_parts.append(seg)
+    flags: list[list[str]] = []
+    for qk, qv in sorted(parse_qsl(query, keep_blank_values=True)):
+        if "{from}" in qv or "{to}" in qv or _TS_RE.match(qv):
+            continue
+        if key and key in qv.split(","):
+            continue
+        flags.append([qk, qv])
+    return ["/" + "/".join(prefix_parts), flags]
+
+
+def _namespace(payload: dict[str, Any], key: str, plan: reduce_mod.Plan, bundle: bool) -> str:
+    path_src = plan.cache.path if (plan.cache and plan.cache.path) else str(payload.get("path") or "/")
     sig = [
-        host_key,
+        _host_key(payload),
+        bool(bundle),
+        payload.get("tls") is True,
+        _auth_sig(payload),
+        _path_scope(path_src, key),
         key,
         plan.step,
         list(plan.rows),
@@ -50,7 +97,10 @@ def _namespace(host_key: str, key: str, plan: reduce_mod.Plan) -> str:
 
 def _format_time(ms: int, fmt: str) -> str:
     if fmt == "iso":
-        iso = datetime.fromtimestamp(ms / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        try:
+            iso = datetime.fromtimestamp(ms / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        except (OverflowError, OSError, ValueError) as err:
+            raise OpError("reduce: метка времени вне допустимого диапазона", 400) from err
         return quote(iso, safe="")
     if fmt == "s":
         return str(ms // 1000)
@@ -144,7 +194,17 @@ class ReduceCache:
     def __init__(self, env: Host) -> None:
         self._store = env.store(STORE_KEY)
         self._entries: dict[str, dict[str, Any]] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
         self._save = PeriodicSave(self._store, self._dump)
+
+    def _lock_for(self, ns: str) -> asyncio.Lock:
+        lock = self._locks.get(ns)
+        if lock is None:
+            if len(self._locks) >= MAX_KEYS:
+                for key in [k for k, lk in self._locks.items() if not lk.locked()]:
+                    del self._locks[key]
+            lock = self._locks[ns] = asyncio.Lock()
+        return lock
 
     async def async_load(self, now_ms: int | None = None) -> None:
         cutoff = (now_ms if now_ms is not None else int(time.time() * 1000)) - RETENTION_MS
@@ -210,11 +270,10 @@ class ReduceCache:
             wrote = True
         if not wrote:
             return
+        slots = {k: v for k, v in slots.items() if k >= cutoff}
         if len(slots) > MAX_SLOTS_PER_KEY:
             keep = sorted(slots.keys())[-MAX_SLOTS_PER_KEY:]
             slots = {k: slots[k] for k in keep}
-        else:
-            slots = {k: v for k, v in slots.items() if k >= cutoff}
         self._entries[ns] = {"at": now_ms, "slots": slots}
         self._trim()
         self._save.touch()
@@ -225,82 +284,103 @@ class ReduceCache:
         plan: reduce_mod.Plan,
         fetch_one: FetchOne,
         now_ms: int | None = None,
+        *,
+        bundle: bool = False,
     ) -> dict[str, Any]:
         cache = plan.cache
         if cache is None:
             return await fetch_one(raw_payload, plan)
         now = now_ms if now_ms is not None else int(time.time() * 1000)
-        host_key = _host_key(raw_payload)
         if cache.key is not None:
-            return await self._serve_single(raw_payload, plan, host_key, cache, fetch_one, now)
-        return await self._serve_multi(raw_payload, plan, host_key, cache, fetch_one, now)
+            return await self._serve_single(raw_payload, plan, cache, fetch_one, now, bundle)
+        return await self._serve_multi(raw_payload, plan, cache, fetch_one, now, bundle)
 
     async def _serve_single(
         self,
         raw_payload: dict[str, Any],
         plan: reduce_mod.Plan,
-        host_key: str,
         cache: reduce_mod.CacheSpec,
         fetch_one: FetchOne,
         now: int,
+        bundle: bool,
     ) -> dict[str, Any]:
-        ns = _namespace(host_key, cache.key or "", plan)
+        ns = _namespace(raw_payload, cache.key or "", plan, bundle)
+        # Быстрая проверка без блокировки: при полном попадании не сериализуем параллельные чтения.
+        hit = self._read_single(ns, plan, now)
+        if hit is not None:
+            return hit
+        async with self._lock_for(ns):
+            hit = self._read_single(ns, plan, now)
+            if hit is not None:
+                return hit
+            entry = self._entries.get(ns)
+            cached_map: dict[int, SlotData] = entry["slots"] if entry else {}
+            closed_before = now - CLOSED_MARGIN_MS
+            merged: list[SlotData] = [None] * plan.count
+            missing: list[int] = []
+            for idx in range(plan.count):
+                b0 = plan.start + idx * plan.step
+                b1 = min(b0 + plan.step, plan.end)
+                if _is_closed(b0, b1, plan.step, closed_before) and b0 in cached_map:
+                    merged[idx] = cached_map[b0]
+                else:
+                    missing.append(idx)
+            spans = _missing_spans(plan, missing, cache.chunk_ms)
+            if not cache.path or (len(spans) == 1 and spans[0] == (plan.start, plan.end)):
+                ans = await fetch_one(raw_payload, reduce_mod.sub_plan(plan, plan.start, plan.end))
+                if ans.get("status", 500) < 400 and isinstance(ans.get("reduced"), dict):
+                    self._store_slots(ns, plan, ans["reduced"], now)
+                return ans
+            total_rows = 0
+            total_skipped = 0
+            headers: dict[str, str] = {}
+            for s0, s1 in spans:
+                sub = reduce_mod.sub_plan(plan, s0, s1)
+                sub_path = cache.path.replace("{from}", _format_time(s0, plan.time_format)).replace(
+                    "{to}", _format_time(s1, plan.time_format)
+                )
+                ans = await fetch_one({**raw_payload, "path": sub_path}, sub)
+                if ans.get("status", 500) >= 400 or not isinstance(ans.get("reduced"), dict):
+                    return ans
+                reduced = ans["reduced"]
+                headers = ans.get("headers") or headers
+                total_rows += int(reduced.get("rows") or 0)
+                total_skipped += int(reduced.get("skipped") or 0)
+                self._store_slots(ns, sub, reduced, now)
+                offset = (s0 - plan.start) // plan.step
+                for sub_idx in range(sub.count):
+                    if 0 <= offset + sub_idx < plan.count:
+                        merged[offset + sub_idx] = _extract_slot(reduced, sub, sub_idx)
+            return {
+                "status": 200,
+                "headers": headers,
+                "reduced": _assemble(plan, merged, rows=total_rows, skipped=total_skipped),
+            }
+
+    def _read_single(self, ns: str, plan: reduce_mod.Plan, now: int) -> dict[str, Any] | None:
         entry = self._entries.get(ns)
-        cached_map: dict[int, SlotData] = entry["slots"] if entry else {}
+        if not entry:
+            return None
+        cached_map: dict[int, SlotData] = entry["slots"]
         closed_before = now - CLOSED_MARGIN_MS
         merged: list[SlotData] = [None] * plan.count
-        missing: list[int] = []
         for idx in range(plan.count):
             b0 = plan.start + idx * plan.step
             b1 = min(b0 + plan.step, plan.end)
-            if _is_closed(b0, b1, plan.step, closed_before) and b0 in cached_map:
-                merged[idx] = cached_map[b0]
-            else:
-                missing.append(idx)
-        if not missing:
-            if entry is not None:
-                entry["at"] = now
-            return {"status": 200, "headers": {}, "reduced": _assemble(plan, merged)}
-        spans = _missing_spans(plan, missing, cache.chunk_ms)
-        if not cache.path or (len(spans) == 1 and spans[0] == (plan.start, plan.end)):
-            ans = await fetch_one(raw_payload, reduce_mod.sub_plan(plan, plan.start, plan.end))
-            if ans.get("status", 500) < 400 and isinstance(ans.get("reduced"), dict):
-                self._store_slots(ns, plan, ans["reduced"], now)
-            return ans
-        total_rows = 0
-        total_skipped = 0
-        headers: dict[str, str] = {}
-        for s0, s1 in spans:
-            sub = reduce_mod.sub_plan(plan, s0, s1)
-            sub_path = cache.path.replace("{from}", _format_time(s0, plan.time_format)).replace(
-                "{to}", _format_time(s1, plan.time_format)
-            )
-            ans = await fetch_one({**raw_payload, "path": sub_path}, sub)
-            if ans.get("status", 500) >= 400 or not isinstance(ans.get("reduced"), dict):
-                return ans
-            reduced = ans["reduced"]
-            headers = ans.get("headers") or headers
-            total_rows += int(reduced.get("rows") or 0)
-            total_skipped += int(reduced.get("skipped") or 0)
-            self._store_slots(ns, sub, reduced, now)
-            offset = (s0 - plan.start) // plan.step
-            for sub_idx in range(sub.count):
-                if 0 <= offset + sub_idx < plan.count:
-                    merged[offset + sub_idx] = _extract_slot(reduced, sub, sub_idx)
-        return {
-            "status": 200,
-            "headers": headers,
-            "reduced": _assemble(plan, merged, rows=total_rows, skipped=total_skipped),
-        }
+            if not (_is_closed(b0, b1, plan.step, closed_before) and b0 in cached_map):
+                return None
+            merged[idx] = cached_map[b0]
+        entry["at"] = now
+        return {"status": 200, "headers": {}, "reduced": _assemble(plan, merged)}
 
     async def _serve_multi(
         self,
         raw_payload: dict[str, Any],
         plan: reduce_mod.Plan,
-        host_key: str,
         cache: reduce_mod.CacheSpec,
         fetch_one: FetchOne,
         now: int,
+        bundle: bool,
     ) -> dict[str, Any]:
         closed_before = now - CLOSED_MARGIN_MS
         all_closed = all(
@@ -311,7 +391,7 @@ class ReduceCache:
             merged: list[SlotData] = [{} for _ in range(plan.count)]
             hit = True
             for key_name in cache.keys:
-                entry = self._entries.get(_namespace(host_key, key_name, plan))
+                entry = self._entries.get(_namespace(raw_payload, key_name, plan, bundle))
                 if not entry:
                     hit = False
                     break
@@ -333,6 +413,6 @@ class ReduceCache:
         ans = await fetch_one(raw_payload, plan)
         if ans.get("status", 500) < 400 and isinstance(ans.get("reduced"), dict):
             for key_name in cache.keys:
-                ns = _namespace(host_key, key_name, plan)
+                ns = _namespace(raw_payload, key_name, plan, bundle)
                 self._store_slots(ns, plan, ans["reduced"], now, only_group=key_name)
         return ans

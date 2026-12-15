@@ -134,11 +134,11 @@ def parse(spec: Any) -> Plan:
         step=step,
         count=count,
         series=tuple(_series(name, item) for name, item in raw_series.items()),
-        cache=_cache(spec.get("cache"), step),
+        cache=_cache(spec.get("cache"), step, bool(group)),
     )
 
 
-def _cache(raw: Any, step: int) -> CacheSpec | None:
+def _cache(raw: Any, step: int, has_group: bool) -> CacheSpec | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -160,6 +160,10 @@ def _cache(raw: Any, step: int) -> CacheSpec | None:
         keys = tuple(seen)
     if key is None and not keys:
         raise OpError("reduce.cache: нужен key или keys")
+    if key is not None and keys:
+        raise OpError("reduce.cache: укажите либо key, либо keys")
+    if keys and not has_group:
+        raise OpError("reduce.cache.keys требует reduce.groupBy")
     path = raw.get("path")
     if path is not None:
         if not isinstance(path, str) or not path.startswith("/") or "{from}" not in path or "{to}" not in path:

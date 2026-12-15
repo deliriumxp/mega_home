@@ -352,3 +352,72 @@ def test_в_кэше_нет_предметных_слов() -> None:
     text = Path(ReduceCache.__module__.replace(".", "/") + ".py")
     src = (Path(__file__).resolve().parent.parent / "custom_components" / text).read_text("utf-8").lower()
     assert [w for w in ("climate", "hvac", "temperature", "thermostat", "heating", "cooling") if w in src] == []
+
+
+def test_изоляция_bundle_auth_и_пути_в_кэше(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        host = PlainHost(tmp_path)
+        cache = ReduceCache(host)
+        calls = 0
+
+        async def fetch(_payload: dict[str, Any], sub: reduce_mod.Plan) -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            return _rows_answer([{"g": "a", "at": sub.start, "v": calls, "s": "on"}], sub)
+
+        plan = _plan(T0, T0 + STEP, cache={"key": "a", "path": "/api/history/period/{from}?filter_entity_id=a&end_time={to}"})
+        req_mgr = {"kind": "http", "host": "src", "path": "/api/history/period/x?filter_entity_id=a&end_time=y"}
+        a1 = await cache.serve(req_mgr, plan, fetch, now_ms=NOW, bundle=False)
+        # Запрос бандла не получает запись, положенную менеджером.
+        a2 = await cache.serve(req_mgr, plan, fetch, now_ms=NOW, bundle=True)
+        # Запрос с другой учёткой не получает чужую запись.
+        a3 = await cache.serve({**req_mgr, "auth": {"type": "basic", "user": "u", "pass": "p"}}, plan, fetch, now_ms=NOW, bundle=True)
+        # Изменение флага запроса в path даёт отдельный ключ кэша.
+        plan_flag = _plan(
+            T0, T0 + STEP, cache={"key": "a", "path": "/api/history/period/{from}?filter_entity_id=a&end_time={to}&minimal=1"}
+        )
+        a4 = await cache.serve(req_mgr, plan_flag, fetch, now_ms=NOW, bundle=True)
+        assert calls == 4
+        assert [a["reduced"]["groups"]["a"]["x"][0] for a in (a1, a2, a3, a4)] == [1, 2, 3, 4]
+        await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_валидация_cache_и_дедупликация_параллельных_запросов(tmp_path: Path) -> None:
+    with pytest.raises(OpError):
+        _plan(T0, T0 + STEP, cache={"key": "a", "keys": ["a"]})
+    with pytest.raises(OpError):
+        _plan(T0, T0 + STEP, group=None, cache={"keys": ["a"]})
+
+    async def scenario() -> None:
+        host = PlainHost(tmp_path)
+        cache = ReduceCache(host)
+        gate = asyncio.Event()
+        calls = 0
+
+        async def slow_fetch(_payload: dict[str, Any], sub: reduce_mod.Plan) -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            await gate.wait()
+            return _rows_answer([{"g": "a", "at": sub.start, "v": 21, "s": "on"}], sub)
+
+        req = {"kind": "http", "host": "src", "path": "/h"}
+        plan = _plan(T0, T0 + STEP, cache={"key": "a", "path": "/h?f={from}&t={to}"})
+        t1 = asyncio.create_task(cache.serve(req, plan, slow_fetch, now_ms=NOW))
+        t2 = asyncio.create_task(cache.serve(req, plan, slow_fetch, now_ms=NOW))
+        await asyncio.sleep(0.02)
+        gate.set()
+        r1, r2 = await asyncio.gather(t1, t2)
+        assert calls == 1
+        assert r1["reduced"]["groups"]["a"]["x"] == [21]
+        assert r2["reduced"]["groups"]["a"]["x"] == [21]
+
+        # Запредельная метка времени в формате iso даёт 400 (OpError), а не 500.
+        bad_plan = _plan(10**18, 10**18 + 2 * STEP, fmt="iso", cache={"key": "z", "path": "/h/{from}/{to}", "chunkMs": STEP})
+        with pytest.raises(OpError) as err:
+            await cache.serve(req, bad_plan, slow_fetch, now_ms=NOW)
+        assert err.value.status == 400
+        await host.close()
+
+    asyncio.run(scenario())

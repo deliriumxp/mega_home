@@ -72,10 +72,13 @@ async def perform(payload: dict[str, Any], bundle: bool = False, cache: Any = No
         await _wait_stream(wait_stream)
     if kind == "http":
         if plan is not None and plan.cache is not None and cache is not None and str(payload.get("method") or "GET").upper() == "GET":
+            if plan.cache.path is not None:
+                with_service({**raw_payload, "path": plan.cache.path}, bundle)
             return await cache.serve(
                 raw_payload,
                 plan,
                 lambda sub_raw, sub_plan: _http(with_service(sub_raw, bundle), sub_plan),
+                bundle=bundle,
             )
         return await _http(payload, plan)
     # Виды ниже живут в своих модулях, и те берут общее отсюда — импорт при вызове, а не при загрузке.
