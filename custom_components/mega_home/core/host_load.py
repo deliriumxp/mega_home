@@ -35,6 +35,7 @@ from aiohttp import web
 
 from . import services
 from .host import Host
+from .net_quality import NetQuality
 
 SERVICE = "host"
 STEP_S = 60
@@ -218,6 +219,7 @@ class HostLoad:
 
     def __init__(self, env: Host, own: str) -> None:
         self.env, self.own = env, own
+        self.net = NetQuality(env)
         self.samples: deque[dict[str, Any]] = deque(maxlen=KEEP)
         self.cpus = os.cpu_count() or 1
         self._prev: tuple[float, tuple[int, int] | None, dict[int, tuple[int, int, int, int]]] | None = None
@@ -228,15 +230,18 @@ class HostLoad:
     async def async_start(self) -> None:
         app = web.Application()
         app.router.add_get("/load", self._load)
+        app.router.add_post("/net", self.net.handle)
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
         await web.TCPSite(self._runner, "127.0.0.1", 0).start()
         services.register(SERVICE, int(self._runner.addresses[0][1]), bundle_guard=_manager_only)
         self._timer = self.env.every(timedelta(seconds=STEP_S), self.tick)
         await self.tick(None)  # точка отсчёта: первая дельта — через минуту
+        await self.net.async_start()
 
     async def async_stop(self) -> None:
         services.unregister(SERVICE)
+        await self.net.async_stop()
         if self._timer is not None:
             self._timer()
             self._timer = None

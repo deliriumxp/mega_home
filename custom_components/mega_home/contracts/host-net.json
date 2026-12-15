@@ -1,0 +1,31 @@
+{
+  "_": "Образец ответа службы `host` по маршруту `POST /net` (core/net_quality.py, дом 0.7.6+). Контракт с менеджером: спека `net-quality.contract.spec.ts` разбирает его своим кодом.",
+  "request": {
+    "since": 1700000000,
+    "targets": [
+      {"id": "gw", "kind": "gateway"},
+      {"id": "ya", "kind": "icmp", "host": "77.88.8.8", "port": 443},
+      {"id": "cf", "kind": "icmp", "host": "1.1.1.1", "port": 443},
+      {"id": "gg", "kind": "icmp", "host": "8.8.8.8", "port": 443},
+      {"id": "dns", "kind": "dns", "host": "ya.ru"}
+    ]
+  },
+  "response": {
+    "v": 1,
+    "now": 1700000180,
+    "step": 60,
+    "samples": [
+      {
+        "at": 1700000060,
+        "gateway": "192.168.88.1",
+        "targets": {
+          "gw": {"kind": "gateway", "host": "192.168.88.1", "sent": 6, "lost": 0, "min": 0.4, "avg": 0.7, "max": 1.2, "jitter": 0.2, "method": "icmp"},
+          "ya": {"kind": "icmp", "host": "77.88.8.8", "sent": 6, "lost": 0, "min": 12.1, "avg": 14.5, "max": 18.2, "jitter": 1.4, "method": "icmp"},
+          "cf": {"kind": "icmp", "host": "1.1.1.1", "sent": 6, "lost": 1, "min": 9.8, "avg": 11.2, "max": 13.0, "jitter": 0.8, "method": "icmp"},
+          "gg": {"kind": "icmp", "host": "8.8.8.8", "sent": 6, "lost": 6, "min": null, "avg": null, "max": null, "jitter": null, "method": "icmp"},
+          "dns": {"kind": "dns", "host": "ya.ru", "sent": 6, "lost": 0, "min": 14.0, "avg": 16.3, "max": 20.1, "jitter": 1.6, "method": "dns"}
+        }
+      }
+    ]
+  }
+}
