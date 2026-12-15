@@ -60,6 +60,14 @@ class Series:
 
 
 @dataclass(frozen=True)
+class CacheSpec:
+    key: str | None
+    keys: tuple[str, ...]
+    path: str | None
+    chunk_ms: int | None
+
+
+@dataclass(frozen=True)
 class Plan:
     rows: tuple[str, ...]
     time_path: tuple[str, ...]
@@ -70,6 +78,23 @@ class Plan:
     step: int
     count: int
     series: tuple[Series, ...]
+    cache: CacheSpec | None = None
+
+
+def sub_plan(plan: Plan, start: int, end: int) -> Plan:
+    """Подплан того же описания на суженное окно (без вложенного кэша)."""
+    return Plan(
+        rows=plan.rows,
+        time_path=plan.time_path,
+        time_format=plan.time_format,
+        group=plan.group,
+        start=start,
+        end=end,
+        step=plan.step,
+        count=-(-(end - start) // plan.step),
+        series=plan.series,
+        cache=None,
+    )
 
 
 def parse(spec: Any) -> Plan:
@@ -109,7 +134,43 @@ def parse(spec: Any) -> Plan:
         step=step,
         count=count,
         series=tuple(_series(name, item) for name, item in raw_series.items()),
+        cache=_cache(spec.get("cache"), step),
     )
+
+
+def _cache(raw: Any, step: int) -> CacheSpec | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise OpError("reduce.cache — объект")
+    key = raw.get("key")
+    if key is not None and (not isinstance(key, str) or not key or len(key) > 160):
+        raise OpError("reduce.cache.key — непустая строка")
+    raw_keys = raw.get("keys")
+    keys: tuple[str, ...] = ()
+    if raw_keys is not None:
+        if not isinstance(raw_keys, list) or not raw_keys or len(raw_keys) > MAX_GROUPS:
+            raise OpError(f"reduce.cache.keys — непустой список до {MAX_GROUPS} ключей")
+        seen: list[str] = []
+        for item in raw_keys:
+            if not isinstance(item, str) or not item or len(item) > 160:
+                raise OpError("reduce.cache.keys — непустые строки")
+            if item not in seen:
+                seen.append(item)
+        keys = tuple(seen)
+    if key is None and not keys:
+        raise OpError("reduce.cache: нужен key или keys")
+    path = raw.get("path")
+    if path is not None:
+        if not isinstance(path, str) or not path.startswith("/") or "{from}" not in path or "{to}" not in path:
+            raise OpError("reduce.cache.path — путь с «/», содержащий {from} и {to}")
+    raw_chunk = raw.get("chunkMs")
+    chunk_ms: int | None = None
+    if raw_chunk is not None:
+        chunk_ms = _int(raw_chunk, "reduce.cache.chunkMs")
+        if chunk_ms < step:
+            raise OpError("reduce.cache.chunkMs — не меньше step")
+    return CacheSpec(key=key, keys=keys, path=path, chunk_ms=chunk_ms)
 
 
 def apply(plan: Plan, raw: bytes) -> dict[str, Any] | None:

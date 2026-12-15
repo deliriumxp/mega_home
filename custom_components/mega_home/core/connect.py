@@ -47,7 +47,7 @@ KINDS = ("tcp", "udp", "http", "ws", "mqtt")
 # ответ принадлежит этому жильцу, общим кэшам по пути в нём делать нечего.
 RESOURCE_CACHE = "private, max-age=30"
 
-async def perform(payload: dict[str, Any], bundle: bool = False) -> dict[str, Any]:
+async def perform(payload: dict[str, Any], bundle: bool = False, cache: Any = None) -> dict[str, Any]:
     """Выполнить один вызов `connect`. Отказ ДОМА — `OpError`; ответ адресата
     с любым статусом — данные (`status` в ответе), толкует его вызывающий. `bundle` — зовёт
     бандл жильца, а не сам менеджер (`with_service`)."""
@@ -57,6 +57,7 @@ async def perform(payload: dict[str, Any], bundle: bool = False) -> dict[str, An
         raise OpError(
             "Держать соединение — форма Upgrade того же api/connect, а не флаг", 501
         )
+    raw_payload = payload
     payload = with_service(payload, bundle)
     kind = str(payload.get("kind") or "")
     # Обработка ответа (`reduce.py`) — разбор описания ДО вызова: ошибка в нём не
@@ -70,6 +71,12 @@ async def perform(payload: dict[str, Any], bundle: bool = False) -> dict[str, An
             raise OpError("waitStream работает только для kind: http")
         await _wait_stream(wait_stream)
     if kind == "http":
+        if plan is not None and plan.cache is not None and cache is not None and str(payload.get("method") or "GET").upper() == "GET":
+            return await cache.serve(
+                raw_payload,
+                plan,
+                lambda sub_raw, sub_plan: _http(with_service(sub_raw, bundle), sub_plan),
+            )
         return await _http(payload, plan)
     # Виды ниже живут в своих модулях, и те берут общее отсюда — импорт при вызове, а не при загрузке.
     from . import connect_sockets, mqtt

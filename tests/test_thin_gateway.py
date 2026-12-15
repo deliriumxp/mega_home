@@ -627,6 +627,10 @@ def test_размер_ядра_не_растёт_прикладной_логик
     фильтр неподвижных по движению, семафор `detect_sem`, троттлинг при нескольких классах) и атомарное синхронное
     обновление пикового процента со снимком (`recorder_events.py`, `recorder_events_api.py`, `motion.py`).
     Замер — 14 978; планка — +40.
+    ⚠ 15 020 → 15 384 (0.7.1), ось «потребление ответа» (`reduce`): универсальный пассивный кэш
+    закрытых отрезков `reduce` (`core/reduce_cache.py`, `CacheSpec` в `core/reduce.py`, вызов в
+    `core/connect.py`) с хранением на диске через `PeriodicSave`. Предметных слов и логики нет.
+    Замер — 15 344; планка — +40.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 15020
+    assert total <= 15384

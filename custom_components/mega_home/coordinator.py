@@ -97,6 +97,8 @@ class MegaHomeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.recorder: Any = None
         # Нагрузка контроллера (`core/host_load.py`): замер раз в минуту и служба `host`.
         self.host_load: Any = None
+        # Пассивный кэш закрытых отрезков `reduce` (`core/reduce_cache.py`).
+        self.reduce_cache: Any = None
         # События устройств (`device_events.py`) и их источники по описаниям
         # доступов (`listeners.py`). Ставятся снаружи вместе с дверью.
         self.events: Any = None

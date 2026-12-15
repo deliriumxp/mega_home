@@ -168,7 +168,10 @@ async def connect(
     общая с локальным маршрутом `api/connect` (`relay_api.py`, `bundle` — зовёт бандл).
     """
     answer = await services.call_resident(coordinator, payload, resident_access)
-    return answer if answer is not None else await connect_mod.perform(payload, bundle)
+    if answer is not None:
+        return answer
+    cache = getattr(coordinator, "reduce_cache", None)
+    return await (connect_mod.perform(payload, bundle, cache=cache) if cache is not None else connect_mod.perform(payload, bundle))
 
 async def connect_resource(payload: dict[str, Any]) -> tuple[int, str, bytes, str]:
     """Тот же `connect`, но ответ — РЕСУРС для браузера (`connect.resource`).

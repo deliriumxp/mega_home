@@ -197,6 +197,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: MegaHomeConfigEntry) -> 
     coordinator.shared = SharedDocs(coordinator.env)
     await coordinator.shared.async_load()
 
+    # Пассивный кэш закрытых отрезков `reduce` (`reduce_cache.py`) — до дверей, чтобы первые запросы графиков шли из кэша.
+    from .core.reduce_cache import ReduceCache
+
+    coordinator.reduce_cache = ReduceCache(coordinator.env)
+    await coordinator.reduce_cache.async_load()
+
     from .core.const import CONF_MUSIC_ADMIN_TOKEN
     from .music_assistant_bridge import MusicAssistantBridge
     from .providers.music_playback import MusicPlayback
@@ -422,7 +428,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: MegaHomeConfigEntry) ->
         # событий (`device_store.py`), очередь лога (`dev_log.py`). Сторож и наблюдатель флашат в
         # своём `async_stop` выше. Остановку самого HA дописывает его `Store` — здесь перезагрузка
         # ЗАПИСИ, которую HA не провожает.
-        for part in (coordinator.alerts, coordinator.changes, coordinator.device_events, coordinator.dev_log):
+        for part in (
+            coordinator.alerts,
+            coordinator.changes,
+            coordinator.device_events,
+            coordinator.dev_log,
+            coordinator.reduce_cache,
+        ):
             if part is not None:
                 await part.flush()
         await _async_stop_processes(coordinator)
