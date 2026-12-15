@@ -229,9 +229,9 @@ def test_интервалы_человека_внутри_окна_движен�
 
     camera.events.unlabel("person", BASE + 28)
     camera.events.label("person", b"p2", BASE + 70)
-    camera.events.identify("Иван")
-    camera.events.identify("Мария")
-    camera.events.identify("Иван")
+    camera.events.identify("Иван", BASE + 71)
+    camera.events.identify("Мария", BASE + 72)
+    camera.events.identify("Иван", BASE + 71)
     _motion(camera, False, BASE + 95)
     _flush(camera)
     [closed_row] = recorder_events.read(camera.index.root, BASE - 60, BASE + 180)
@@ -245,17 +245,16 @@ def test_интервалы_человека_внутри_окна_движен�
     }
 
 
-def test_подпись_имени_после_закрытия_окна(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_подпись_имени_без_детекции_человека_после_закрытия_окна(tmp_path: Path) -> None:
     camera = _camera(tmp_path)
     _motion(camera, True, BASE)
-    camera.events.label("person", b"p1", BASE + 2)
     _motion(camera, False, BASE + 10)
-    monkeypatch.setattr(recorder_events.time, "time", lambda: BASE + 25)
-    camera.events.identify("Кирилл")
+    camera.events.identify("Посторонний", BASE + 12)
+    camera.events.identify("Кирилл", BASE + 4)
     camera.events.recorded(BASE, BASE + 15, camera.spec.pre_s, camera.spec.post_s)
     _flush(camera)
     [row] = recorder_events.read(camera.index.root, BASE - 60, BASE + 60)
-    assert row["person"] == "Кирилл"
+    assert row["person"] == "Кирилл" and row["labels"] == ["person"]
 
 
 def test_текущее_событие_и_живые_координаты_отдаются_сразу_из_памяти(tmp_path: Path) -> None:
@@ -264,10 +263,9 @@ def test_текущее_событие_и_живые_координаты_отд
     _motion(camera, True, BASE)
     pipeline.person_box((44, 19, 88, 77))
     pipeline.emit("person", {"person": "start", "score": 0.81}, ("image/jpeg", b"live-jpg"))
-    camera.events.identify("Кирилл")
-    pipeline._matched_faces["f_1"] = "Кирилл"
-    pipeline._face_boxes["f_1"] = [0.32, 0.22, 0.1, 0.12]
-    pipeline._face_rel["f_1"] = (0.5, 0.1)
+    camera.events.identify("Кирилл", BASE + 4)
+    pipeline.faces.names["f_1"] = "Кирилл"
+    pipeline.faces.boxes["f_1"] = [0.32, 0.22, 0.1, 0.12]
     pipeline.person_box((88, 19, 132, 77))
 
     async def scenario() -> tuple[list[dict], bytes, str, dict, list[dict]]:
@@ -284,6 +282,8 @@ def test_текущее_событие_и_живые_координаты_отд
                 assert camera.rec.live_signals() == {"onvif-aa": {"person": True, "faces": ["Кирилл"]}}
                 _motion(camera, False, BASE + 10)
                 pipeline.emit("person", {"person": "stop"}, None)
+                assert camera.rec.live_signals() == {"onvif-aa": {"person": False, "faces": ["Кирилл"]}}
+                pipeline.faces.close()
                 assert camera.rec.live_signals() == {}
                 after = await (await client.get(f"/events?camera=onvif-aa&from={BASE - 60}&to={BASE + 60}")).json()
                 return ev["events"], body, cc, live, after["events"]
@@ -295,5 +295,5 @@ def test_текущее_событие_и_живые_координаты_отд
     assert len(rows) == 1 and rows[0]["stop"] is None and rows[0]["person"] == "Кирилл" and rows[0]["frame"] is True
     assert body == b"live-jpg" and cc == "no-store"
     assert live["person"] is True and live["personBox"][0] == 0.5 and live["personBox"][2] == 0.25
-    assert live["faces"][0]["name"] == "Кирилл" and live["faces"][0]["box"][0] > 0.5
+    assert live["faces"][0]["name"] == "Кирилл" and live["faces"][0]["box"][0] == 0.32
     assert after == []

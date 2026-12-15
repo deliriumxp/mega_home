@@ -165,12 +165,14 @@ def test_битый_вектор_в_video_faces_не_роняет_раздел_�
             "event": "face",
             "path": "name",
             "valueType": "text",
-            "off": ['"face":"stop"'],
+            "off": ['"empty":true'],
         }],
     })
     hub.on_event({"access": "onvif-cam1", "source": "motion", "event": "face", "data": {"face": "start", "personId": "p1", "name": "Иван"}})
     assert hub.value("mega_face_cam1") == "Иван"
-    hub.on_event({"access": "onvif-cam1", "source": "motion", "event": "face", "data": {"face": "stop", "personId": "p1"}})
+    hub.on_event({"access": "onvif-cam1", "source": "motion", "event": "face", "data": {"face": "stop", "personId": "p1", "name": "Мария"}})
+    assert hub.value("mega_face_cam1") == "Мария"
+    hub.on_event({"access": "onvif-cam1", "source": "motion", "event": "face", "data": {"face": "stop", "personId": "p2", "empty": True}})
     assert hub.value("mega_face_cam1") is None
 
 
@@ -232,15 +234,12 @@ def test_конвейер_ведёт_независимые_датчики_не�
         sightings=sightings,
         publish=lambda _cid, _src, ev, data, **_kw: published.append((ev, data)),
     )
-    plan = SimpleNamespace(id="onvif-door", streams={}, detect=None, record=None)
+    plan = SimpleNamespace(id="onvif-door", streams={}, detect=SimpleNamespace(params={"face": {"threshold": 0.5}, "motionEvents": False}), record=None)
     pipe = video_pipeline.CameraPipeline(rec, plan, Path("/tmp"))
-    pipe.record = SimpleNamespace(events=SimpleNamespace(identify=lambda name: identified.append(name)))
+    pipe.record = SimpleNamespace(events=SimpleNamespace(identify=lambda name, at: identified.append(name)))
     pipe._loops = {}
 
-    async def _fake_frame():
-        return b"\xff\xd8fake"
-
-    pipe._face_frame = _fake_frame
+    pipe.frame.put(b"fake")
 
     # Попытка 1: Иван опознан, Мария пока в профиль (не опознана, похожий вектор), плюс незнакомец.
     # Попытка 2 (полный кадр): Иван, Мария опозналась (с вектором похожим на её попытку 1), тот же незнакомец.
@@ -276,15 +275,37 @@ def test_конвейер_ведёт_независимые_датчики_не�
             ],
         },
     ])
-    monkeypatch.setattr(face, "recognize_jpeg", lambda *_a, **_kw: next(attempts))
+    times = []
+    now = 0.0
 
-    async def _fast_sleep(_sec):
-        return None
+    def recognize(_np, raw, profiles, threshold, mask):
+        assert threshold == 0.5 and mask is None
+        times.append(now)
+        if now < 2:
+            return {"faces": []}
+        return next(attempts, {"faces": []})
 
-    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+    monkeypatch.setattr(face, "recognize_jpeg", recognize)
 
-    asyncio.run(pipe._recognize_face(0.5))
-    assert identified == ["Иван", "Мария"]
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda: now)
+
+        async def advance(sec):
+            nonlocal now
+            now += sec
+            pipe.frame.put(b"fake")
+            if now <= 4:
+                pipe.share(1000 + now, 0.2)
+
+        monkeypatch.setattr(asyncio, "sleep", advance)
+        pipe.share(1000, 0.2)
+        await pipe.faces.task
+        assert pipe.faces.task is None
+
+    asyncio.run(scenario())
+    assert times == [0, 0.5, 1, 1.5, 2, 3, 4, 5]
+    assert identified == ["Иван", "Иван", "Мария"]
     starts = [d for ev, d in published if ev == "face" and d["face"] == "start"]
     assert [(d["personId"], d["name"]) for d in starts] == [("p1", "Иван"), ("p2", "Иван, Мария")]
 
@@ -294,6 +315,25 @@ def test_конвейер_ведёт_независимые_датчики_не�
     unknown_items = [it for it in items if it["match"] is None]
     assert len(unknown_items) == 1 and unknown_items[0]["w"] == 70
 
-    pipe._stop_face()
+    pipe.faces.close()
     stops = [d["personId"] for ev, d in published if ev == "face" and d["face"] == "stop"]
     assert stops == ["p1", "p2"]
+    assert published[-2][1]["name"] == "Мария"
+    assert published[-1][1]["empty"] is True
+
+
+def test_исключения_закрыты_до_детекции_и_не_попадают_в_распознавание(monkeypatch) -> None:
+    buf = io.BytesIO()
+    Image.new("RGB", (320, 240), (120, 120, 120)).save(buf, "JPEG")
+
+    def detect(_np, _det, rgb, **_kw):
+        assert rgb.getpixel((80, 90)) == (0, 0, 0)
+        assert rgb.getpixel((200, 90)) == (120, 120, 120)
+        return [(0.99, (110, 30, 190, 110), []), (0.9, (200, 30, 260, 100), [])]
+
+    monkeypatch.setattr(face, "detect", detect)
+    monkeypatch.setattr(face, "align", lambda _np, rgb, _pts: rgb)
+    monkeypatch.setattr(face, "embed", lambda *_a: [1.0, 0.0])
+    mask = [[[0, 0], [0.5, 0], [0.5, 1], [0, 1]]]
+    result = face.recognize_jpeg(np, buf.getvalue(), (), mask=mask)
+    assert [f["face"]["box"][0] for f in result["faces"]] == [0.625]

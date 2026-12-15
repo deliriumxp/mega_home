@@ -51,6 +51,7 @@ class ReaderSpec:
     audio: bool = True
     person_jpeg: bool = True
     share_latest: bool = False
+    latest_fps: float = LATEST_FPS
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,11 @@ def reader_plan(camera: CameraPlan, cache: Path, record_on: bool, preview_root: 
         else None
     )
     ratio = max(round((fps or 1.0) * every), 1)
+    # У входа лица проверяются до двух раз в секунду, превью остаётся редким.
+    faces = params.get("face") if params else None
+    if faces is None and isinstance(person, dict):
+        faces = person.get("face")
+    latest_fps = min(fps, 2.0) if fps and isinstance(faces, dict) else LATEST_FPS
     p_jpeg = has_pillow() if person_width is not None else False
     big_fps = (fps / ratio) if (fps is not None and person_width is not None) else 0.0
     out.append(
@@ -110,7 +116,8 @@ def reader_plan(camera: CameraPlan, cache: Path, record_on: bool, preview_root: 
             keyframes_only=params is None,
             input=camera.streams[decoder].input,
             person_jpeg=p_jpeg,
-            share_latest=bool(person_width == LATEST_WIDTH and p_jpeg and big_fps >= LATEST_FPS),
+            share_latest=bool(person_width == LATEST_WIDTH and p_jpeg and big_fps >= latest_fps),
+            latest_fps=latest_fps,
         )
     )
     return out
@@ -161,12 +168,13 @@ def _cascade_branches(
     lf_h = _height_16x9(LATEST_WIDTH)
     if has_lf and has_pv:
         assert spec.preview_dir is not None
-        rate = f"fps={LATEST_FPS:g}," if full else ""
+        rate = f"fps={spec.latest_fps:g}," if full else ""
         nodes.append(("hi", f"{rate}scale={LATEST_WIDTH}:{lf_h}:flags=fast_bilinear,split=2[lf][pv_in]"))
-        extra.append(f"[pv_in]scale=-2:{tune.height}:flags=fast_bilinear,format=yuv420p[pv]")
+        pv_rate = f"fps={PREVIEW_FPS:g}," if full and spec.latest_fps > PREVIEW_FPS else ""
+        extra.append(f"[pv_in]{pv_rate}scale=-2:{tune.height}:flags=fast_bilinear,format=yuv420p[pv]")
         maps += [("[lf]", lf_out), ("[pv]", preview_output_args(tune, spec.preview_dir.parent))]
     elif has_lf:
-        rate = f"fps={LATEST_FPS:g}," if full else ""
+        rate = f"fps={spec.latest_fps:g}," if full else ""
         nodes.append(("lf", f"{rate}scale={LATEST_WIDTH}:{lf_h}:flags=fast_bilinear[lf]"))
         maps.append(("[lf]", lf_out))
     elif has_pv:

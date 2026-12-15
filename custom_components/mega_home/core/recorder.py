@@ -134,7 +134,7 @@ class Recorder:
             names = [str(f["name"]) for f in det["faces"] if f.get("name")]
             objects = list(det.get("objects") or ())
             if det["person"] or names or objects:
-                entry: dict[str, Any] = {"person": bool(det["person"] or names), "faces": names}
+                entry: dict[str, Any] = {"person": bool(det["person"]), "faces": names}
                 if objects:
                     entry["objects"] = objects
                 out[cam_id] = entry

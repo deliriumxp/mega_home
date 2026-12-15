@@ -244,3 +244,30 @@ def test_битый_jpeg_кадр_не_роняет_детекцию_людей(
 
     asyncio.run(scenario())
     assert "motion" in emitted and "person" not in emitted
+
+
+def test_движение_вне_маски_включает_лица_без_публикации_и_детектора_людей(tmp_path) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from mega_home.core.video_pipeline import CameraPipeline
+
+    async def scenario():
+        mask = [[[0, 0], [0.5, 0], [0.5, 1], [0, 1]]]
+        params = {"mask": mask, "face": {}, "motionEvents": False}
+        plan = SimpleNamespace(id="door", streams={}, detect=SimpleNamespace(params=params), record=None)
+        rec = SimpleNamespace(publish=Mock())
+        pipe = CameraPipeline(rec, plan, tmp_path)
+        run = mo.MotionLoop(np, params, emit=pipe.emit, on_share=pipe.share)
+        for _ in range(60):
+            await run.frame(_frame())
+        for i in range(20):
+            await run.frame(_frame(10 + i * 2))
+        assert pipe.faces.task is None
+        for i in range(20):
+            await run.frame(_frame(100 + i * 2))
+        assert pipe.faces.task is not None and pipe.faces.mask == mask
+        assert not run.watches
+        rec.publish.assert_not_called()
+        pipe.faces.close()
+
+    asyncio.run(scenario())

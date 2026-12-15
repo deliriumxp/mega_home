@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -178,18 +177,14 @@ class EventMarks:
         if scored or pictured:
             mark.dirty = True
 
-    def identify(self, name: str) -> None:
-        """Подписать открытую (или только что закрытую, ≤ 60 с) метку именами опознанных жильцов."""
-        if not name or not self.marks:
+    def identify(self, name: str, at: float) -> None:
+        """Подписать окно кадра, даже если за время распознавания открылось следующее."""
+        mark = next((m for m in reversed(self.marks) if m.start <= at and (m.stop is None or at <= m.stop)), None)
+        if not name or mark is None:
             return
-        mark = self._open()
-        if mark is None:
-            last = self.marks[-1]
-            if last.stop is None or (time.time() - last.stop) > 60.0:
-                return
-            mark = last
+        # Ярлык нужен фильтру архива. Событие датчика людей и его интервалы не создаём.
         if "person" not in mark.labels:
-            return
+            mark.labels.append("person")
         existing = [part.strip() for part in (mark.person or "").split(",") if part.strip()]
         if name not in existing:
             existing.append(name)

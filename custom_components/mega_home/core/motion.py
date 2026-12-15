@@ -299,7 +299,7 @@ class MotionLoop:
         self.need = int(_number(spec, "frames", 2, 1, 50))
         self.off_s = _number(spec, "offDelay", 30, 1, 600)
         # Движение публикуется, если описание не сказало иначе: у камеры, чьё движение приходит от неё
-        # самой, детекция дома нужна только ради людей (`motionEvents: false`), и строк движения дважды нет.
+        # самой, детекция дома нужна для объектов и лиц (`motionEvents: false`), и строк движения дважды нет.
         self.publish = spec.get("motionEvents") is not False
         self.watch, self.model, self.tune = person if person is not None else (None, None, PersonTune())
         self.classes: dict[str, tuple[int, ...]] = dict(self.tune.classes) if self.tune.classes else dict(person_mod_classes())
@@ -322,7 +322,6 @@ class MotionLoop:
         self.boxes: deque[tuple[int, Any]] = deque(maxlen=4 * self.ratio)
         self.index = -1
         self.moving, self.peak, self.last_motion, self.active = 0, 0.0, 0.0, False
-        self.last_person_box: tuple[float, float, float, float] | None = None
         self._last_detect = -1e9
 
     def _detect_due(self, now: float) -> bool:
@@ -389,7 +388,6 @@ class MotionLoop:
                     value, best_box = hit if hit is not None else (0.0, None)
                     started = w.seen(value, now)
                     if label == "person" and w.present and best_box is not None and value >= w.threshold:
-                        self.last_person_box = best_box
                         if self.on_person_box is not None:
                             self.on_person_box(best_box)
                     if started and best_box is not None:
@@ -407,14 +405,11 @@ class MotionLoop:
         for label, w in self.watches.items():
             last_hit = w.last_hit
             if w.gone(now):
-                if label == "person":
-                    self.last_person_box = None
                 ago = round(max(0.0, now - last_hit), 2) if last_hit > -1e8 else 0.0
                 self.emit(label, {label: "stop", "ago": ago}, None)
 
     def close(self) -> None:
         """Источник встал: окно записи и метка ленты не висят открытыми посреди движения."""
-        self.last_person_box = None
         if self.active:
             self._stop()
         else:
@@ -424,7 +419,6 @@ class MotionLoop:
 
     def _stop(self, now: float | None = None) -> None:
         self.active = False
-        self.last_person_box = None
         self._last_detect = -1e9
         for label, w in self.watches.items():
             last_hit = w.last_hit

@@ -167,3 +167,12 @@ def test_приоритет_ниже_дома() -> None:
     (sub,) = reader_plan(CAM_DETECT_ONLY, CACHE, True)
     argv = reader_command("ffmpeg", "/usr/bin/nice", sub, PreviewTune(), ReaderFds(None, 9))
     assert argv[:4] == ["/usr/bin/nice", "-n", "10", "ffmpeg"]
+
+
+def test_лица_без_людей_читают_свежий_кадр_без_ускорения_превью() -> None:
+    cam = _camera({"main": MAIN, "sub": SUB}, RECORD, {"stream": "sub", "face": {}})
+    _, spec = reader_plan(cam, CACHE, record_on=True)
+    assert spec.person_width is None and spec.latest_fps == 2
+    argv = reader_command("ffmpeg", "", spec, PreviewTune(), ReaderFds(None, 4))
+    graph = _value(argv, "-filter_complex")
+    assert "fps=2,scale=640" in graph and "[pv_in]fps=0.5," in graph

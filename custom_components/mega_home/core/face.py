@@ -107,33 +107,6 @@ def _open_rgb(raw: bytes) -> Any:
     return rgb
 
 
-def _crop_region(
-    img_rgb: Any,
-    box: tuple[float, float, float, float] | None,
-    scale_from: tuple[int, int] | None,
-    head_only: bool = False,
-) -> tuple[Any, int, int, int, int]:
-    w, h = img_rgb.size
-    if box is None or scale_from is None:
-        return img_rgb, 0, 0, w, h
-    x0, y0 = box[0] * w / scale_from[0], box[1] * h / scale_from[1]
-    x1, y1 = box[2] * w / scale_from[0], box[3] * h / scale_from[1]
-    bw, bh = x1 - x0, y1 - y0
-    if head_only and bh > bw * 1.15:
-        side = min(max(bw * 1.6, bh * 0.65), w, h)
-        if side < 160:
-            side = min(max(side, 220.0), w, h)
-        left = int(min(max((x0 + x1 - side) / 2, 0), w - side))
-        top = int(min(max(y0 - side * 0.12, 0), h - side))
-        return img_rgb.crop((left, top, int(left + side), int(top + side))), left, top, w, h
-    side = min(max(bw, bh) * 1.4, w, h)
-    if side < 160:
-        side = min(max(side, 240.0), w, h)
-    left = int(min(max((x0 + x1 - side) / 2, 0), w - side))
-    top = int(min(max((y0 + y1 - side) / 2, 0), h - side))
-    return img_rgb.crop((left, top, int(left + side), int(top + side))), left, top, w, h
-
-
 def embed_jpeg(np: Any, raw: bytes, score_thr: float = 0.6) -> dict[str, Any]:
     """Извлечь эталонный вектор лица из загруженного фото (вызывается службой `recorder` при добавлении жильца)."""
     if not DET_MODEL.is_file() or not REC_MODEL.is_file():
@@ -253,28 +226,55 @@ class FaceSightings:
         return False
 
 
+def _exclude(rgb: Any, polygons: Any) -> Any:
+    """Закрыть те же области, что у движения, до поиска, выравнивания и вырезания миниатюр."""
+    if not isinstance(polygons, list) or not polygons:
+        return None
+    from PIL import Image, ImageDraw  # noqa: PLC0415
+
+    w, h = rgb.size
+    mask = Image.new("1", rgb.size)
+    draw = ImageDraw.Draw(mask)
+    for polygon in polygons:
+        try:
+            points = [(round(float(x) * w), round(float(y) * h)) for x, y in polygon]
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if len(points) >= 3:
+            draw.polygon(points, fill=1)
+    rgb.paste((0, 0, 0), mask=mask)
+    return mask
+
+
 def recognize_jpeg(
     np: Any,
     raw: bytes,
     profiles: tuple[dict[str, Any], ...],
     threshold: float = 0.35,
-    box: tuple[float, float, float, float] | None = None,
-    scale_from: tuple[int, int] | None = None,
-    head_only: bool = False,
+    mask: Any = None,
 ) -> dict[str, Any]:
     """Найти до `MAX_FACES_PER_FRAME` лиц на кадре и сравнить каждое с эталонами дома (в исполнителе)."""
     began = time.thread_time()
     if not DET_MODEL.is_file() or not REC_MODEL.is_file():
         return {"match": None, "face": None, "faces": [], "detMs": 0.0, "recMs": 0.0, "spent": 0.0}
     try:
-        rgb, off_x, off_y, full_w, full_h = _crop_region(_open_rgb(raw), box, scale_from, head_only=head_only)
+        rgb = _open_rgb(raw)
+        full_w, full_h = rgb.size
+        excluded = _exclude(rgb, mask)
     except (OSError, ValueError):
         return {"match": None, "face": None, "faces": [], "detMs": 0.0, "recMs": 0.0, "spent": time.thread_time() - began}
     det = load_graph(np, DET_MODEL)
     rec = load_graph(np, REC_MODEL)
     t0 = time.perf_counter()
-    det_w = 192 if (box is not None and head_only) else (256 if box is not None else 320)
-    faces = detect(np, det, rgb, score_thr=0.6, max_w=det_w)
+    faces = detect(np, det, rgb, score_thr=0.6, max_w=320)
+    if excluded is not None:
+        # Частично видимое лицо на границе исключаем по центру рамки.
+        def allowed(box: tuple[float, float, float, float]) -> bool:
+            x = min(max(int((box[0] + box[2]) / 2), 0), full_w - 1)
+            y = min(max(int((box[1] + box[3]) / 2), 0), full_h - 1)
+            return not excluded.getpixel((x, y))
+
+        faces = [item for item in faces if allowed(item[1])]
     det_ms = (time.perf_counter() - t0) * 1000
     if not faces:
         return {"match": None, "face": None, "faces": [], "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began}
@@ -311,8 +311,8 @@ def recognize_jpeg(
             if best_profile is not None and best_sim >= threshold
             else None
         )
-        nx = round(min(max((off_x + fbox[0]) / max(full_w, 1), 0.0), 1.0), 4)
-        ny = round(min(max((off_y + fbox[1]) / max(full_h, 1), 0.0), 1.0), 4)
+        nx = round(min(max(fbox[0] / max(full_w, 1), 0.0), 1.0), 4)
+        ny = round(min(max(fbox[1] / max(full_h, 1), 0.0), 1.0), 4)
         nw = round(min(max((fbox[2] - fbox[0]) / max(full_w, 1), 0.0), 1.0), 4)
         nh = round(min(max((fbox[3] - fbox[1]) / max(full_h, 1), 0.0), 1.0), 4)
         items.append({

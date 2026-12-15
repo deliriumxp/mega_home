@@ -26,9 +26,10 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from . import face, go2rtc_streams, host_load, motion
+from . import go2rtc_streams, motion
 from .activity import ActivityBuckets
 from .const import LOGGER
+from .face_watch import FaceWatch
 from .go2rtc_embed import API_PORT
 from .latest_frame import LatestFrame, pump
 from .proc_runner import ProcessRunner, Refused
@@ -82,13 +83,10 @@ class CameraPipeline:
         self._progress: dict[str, float] = {}
         self._loops: dict[str, motion.MotionLoop] = {}
         self._consumers: dict[str, list[Any]] = {}
-        self._face_task: asyncio.Task[None] | None = None
-        self._matched_faces: dict[str, str] = {}
+        self.faces = FaceWatch(self)
         self._person_active = False
         self._active_objects: set[str] = set()
         self._person_box: list[float] | None = None
-        self._face_boxes: dict[str, list[float]] = {}
-        self._face_rel: dict[str, tuple[float, float]] = {}
 
     def latest(self) -> tuple[bytes, float] | None:
         return self.frame.jpeg()
@@ -99,6 +97,7 @@ class CameraPipeline:
 
     def share(self, at: float, value: float) -> None:
         self.activity.note(at, value)
+        self.faces.pulse()
 
     def emit(self, event: str, data: dict[str, Any], file: tuple[str, bytes] | None) -> None:
         # `local` — запись по движению и лента внутри дома видят событие без менеджера.
@@ -113,8 +112,6 @@ class CameraPipeline:
             if self.record is not None:
                 score = data.get("score")
                 self.record.events.label(event, file[1] if file else None, time.time(), float(score) if isinstance(score, (int, float)) else None)
-            if event == "person":
-                self._start_face()
         elif state == "stop":
             if event == "person":
                 self._person_active = False
@@ -124,160 +121,6 @@ class CameraPipeline:
             if self.record is not None:
                 ago = max(0.0, float(data.get("ago") or 0.0))
                 self.record.events.unlabel(event, time.time() - ago)
-            if event == "person":
-                self._stop_face()
-
-    def _face_cfg(self) -> float | None:
-        person_cfg = (self.plan.detect.params.get("person") if self.plan.detect else None) or {}
-        cfg = person_cfg.get("face") if isinstance(person_cfg, dict) else None
-        if not isinstance(cfg, dict):
-            return None
-        try:
-            return min(max(float(cfg.get("threshold", 0.35)), 0.15), 0.9)
-        except (TypeError, ValueError):
-            return 0.35
-
-    def _start_face(self) -> None:
-        threshold = self._face_cfg()
-        if threshold is None:
-            return
-        if self._face_task is not None and not self._face_task.done():
-            self._face_task.cancel()
-        self._face_task = asyncio.ensure_future(self._recognize_face(threshold))
-
-    def _stop_face(self) -> None:
-        if self._face_task is not None and not self._face_task.done():
-            self._face_task.cancel()
-        self._face_task = None
-        if self._matched_faces:
-            ids = list(self._matched_faces)
-            self._matched_faces.clear()
-            for pid in ids:
-                self.rec.publish(self.plan.id, SOURCE, "face", {"face": "stop", "personId": pid}, local=True)
-        self._face_boxes.clear()
-        self._face_rel.clear()
-
-    async def _face_frame(self) -> bytes | None:
-        """Полноразмерный кадр основного потока у go2rtc для поиска лица; нет — последний кадр декодера."""
-        stream = self.plan.streams.get("main")
-        if stream is not None:
-            url = f"http://127.0.0.1:{API_PORT}/api/frame.jpeg?src={stream.name}"
-            try:
-                async with self.rec.env.session().get(url, timeout=aiohttp.ClientTimeout(total=2.5)) as resp:
-                    if resp.status == 200:
-                        raw = await resp.read()
-                        if raw[:2] == b"\xff\xd8":
-                            return raw
-            except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
-                pass
-        shot = self.latest()
-        return shot[0] if shot else None
-
-    async def _recognize_face(self, threshold: float) -> None:
-        try:
-            np = await self.rec.env.run(importlib.import_module, "numpy")
-        except ImportError:
-            return
-        unknowns: list[dict[str, Any]] = []
-        matched_vecs: list[Any] = []
-        saw_face_on_0 = False
-        try:
-            for attempt in range(3):
-                if attempt:
-                    await asyncio.sleep(1.0)
-                profiles = self.rec.faces
-                raw = await self._face_frame()
-                if not raw:
-                    continue
-                # Попытка 1: быстрый кроп головы; 2: полный кадр (если уже нашли лицо, чтобы поймать остальных)
-                # или полный бокс; 3: всегда полный кадр.
-                full_frame = attempt == 2 or (attempt == 1 and saw_face_on_0)
-                box = None if full_frame else next((lp.last_person_box for lp in self._loops.values() if lp.last_person_box), None)
-                head_only = attempt == 0
-                try:
-                    async with self.rec.face_sem:
-                        res = await self.rec.env.run(
-                            face.recognize_jpeg, np, raw, profiles, threshold, box, (motion.WIDTH, motion.HEIGHT), head_only,
-                        )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as err:  # noqa: BLE001
-                    LOGGER.warning("Лицо %s (попытка %d): ошибка распознавания: %s", self.plan.id, attempt + 1, err)
-                    continue
-                host_load.spent(f"face:{self.plan.id}", float(res.get("spent") or 0.0))
-                det_ms = float(res.get("detMs") or 0.0)
-                rec_ms = float(res.get("recMs") or 0.0)
-                items = res.get("faces") or []
-                if attempt == 0 and items:
-                    saw_face_on_0 = True
-                found_names = [it["match"]["name"] for it in items if it.get("match")]
-                finfo = res.get("face")
-                LOGGER.info(
-                    "Лицо %s (попытка %d): %s (лиц %d, лучшее %.3f, %s, det %.0f мс, rec %.0f мс)",
-                    self.plan.id, attempt + 1, ", ".join(found_names) if found_names else "не опознано",
-                    len(items), float(res.get("bestScore") or 0.0),
-                    f"{finfo['w']}x{finfo['h']}px" if finfo else "нет",
-                    det_ms, rec_ms,
-                )
-                unmatched_here = 0
-                for item in items:
-                    match = item.get("match")
-                    vec = item.get("vector")
-                    crop = item.get("crop")
-                    face_i = item.get("face")
-                    if match is not None:
-                        if vec:
-                            matched_vecs.append(np.asarray(vec, dtype=np.float32))
-                        pid, pname = str(match["id"]), str(match["name"])
-                        fbox = face_i.get("box") if isinstance(face_i, dict) else None
-                        if isinstance(fbox, list) and len(fbox) == 4:
-                            self._face_boxes[pid] = fbox
-                            if self._person_box is not None and self._person_box[2] > 0 and self._person_box[3] > 0:
-                                px, py, pw, ph = self._person_box
-                                rx = min(max(((fbox[0] + fbox[2] / 2) - px) / pw, 0.1), 0.9)
-                                ry = min(max((fbox[1] - py) / ph, 0.0), 0.6)
-                                self._face_rel[pid] = (rx, ry)
-                        if pid not in self._matched_faces:
-                            if vec and crop and face_i:
-                                self.rec.sightings.record(
-                                    self.plan.id, match=match, best_score=float(item.get("bestScore") or 0.0),
-                                    face_info=face_i, det_ms=det_ms, rec_ms=rec_ms, vector=vec, crop=crop,
-                                )
-                            if self.record is not None:
-                                self.record.events.identify(pname)
-                            self._matched_faces[pid] = pname
-                            all_names = ", ".join(self._matched_faces.values())
-                            self.rec.publish(
-                                self.plan.id, SOURCE, "face",
-                                {"face": "start", "personId": pid, "name": all_names, "score": match["score"]},
-                                local=True,
-                            )
-                    elif vec and crop and face_i:
-                        unmatched_here += 1
-                        area = int(face_i.get("w") or 0) * int(face_i.get("h") or 0)
-                        vec_arr = np.asarray(vec, dtype=np.float32)
-                        merged = False
-                        for idx, prev in enumerate(unknowns):
-                            if len(prev["_vec"]) == len(vec_arr) and float(np.dot(prev["_vec"], vec_arr)) >= 0.55:
-                                if area > prev["_area"]:
-                                    unknowns[idx] = {**item, "detMs": det_ms, "recMs": rec_ms, "_area": area, "_vec": vec_arr}
-                                merged = True
-                                break
-                        if not merged and len(unknowns) < face.MAX_FACES_PER_FRAME:
-                            unknowns.append({**item, "detMs": det_ms, "recMs": rec_ms, "_area": area, "_vec": vec_arr})
-                if (full_frame or box is None) and items:
-                    if not profiles or unmatched_here == 0:
-                        break
-        finally:
-            for item in unknowns:
-                vec_arr = item["_vec"]
-                if any(len(mv) == len(vec_arr) and float(np.dot(mv, vec_arr)) >= 0.55 for mv in matched_vecs):
-                    continue
-                self.rec.sightings.record(
-                    self.plan.id, match=None, best_score=float(item.get("bestScore") or 0.0),
-                    face_info=item["face"], det_ms=float(item.get("detMs") or 0.0),
-                    rec_ms=float(item.get("recMs") or 0.0), vector=item["vector"], crop=item["crop"],
-                )
 
     def object_best(self, label: str, value: float, picture: bytes | None) -> None:
         if self.record is not None:
@@ -301,23 +144,14 @@ class CameraPipeline:
         ny = round(min(max(y1 / motion.HEIGHT, 0.0), 1.0), 4)
         nw, nh = round(min(w, 1.0 - nx), 4), round(min(h, 1.0 - ny), 4)
         self._person_box = [nx, ny, nw, nh]
-        if len(self._matched_faces) == 1:
-            pid = next(iter(self._matched_faces))
-            prev = self._face_boxes.get(pid)
-            fw = prev[2] if prev else round(min(nw * 0.45, 0.18), 4)
-            fh = prev[3] if prev else round(min(nh * 0.25, 0.18), 4)
-            rx, ry = self._face_rel.get(pid, (0.5, 0.08))
-            fx = round(min(max(nx + nw * rx - fw / 2, 0.0), max(0.0, 1.0 - fw)), 4)
-            fy = round(min(max(ny + nh * ry, 0.0), max(0.0, 1.0 - fh)), 4)
-            self._face_boxes[pid] = [fx, fy, fw, fh]
 
     def live_detect(self) -> dict[str, Any]:
         return {
             "person": self._person_active,
             "personBox": self._person_box,
             "faces": [
-                {"id": pid, "name": name, "box": self._face_boxes.get(pid)}
-                for pid, name in self._matched_faces.items()
+                {"id": pid, "name": name, "box": self.faces.boxes.get(pid)}
+                for pid, name in self.faces.names.items()
             ],
             "objects": sorted(self._active_objects),
         }
@@ -358,7 +192,7 @@ class CameraPipeline:
         finally:
             if guard is not None:
                 guard.cancel()
-            self._stop_face()
+            self.faces.close()
             for key in list(self._loops) + list(self._consumers):
                 self._retire(key)
 
@@ -496,7 +330,7 @@ class CameraPipeline:
                     nonlocal last_at
                     now = time.monotonic()
                     self._mark(spec.key)
-                    if now - last_at >= 1.9 or self.frame.jpeg() is None:
+                    if now - last_at >= 0.95 / spec.latest_fps or self.frame.jpeg() is None:
                         last_at = now
                         self.frame.put(jpg)
 
@@ -544,7 +378,7 @@ class CameraPipeline:
     def _retire(self, key: str) -> None:
         run = self._loops.pop(key, None)
         if run is not None:
-            self._stop_face()
+            self.faces.close()
             run.close()
             self.rec.running(self.plan.id, SOURCE, False)
         for item in self._consumers.pop(key, []):
