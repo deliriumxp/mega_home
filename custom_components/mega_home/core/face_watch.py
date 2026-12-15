@@ -38,6 +38,8 @@ class FaceWatch:
         self.until = 0.0
         self.names: dict[str, str] = {}
         self.boxes: dict[str, list[float]] = {}
+        self._visible: list[list[float]] = []
+        self._visible_until = 0.0
         self.seen: dict[str, float] = {}
         self.known: dict[str, Any] = {}
         self.unknown: list[dict[str, Any]] = []
@@ -67,6 +69,10 @@ class FaceWatch:
             self._save(item)
         self.unknown.clear()
         self.known.clear()
+        self._visible.clear()
+
+    def live_boxes(self) -> list[list[float]]:
+        return self._visible if time.monotonic() < self._visible_until else []
 
     async def _run(self, start: float, threshold: float) -> None:
         loop = asyncio.get_running_loop()
@@ -107,11 +113,17 @@ class FaceWatch:
         )
 
     def _observe(self, np: Any, result: dict[str, Any], at: float, now: float) -> None:
+        # Дедупликация снимков и удержание имени не должны скрывать или задерживать рамки.
+        self._visible_until = time.monotonic() + TAIL_S
+        self._visible = []
+        self.boxes.clear()
         for item in result.get("faces") or ():
             item["detMs"] = float(result.get("detMs") or 0)
             item["recMs"] = float(result.get("recMs") or 0)
             vec = np.asarray(item["vector"], dtype=np.float32)
             info = item["face"]
+            if info.get("box"):
+                self._visible.append(info["box"])
             match = item.get("match")
 
             def same(other: Any) -> bool:

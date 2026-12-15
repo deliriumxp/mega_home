@@ -18,6 +18,7 @@ from .const import LOGGER
 
 _cache: dict[str, dict[str, Any]] = {}
 _cache_lock = threading.Lock()
+_load_lock = threading.Lock()
 _blas_limited = False
 _blas_calls = 0
 _BLAS_SETTERS = (
@@ -91,6 +92,16 @@ def load_graph(np: Any, path: Path) -> dict[str, Any]:
         cached = _cache.get(key)
     if cached is not None:
         return cached
+    # Камеры стартуют одновременно. При промахе только один поток распаковывает веса.
+    with _load_lock:
+        if key not in _cache:
+            graph = _read_graph(np, path)
+            with _cache_lock:
+                _cache[key] = graph
+        return _cache[key]
+
+
+def _read_graph(np: Any, path: Path) -> dict[str, Any]:
     limit_blas_threads()
     with np.load(path) as data:
         meta = json.loads(data["meta"].tobytes().decode("utf-8"))
@@ -144,8 +155,7 @@ def load_graph(np: Any, path: Path) -> dict[str, Any]:
         for step_idx, op_item in enumerate(ops):
             op_item["drop"] = tuple(drop_at[step_idx])
         graph = {"ops": ops, "outputs": meta["outputs"], "strides": tuple(meta.get("strides") or ())}
-    with _cache_lock:
-        return _cache.setdefault(key, graph)
+    return graph
 
 
 def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
@@ -178,28 +188,38 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
                     for dx in range(kw):
                         col[:, dy, dx] = src[:, dy : dy + oh * s : s, dx : dx + ow * s : s]
                 y = (item["w2"] @ col.reshape(c * kh * kw, oh * ow)).reshape(-1, oh, ow)
+                del col  # Матрица первого слоя не нужна до конца графа.
             elif "dw" in item:
+                # einsum только умножает на коэффициент канала. Суммируем в прежнем порядке float32.
                 dw = item["dw"]
                 kh, kw = dw.shape[1], dw.shape[2]
                 oh, ow = (sh - kh) // s + 1, (sw - kw) // s + 1
                 y = np.empty((c, oh, ow), dtype=np.float32)
                 tmp = np.empty_like(y)
-                np.multiply(src[:, 0 : oh * s : s, 0 : ow * s : s], dw[:, 0, 0, None, None], out=y)
+                np.einsum("ijk,i->ijk", src[:, 0 : oh * s : s, 0 : ow * s : s], dw[:, 0, 0], out=y)
                 for dy in range(kh):
                     for dx in range(kw):
                         if dy or dx:
-                            np.multiply(src[:, dy : dy + oh * s : s, dx : dx + ow * s : s], dw[:, dy, dx, None, None], out=tmp)
+                            np.einsum("ijk,i->ijk", src[:, dy : dy + oh * s : s, dx : dx + ow * s : s], dw[:, dy, dx], out=tmp)
                             y += tmp
             else:
                 g, cin_g, kh, kw = item["gk"]
                 oh, ow = (sh - kh) // s + 1, (sw - kw) // s + 1
                 s4 = src.reshape(g, cin_g, sh, sw)
-                col = np.empty((g, cin_g, kh, kw, oh, ow), dtype=np.float32)
-                for dy in range(kh):
-                    for dx in range(kw):
-                        col[:, :, dy, dx] = s4[:, :, dy : dy + oh * s : s, dx : dx + ow * s : s]
+                # Сразу все 64 группы MobileFaceNet потребовали бы ещё 14 МиБ под развёртку.
+                block = min(g, 4)
                 gw = item["gw"]
-                y = (gw @ col.reshape(g, cin_g * kh * kw, oh * ow)).reshape(g * gw.shape[1], oh, ow)
+                y = np.empty((g, gw.shape[1], oh * ow), dtype=np.float32)
+                col = np.empty((block, cin_g, kh, kw, oh, ow), dtype=np.float32)
+                for i in range(0, g, block):
+                    count = min(g - i, block)
+                    for dy in range(kh):
+                        for dx in range(kw):
+                            col[:count, :, dy, dx] = s4[i : i + count, :, dy : dy + oh * s : s, dx : dx + ow * s : s]
+                    windows = col[:count].reshape(count, cin_g * kh * kw, oh * ow)
+                    np.matmul(gw[i : i + count], windows, out=y[i : i + count])
+                del windows, col, s4
+                y = y.reshape(g * gw.shape[1], oh, ow)
             if "bias" in item:
                 y += item["bias"]
         elif op == "focus":
@@ -243,18 +263,19 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
                 d = inp[:, 1 : oh * 2 : 2, 1 : ow * 2 : 2]
                 y = np.maximum(np.maximum(a, b), np.maximum(c_, d))
             else:
+                # Максимум прямоугольника — максимум по строкам, затем по столбцам.
+                # Для окна 13×13 это 24 сравнения на точку вместо 168.
                 c, h, wi = inp.shape
-                if pt or pb or pl or pr:
-                    src = np.full((c, h + pt + pb, wi + pl + pr), -1e30, dtype=np.float32)
-                    src[:, pt : pt + h, pl : pl + wi] = inp
-                else:
-                    src = inp
+                src = np.full((c, h + pt + pb, wi + pl + pr), -1e30, dtype=np.float32)
+                src[:, pt : pt + h, pl : pl + wi] = inp
                 oh, ow = (src.shape[1] - k) // s + 1, (src.shape[2] - k) // s + 1
-                y = src[:, 0 : oh * s : s, 0 : ow * s : s].copy()
-                for dy in range(k):
-                    for dx in range(k):
-                        if dy or dx:
-                            np.maximum(y, src[:, dy : dy + oh * s : s, dx : dx + ow * s : s], out=y)
+                rows = src[:, :, : ow * s : s].copy()
+                for dx in range(1, k):
+                    np.maximum(rows, src[:, :, dx : dx + ow * s : s], out=rows)
+                y = rows[:, : oh * s : s, :].copy()
+                for dy in range(1, k):
+                    np.maximum(y, rows[:, dy : dy + oh * s : s, :], out=y)
+                del rows
         elif op == "upsample2":
             y = np.repeat(np.repeat(inp, 2, axis=1), 2, axis=2)
         elif op == "add":

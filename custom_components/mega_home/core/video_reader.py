@@ -138,7 +138,7 @@ def _cascade_branches(
         # `fps={detect_fps}` стоит до `split` (в `reader_command`), здесь только яркость, быстрый рескейл и boxblur.
         small = f"extractplanes=y,scale={WIDTH}:{HEIGHT}:flags=fast_bilinear,boxblur=1:1"
         nodes.append(("det", f"{small}[det]"))
-        maps.append(("[det]", ["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]))
+        maps.append(("[det]", ["-threads:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]))
     has_big = spec.detect_fps is not None and spec.person_width is not None and fds.person is not None
     has_pv = spec.preview_dir is not None
     has_lf = spec.latest and fds.latest is not None and not (spec.share_latest and has_big)
@@ -151,18 +151,23 @@ def _cascade_branches(
             if spec.person_jpeg
             else ["-f", "image2pipe", "-c:v", "bmp", "-pix_fmt", "bgr24", f"pipe:{fds.person}"]
         )
+        # Два последовательных fps берут середину интервала (кадр 2, 7, … при 5 → 1).
+        # Считаем от первого кадра общей ветки, как _person_pairs. Без passthrough
+        # кодировщик мог бы заполнить пропуски копиями и сдвинуть номера следующих кадров.
+        select = f"select='not(mod(n,{spec.person_ratio}))'"
+        big_out = ["-threads:v", "1", "-fps_mode", "passthrough", *big_out]
         if spec.share_latest and has_pv:
             assert spec.preview_dir is not None
-            nodes.append(("hi", f"fps={big_fps:g},scale={spec.person_width}:{big_h}:flags=fast_bilinear,split=2[big][pv_in]"))
+            nodes.append(("hi", f"{select},scale={spec.person_width}:{big_h}:flags=fast_bilinear,split=2[big][pv_in]"))
             pv_rate = f"fps={PREVIEW_FPS:g}," if big_fps > PREVIEW_FPS else ""
             extra.append(f"[pv_in]{pv_rate}scale=-2:{tune.height}:flags=fast_bilinear,format=yuv420p[pv]")
             maps.append(("[big]", big_out))
             maps.append(("[pv]", preview_output_args(tune, spec.preview_dir.parent)))
             has_pv = False
         else:
-            nodes.append(("big", f"fps={big_fps:g},scale={spec.person_width}:{big_h}:flags=fast_bilinear[big]"))
+            nodes.append(("big", f"{select},scale={spec.person_width}:{big_h}:flags=fast_bilinear[big]"))
             maps.append(("[big]", big_out))
-    lf_out = ([] if full else ["-fps_mode", "passthrough"]) + [
+    lf_out = ["-threads:v", "1", *([] if full else ["-fps_mode", "passthrough"]),
         "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5", f"pipe:{fds.latest}",
     ] if has_lf else []
     lf_h = _height_16x9(LATEST_WIDTH)
@@ -214,7 +219,7 @@ def reader_command(binary: str, nice: str, spec: ReaderSpec, tune: PreviewTune, 
     else:
         labels = "".join(f"[{name}_in]" for name, _body in nodes)
         graph = [f"[0:v]{pre}split={len(nodes)}{labels}", *(f"[{name}_in]{body}" for name, body in nodes), *extra]
-    argv += ["-filter_complex", ";".join(graph)]
+    argv += ["-filter_complex_threads", "1", "-filter_complex", ";".join(graph)]
     for label, output in maps:
         argv += ["-map", label, *output]
     return argv

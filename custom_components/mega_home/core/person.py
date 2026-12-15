@@ -18,6 +18,7 @@ from typing import Any
 
 from . import nn
 
+Box = tuple[float, float, float, float]
 MODEL = Path(__file__).with_name("object_model.npz")
 # Один файл весов — два разрешения 16:9 под производительность контроллера.
 VARIANTS: dict[str, tuple[int, int]] = {
@@ -175,12 +176,28 @@ def _overlaps_motion(
     return False
 
 
+def _distinct_people(candidates: list[tuple[float, Box]]) -> list[Box]:
+    """Убираем повторные рамки одного человека от разных ячеек и масштабов только для показа."""
+    kept: list[Box] = []
+    for _, box in sorted(candidates, key=lambda pair: -pair[0]):
+        x, y, r, b = box
+        for left, top, right, bottom in kept:
+            overlap = max(0, min(r, right) - max(x, left)) * max(0, min(b, bottom) - max(y, top))
+            union = (r - x) * (b - y) + (right - left) * (bottom - top) - overlap
+            if overlap > 0.45 * union:
+                break
+        else:
+            kept.append(box)
+    return kept
+
+
 def detect_objects(
     np: Any,
     model: dict[str, Any],
     frame: Any,
     classes: dict[str, tuple[int, ...]] = DEFAULT_CLASSES,
     *,
+    people: list[Box] | None = None,
     threshold: float = 0.2,
     min_size: float = 0.0,
     motion_boxes: list[tuple[float, float, float, float]] | None = None,
@@ -212,6 +229,7 @@ def detect_objects(
     score_floor = max(float(threshold), 0.0)
     best: dict[str, tuple[float, tuple[float, float, float, float]]] = {}
 
+    candidates: list[tuple[float, Box]] = []
     for head, stride in zip(heads, strides):
         _, fh, fw = head.shape
         obj = head[4]
@@ -229,9 +247,10 @@ def detect_objects(
             cand_scores = scores[ys, xs]
             order = np.argsort(cand_scores)[::-1]
             cur_best = best[label][0] if label in best else 0.0
+            collect = people is not None and label == "person"
             for idx in order:
                 sc = float(cand_scores[idx])
-                if sc <= cur_best:
+                if not collect and sc <= cur_best:
                     break
                 gy, gx = int(ys[idx]), int(xs[idx])
                 cx = (gx + float(head[0, gy, gx])) * stride
@@ -252,10 +271,15 @@ def detect_objects(
                     box = (x0 * scale_from[0] / w_px, y0 * scale_from[1] / h_px, x1 * scale_from[0] / w_px, y1 * scale_from[1] / h_px)
                 else:
                     box = (x0, y0, x1, y1)
-                best[label] = (sc, box)
-                cur_best = sc
-                break
+                if sc > cur_best:
+                    best[label] = (sc, box)
+                    cur_best = sc
+                if not collect:
+                    break
+                candidates.append((sc, box))
 
+    if people is not None:
+        people.extend(_distinct_people(candidates))
     return best, src
 
 

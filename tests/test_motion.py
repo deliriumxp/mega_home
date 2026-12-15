@@ -223,8 +223,8 @@ def test_битый_jpeg_кадр_не_роняет_детекцию_людей(
     from mega_home.core import person
 
     model = person.load(np)
-    score, _spent = mo._person_score(np, model, b"not-a-valid-jpeg", (10, 10, 80, 80), 0.2)  # noqa: SLF001
-    assert score == 0.0
+    found, decoded, people, _spent = mo._detect_objects(np, model, b"not-a-valid-jpeg", person.DEFAULT_CLASSES, [(10, 10, 80, 80)], 0, 0.2)  # noqa: SLF001
+    assert (found, decoded, people) == ({}, None, [])
 
     watch = person.PersonWatch(every=0.2, threshold=0.5, frames=2, hold=10.0)
     emitted: list[str] = []

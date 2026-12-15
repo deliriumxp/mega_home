@@ -261,12 +261,12 @@ def test_текущее_событие_и_живые_координаты_отд
     camera = _camera(tmp_path)
     pipeline = camera.rec.pipelines["onvif-aa"]
     _motion(camera, True, BASE)
-    pipeline.person_box((44, 19, 88, 77))
+    pipeline.person_boxes([(44, 19, 88, 77)])
     pipeline.emit("person", {"person": "start", "score": 0.81}, ("image/jpeg", b"live-jpg"))
     camera.events.identify("Кирилл", BASE + 4)
     pipeline.faces.names["f_1"] = "Кирилл"
     pipeline.faces.boxes["f_1"] = [0.32, 0.22, 0.1, 0.12]
-    pipeline.person_box((88, 19, 132, 77))
+    pipeline.person_boxes([(88, 19, 132, 77)])
 
     async def scenario() -> tuple[list[dict], bytes, str, dict, list[dict]]:
         runner = await start_api(camera.rec)

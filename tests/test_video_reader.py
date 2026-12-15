@@ -138,7 +138,7 @@ def test_общий_поток_человека_и_кадра_с_каскадо�
     graph = _value(argv, "-filter_complex")
     assert "pipe:9" not in argv and "pipe:5" in argv
     assert "fps=5,split=2[det_in][hi_in]" in graph
-    assert "fps=1,scale=640:360:flags=fast_bilinear,split=2[big][pv_in]" in graph
+    assert "select='not(mod(n,5))',scale=640:360:flags=fast_bilinear,split=2[big][pv_in]" in graph
     assert "[pv_in]fps=0.5,scale=-2:180:flags=fast_bilinear,format=yuv420p[pv]" in graph
 
 
@@ -160,7 +160,7 @@ def test_крупный_кадр_в_такт_сводки_с_маленьким(
     camera = _camera({"main": MAIN, "sub": SUB}, None, {"stream": "sub", "fps": 4, "person": {"every": 2}})
     (sub,) = reader_plan(camera, CACHE, True)
     assert sub.person_ratio == 8
-    assert "fps=0.5,scale=640:360:flags=fast_bilinear[big]" in _value(reader_command("ffmpeg", "", sub, PreviewTune(), ReaderFds(5, 9)), "-filter_complex")
+    assert "select='not(mod(n,8))',scale=640:360:flags=fast_bilinear[big]" in _value(reader_command("ffmpeg", "", sub, PreviewTune(), ReaderFds(5, 9)), "-filter_complex")
 
 
 def test_приоритет_ниже_дома() -> None:
@@ -176,3 +176,33 @@ def test_лица_без_людей_читают_свежий_кадр_без_у
     argv = reader_command("ffmpeg", "", spec, PreviewTune(), ReaderFds(None, 4))
     graph = _value(argv, "-filter_complex")
     assert "fps=2,scale=640" in graph and "[pv_in]fps=0.5," in graph
+
+
+def test_номера_кадров_ffmpeg_совпадают_при_разных_частотах(tmp_path: Path) -> None:
+    import io
+    import shutil
+    import subprocess
+    import pytest
+    from PIL import Image
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("нужен ffmpeg")
+    # Номер в яркости кадра переживает JPEG. Вход с ненулевой меткой, оба выхода — как в доме.
+    for fps, every in [(5, 1), (4, 2), (5, 0.2)]:
+        camera = _camera({"sub": SUB}, None, {"stream": "sub", "fps": fps, "person": {"every": every}})
+        (spec,) = reader_plan(camera, CACHE, False)
+        argv = reader_command("ffmpeg", "", spec, PreviewTune(), ReaderFds(5, 9))
+        tail = argv[argv.index("-filter_complex_threads"):]
+        assert tail[:2] == ["-filter_complex_threads", "1"]
+        assert tail.count("-threads:v") == tail.count("-map")
+        outputs = {"pipe:1": "gray", "pipe:5": "big", "pipe:9": "latest"}
+        command = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+                   "-s", "64x36", "-r", str(fps), "-itsoffset", "2.2", "-i", "-"]
+        pixels = 64 * 36
+        raw = b"".join(bytes([16 + i * 6]) * pixels + bytes([128]) * (pixels // 2) for i in range(30))
+        subprocess.run(command + [outputs.get(v, v) for v in tail], input=raw, cwd=tmp_path, check=True, timeout=10)
+        gray = (tmp_path / "gray").read_bytes()[::176 * 96]
+        big = (tmp_path / "big").read_bytes().split(b"\xff\xd9")[:-1]
+        ids = [round(Image.open(io.BytesIO(f + b"\xff\xd9")).getpixel((10, 10))[0] * 219 / 255 / 6) for f in big]
+        assert len(ids) >= 3
+        assert ids == [round((v - 16) / 6) for v in gray[::spec.person_ratio]]

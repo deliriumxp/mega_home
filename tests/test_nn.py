@@ -124,3 +124,51 @@ print(json.dumps({{"limited": limited, "thread": dt, "proc": dp}}))
     assert data["limited"] >= 1
     assert data["thread"] > 0
     assert data["proc"] / data["thread"] <= 1.25, f"Скрытая нагрузка фоновых потоков BLAS: {data}"
+
+
+def test_одновременный_старт_камер_читает_веса_однократно(monkeypatch, tmp_path: Path) -> None:
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    calls = []
+
+    def read(_np, path):
+        calls.append(path)
+        time.sleep(0.02)
+        return {"ops": []}
+
+    monkeypatch.setattr(nn, "_cache", {})
+    monkeypatch.setattr(nn, "_read_graph", read)
+    path = tmp_path / "test.npz"
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda _: nn.load_graph(None, path), range(6)))
+    assert calls == [path]
+    assert all(result is results[0] for result in results)
+
+
+def test_свёртки_и_максимум_совпадают_с_прежним_порядком_float32() -> None:
+    np = nn.import_numpy()
+    rng = np.random.default_rng(42)
+    x = rng.normal(size=(10, 9, 12)).astype(np.float32)
+    padded = np.pad(x, ((0, 0), (1, 1), (1, 1)))
+    windows = np.lib.stride_tricks.sliding_window_view(padded, (3, 3), axis=(1, 2))[:, ::2, ::2]
+    op = {"op": "conv", "in": [0], "out": 1, "s": 2, "p": [1] * 4}
+
+    def run(**params):
+        return nn.run_graph(np, {"ops": [{**op, **params}], "outputs": [1]}, x)[0]
+
+    dw = rng.normal(size=(10, 3, 3)).astype(np.float32)
+    expected = windows[:, :, :, 0, 0] * dw[:, 0, 0, None, None]
+    for i in range(1, 9):
+        y, z = divmod(i, 3)
+        expected += windows[:, :, :, y, z] * dw[:, y, z, None, None]
+    assert run(dw=dw).tobytes() == expected.tobytes()
+    # Последний блок неполный, пять групп по два канала.
+    gw = rng.normal(size=(5, 3, 18)).astype(np.float32)
+    cols = windows.transpose(0, 3, 4, 1, 2).copy().reshape(5, 18, -1)
+    assert run(gw=gw, gk=(5, 2, 3, 3)).tobytes() == (gw @ cols).tobytes()
+    for k in (5, 9, 13):
+        pad = (k // 2, k // 2)
+        src = np.pad(x, ((0, 0), pad, pad), constant_values=-1e30)
+        expected = np.lib.stride_tricks.sliding_window_view(src, (k, k), axis=(1, 2)).max(axis=(-2, -1))
+        assert run(op="maxpool", k=k, s=1, p=[k // 2] * 4).tobytes() == expected.tobytes()

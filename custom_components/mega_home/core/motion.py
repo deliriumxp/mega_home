@@ -37,6 +37,7 @@ from typing import Any, Callable, NamedTuple
 
 from . import host_load, latest_frame, person
 from .const import LOGGER
+from .person import DEFAULT_CLASSES, Box
 
 WIDTH, HEIGHT, CELL = 176, 96, 8
 # Умолчания раздела `person` описания (менеджер шлёт их данными — подстройка без релиза дома). Ширина
@@ -276,15 +277,15 @@ class MotionLoop:
         on_share: Callable[[float, float], None] | None = None,
         on_person_shot: Callable[[bytes], None] | None = None,
         on_person_score: Callable[[float], None] | None = None,
-        on_person_box: Callable[[tuple[float, float, float, float]], None] | None = None,
+        on_person_boxes: Callable[[list[Box]], None] | None = None,
         on_object_best: Callable[[str, float, bytes | None], None] | None = None,
         detect_sem: asyncio.Semaphore | None = None,
         load_key: str = "",
         person_load_key: str = "",
         person: tuple[Any, Any, PersonTune] | None = None,
     ) -> None:
-        self.np, self.emit, self.on_motion, self.on_share, self.on_person_shot, self.on_person_score, self.on_person_box, self.on_object_best, self.detect_sem, self.load_key = (
-            np, emit, on_motion, on_share, on_person_shot, on_person_score, on_person_box, on_object_best, detect_sem, load_key,
+        self.np, self.emit, self.on_motion, self.on_share, self.on_person_shot, self.on_person_score, self.on_person_boxes, self.on_object_best, self.detect_sem, self.load_key = (
+            np, emit, on_motion, on_share, on_person_shot, on_person_score, on_person_boxes, on_object_best, detect_sem, load_key,
         )
         self.person_load_key = person_load_key or load_key
         self.detector = Detector(
@@ -302,7 +303,7 @@ class MotionLoop:
         # самой, детекция дома нужна для объектов и лиц (`motionEvents: false`), и строк движения дважды нет.
         self.publish = spec.get("motionEvents") is not False
         self.watch, self.model, self.tune = person if person is not None else (None, None, PersonTune())
-        self.classes: dict[str, tuple[int, ...]] = dict(self.tune.classes) if self.tune.classes else dict(person_mod_classes())
+        self.classes: dict[str, tuple[int, ...]] = dict(self.tune.classes) if self.tune.classes else dict(DEFAULT_CLASSES)
         self.watches: dict[str, Any] = {}
         holds = dict(self.tune.holds)
         if self.watch is not None:
@@ -375,11 +376,11 @@ class MotionLoop:
                 self._last_detect = now
                 if self.detect_sem is not None:
                     async with self.detect_sem:
-                        found, decoded, spent = await loop.run_in_executor(
+                        found, decoded, people, spent = await loop.run_in_executor(
                             None, _detect_objects, self.np, self.model, frame, self.classes, boxes, self.tune.min_size, min_thr,
                         )
                 else:
-                    found, decoded, spent = await loop.run_in_executor(
+                    found, decoded, people, spent = await loop.run_in_executor(
                         None, _detect_objects, self.np, self.model, frame, self.classes, boxes, self.tune.min_size, min_thr,
                     )
                 host_load.spent(self.person_load_key, spent)
@@ -387,9 +388,8 @@ class MotionLoop:
                     hit = found.get(label)
                     value, best_box = hit if hit is not None else (0.0, None)
                     started = w.seen(value, now)
-                    if label == "person" and w.present and best_box is not None and value >= w.threshold:
-                        if self.on_person_box is not None:
-                            self.on_person_box(best_box)
+                    if label == "person" and self.on_person_boxes is not None:
+                        self.on_person_boxes(people if w.present and value >= w.threshold else [])
                     if started and best_box is not None:
                         picture = await loop.run_in_executor(None, _person_shot, decoded if decoded is not None else frame, best_box, self.tune)
                         self.emit(label, {label: "start", "score": round(value, 3)}, ("image/jpeg", picture) if picture else None)
@@ -437,13 +437,9 @@ class MotionLoop:
             self.on_motion(on, time.time())
 
 
-def person_mod_classes() -> dict[str, tuple[int, ...]]:
-    return dict(person.DEFAULT_CLASSES)
-
-
 def _parse_classes(raw: Any) -> tuple[tuple[str, tuple[int, ...]], ...]:
     if not isinstance(raw, dict):
-        return tuple(person.DEFAULT_CLASSES.items())
+        return tuple(DEFAULT_CLASSES.items())
     out: list[tuple[str, tuple[int, ...]]] = []
     for key, vals in raw.items():
         if not isinstance(key, str) or not key.isascii() or not key.isidentifier() or len(key) > 24 or key in ("motion", "face"):
@@ -453,7 +449,7 @@ def _parse_classes(raw: Any) -> tuple[tuple[str, tuple[int, ...]], ...]:
         cids = tuple(int(v) for v in vals if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 80)
         if cids:
             out.append((key, cids))
-    return tuple(out) if out else tuple(person.DEFAULT_CLASSES.items())
+    return tuple(out) if out else tuple(DEFAULT_CLASSES.items())
 
 
 def _parse_holds(raw: Any) -> tuple[tuple[str, float], ...]:
@@ -545,7 +541,7 @@ def _person_pairs(big: deque[tuple[int, Any]], boxes: deque[tuple[int, Any]], ra
 
     ⚠ По номеру, а не по времени прихода: два выхода одного ffmpeg приходят пачками (пять маленьких и
     крупный разом, проба 2026-10-24), а идущий человек за секунду уходит на сотню пикселей — вырез из
-    кадра другого момента мимо (0,13 вместо 0,9). Оба выхода режет `fps` от первого кадра: крупный № j —
+    кадра другого момента мимо (0,13 вместо 0,9). После общего `fps` фильтр `select` считает от нуля: крупный № j —
     тот же момент, что маленький № j·ratio."""
     if not big or big[0][0] * ratio > index:
         return []
@@ -557,27 +553,6 @@ def _person_pairs(big: deque[tuple[int, Any]], boxes: deque[tuple[int, Any]], ra
     return out
 
 
-def _scaled(frame: Any, box: tuple[int, int, int, int]) -> tuple[float, float, float, float]:
-    """Рамка движения (кадр 176×96) → пиксели крупного кадра."""
-    height, width = frame.shape[:2]
-    sx, sy = width / WIDTH, height / HEIGHT
-    return box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy
-
-
-def _person_score(np: Any, model: Any, frame: Any, box: tuple[int, int, int, int], margin: float) -> tuple[float, float]:
-    """Уверенность сети и время потока (в исполнителе)."""
-    began = time.thread_time()
-    try:
-        if isinstance(frame, (bytes, bytearray)):
-            value = person.score(np, model, frame, box, margin, scale_from=(WIDTH, HEIGHT))
-        else:
-            value = person.score(np, model, frame, _scaled(frame, box), margin)
-    except (OSError, ValueError) as err:
-        LOGGER.debug("Кадр «человек» не разобрался: %s", err)
-        value = 0.0
-    return value, time.thread_time() - began
-
-
 def _detect_objects(
     np: Any,
     model: Any,
@@ -586,17 +561,18 @@ def _detect_objects(
     boxes: list[tuple[int, int, int, int]],
     min_size: float,
     threshold: float,
-) -> tuple[dict[str, tuple[float, tuple[float, float, float, float]]], Any, float]:
+) -> tuple[dict[str, tuple[float, Box]], Any, list[Box], float]:
     """Найти движущиеся объекты всех включённых типов за один проход сети (в исполнителе)."""
     began = time.thread_time()
+    people: list[Box] = []
     try:
         found, decoded = person.detect_objects(
-            np, model, frame, classes, threshold=threshold, min_size=min_size, motion_boxes=boxes, scale_from=(WIDTH, HEIGHT),
+            np, model, frame, classes, people=people, threshold=threshold, min_size=min_size, motion_boxes=boxes, scale_from=(WIDTH, HEIGHT),
         )
     except (OSError, ValueError) as err:
         LOGGER.debug("Кадр детектора объектов не разобрался: %s", err)
         found, decoded = {}, None
-    return found, decoded, time.thread_time() - began
+    return found, decoded, people, time.thread_time() - began
 
 
 def _person_shot(frame: Any, box: tuple[float, float, float, float], tune: PersonTune) -> bytes | None:

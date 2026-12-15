@@ -163,7 +163,7 @@ class Recorder:
                 self._where = None
                 await self._storage_from(Path(""), None, False, 0, PreviewTune())
                 return
-            self.faces = video.faces
+            self.faces = await self.env.run(face.prepare_profiles, video.faces) if video.faces else ()
             where = (video.storage, json.dumps(video.mount, sort_keys=True), video.local, video.limit, video.preview)
             # ⚠ Хранилище то же — пересоздаются только изменившиеся камеры: правка маски одной камеры перезапускала все,
             # каждая теряла предзапись, детектор калибровался заново (ревью 2026-10-27).

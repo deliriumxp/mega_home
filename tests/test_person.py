@@ -172,7 +172,7 @@ def _person_run(
         if min_size <= 0.0 or mo.box_share(box) >= min_size:
             for k, v in row.items():
                 found[k] = (v, box)
-        return found, frame, 0.001
+        return found, frame, [box] if "person" in found else [], 0.001
 
     monkeypatch.setattr(mo, "_detect_objects", fake_detect)
     ctx = _Ctx()
@@ -440,3 +440,18 @@ def test_event_frame_отдаёт_свежий_ram_и_no_store_пока_метк
             assert "immutable" in r3.headers["Cache-Control"]
 
     asyncio.run(scenario())
+
+
+def test_рамки_нескольких_людей_без_дублей_не_меняют_победителя(monkeypatch) -> None:
+    head = np.zeros((85, 6, 10), dtype=np.float32)
+    for x, dx, score in [(2, 0, .9), (3, -.9, .8), (6, 0, .7), (9, 0, .6)]:
+        head[0, 2, x], head[4, 2, x], head[5, 2, x] = dx, score, 1
+    monkeypatch.setattr(person.nn, "run_graph", lambda *_: [head, head])
+    model = {"graph": {"strides": (32, 32)}, "width": 320, "height": 192}
+    frame = np.zeros((192, 320, 3), dtype=np.uint8)
+    motion = [(0, 0, 224, 192)]
+    people = []
+    orig, _ = person.detect_objects(np, model, frame, motion_boxes=motion)
+    found, _ = person.detect_objects(np, model, frame, motion_boxes=motion, people=people)
+    assert found == orig
+    assert people == [found["person"][1], (176, 48, 208, 80)]

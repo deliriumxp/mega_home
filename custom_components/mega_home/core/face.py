@@ -28,7 +28,7 @@ _DST_5 = (
 MIN_FACE_PX = 28
 MAX_FACES_PER_FRAME = 5
 
-from .nn import limit_blas_threads, load_graph, run_graph  # noqa: F401
+from .nn import import_numpy, limit_blas_threads, load_graph, run_graph  # noqa: F401
 
 
 def _iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
@@ -246,6 +246,12 @@ def _exclude(rgb: Any, polygons: Any) -> Any:
     return mask
 
 
+def prepare_profiles(profiles: tuple[dict[str, Any], ...]) -> tuple[dict[str, Any], ...]:
+    """Общие для всех камер эталоны. Пересобираются в исполнителе при смене конфига."""
+    np = import_numpy()
+    return tuple({**p, "vectors": tuple(np.asarray(v, dtype=np.float32) for v in p["vectors"])} for p in profiles)
+
+
 def recognize_jpeg(
     np: Any,
     raw: bytes,
@@ -264,7 +270,6 @@ def recognize_jpeg(
     except (OSError, ValueError):
         return {"match": None, "face": None, "faces": [], "detMs": 0.0, "recMs": 0.0, "spent": time.thread_time() - began}
     det = load_graph(np, DET_MODEL)
-    rec = load_graph(np, REC_MODEL)
     t0 = time.perf_counter()
     faces = detect(np, det, rgb, score_thr=0.6, max_w=320)
     if excluded is not None:
@@ -292,6 +297,7 @@ def recognize_jpeg(
     if not eligible:
         return {"match": None, "face": largest_info, "faces": [], "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began}
 
+    rec = load_graph(np, REC_MODEL)
     t1 = time.perf_counter()
     items: list[dict[str, Any]] = []
     for fscore, fbox, pts in eligible:

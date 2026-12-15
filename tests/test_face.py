@@ -337,3 +337,39 @@ def test_исключения_закрыты_до_детекции_и_не_по�
     mask = [[[0, 0], [0.5, 0], [0.5, 1], [0, 1]]]
     result = face.recognize_jpeg(np, buf.getvalue(), (), mask=mask)
     assert [f["face"]["box"][0] for f in result["faces"]] == [0.625]
+
+
+def test_эталоны_подготовлены_один_раз_и_сеть_лица_ждёт_крупного_лица(monkeypatch) -> None:
+    raw = ({"id": "p", "name": "Имя", "vectors": [[0.1, 0.2]]},)
+    prepared = face.prepare_profiles(raw)
+    ref = prepared[0]["vectors"][0]
+    assert ref.dtype == np.float32 and np.asarray(ref, dtype=np.float32) is ref
+    assert isinstance(raw[0]["vectors"][0], list)
+    reads = []
+    monkeypatch.setattr(face, "load_graph", lambda _np, path: reads.append(path))
+    monkeypatch.setattr(face, "detect", lambda *_a, **_kw: [(0.8, (10, 10, 20, 20), None)])
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64)).save(buf, "JPEG")
+    assert face.recognize_jpeg(np, buf.getvalue(), prepared)["faces"] == []
+    assert reads == [face.DET_MODEL]
+
+
+def test_живые_рамки_отделены_от_удержания_датчика_и_имени(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from mega_home.core import video_pipeline
+
+    plan = SimpleNamespace(id="onvif-aa", record=None, detect=SimpleNamespace(params={"person": {}, "face": {}}))
+    pipe = video_pipeline.CameraPipeline(SimpleNamespace(publish=lambda *_a, **_kw: None), plan, tmp_path)
+    assert pipe.live_detect()["faceBoxes"] == pipe.live_detect()["personBoxes"] == []
+    pipe.emit("person", {"person": "start"}, None)
+    pipe.person_boxes([(0, 0, 44, 96), (88, 24, 132, 72)])
+    box = [.3, .2, .15, .12]
+    pipe.faces._observe(np, {"faces": [{"face": {"box": box, "w": 96, "h": 43}, "vector": [1]}]}, 1, 1)
+    live = pipe.live_detect()
+    assert live["personBoxes"] == [[0, 0, .25, 1], [.5, .25, .25, .5]]
+    assert live["personBox"] == live["personBoxes"][0]
+    assert live["faceBoxes"] == [box] and not live["faces"]
+    monkeypatch.setattr(video_pipeline.time, "monotonic", lambda: float("inf"))
+    stale = pipe.live_detect()
+    assert stale["person"] and stale["personBox"] is None
+    assert stale["personBoxes"] == stale["faceBoxes"] == []

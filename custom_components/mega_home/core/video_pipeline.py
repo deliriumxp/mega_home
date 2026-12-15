@@ -83,9 +83,12 @@ class CameraPipeline:
         self._loops: dict[str, motion.MotionLoop] = {}
         self._consumers: dict[str, list[Any]] = {}
         self.faces = FaceWatch(self)
+        options = plan.detect.params.get("person") if plan.detect else None
+        self._people_enabled = isinstance(options, dict) and "person" in dict(motion._parse_classes(options.get("classes")))
         self._person_active = False
         self._active_objects: set[str] = set()
-        self._person_box: list[float] | None = None
+        self._person_boxes: list[list[float]] = []
+        self._boxes_until = 0.0
 
     def latest(self) -> tuple[bytes, float] | None:
         return self.frame.jpeg()
@@ -114,7 +117,7 @@ class CameraPipeline:
         elif state == "stop":
             if event == "person":
                 self._person_active = False
-                self._person_box = None
+                self._person_boxes = []
             else:
                 self._active_objects.discard(event)
             if self.record is not None:
@@ -133,21 +136,22 @@ class CameraPipeline:
         if self.record is not None:
             self.record.events.note_score("person", value)
 
-    def person_box(self, box: tuple[float, float, float, float]) -> None:
-        x1, y1, x2, y2 = box
-        w = max((x2 - x1) / motion.WIDTH, 0.0)
-        h = max((y2 - y1) / motion.HEIGHT, 0.0)
-        if w <= 0 or h <= 0:
-            return
-        nx = round(min(max(x1 / motion.WIDTH, 0.0), 1.0), 4)
-        ny = round(min(max(y1 / motion.HEIGHT, 0.0), 1.0), 4)
-        nw, nh = round(min(w, 1.0 - nx), 4), round(min(h, 1.0 - ny), 4)
-        self._person_box = [nx, ny, nw, nh]
+    def person_boxes(self, boxes: list[tuple[float, float, float, float]]) -> None:
+        # Удержание датчика длится десятки секунд. У координат на видео свой короткий срок.
+        self._boxes_until = time.monotonic() + 2.0
+        self._person_boxes = [
+            [round(x / motion.WIDTH, 4), round(y / motion.HEIGHT, 4),
+             round((r - x) / motion.WIDTH, 4), round((b - y) / motion.HEIGHT, 4)]
+            for x, y, r, b in boxes if r > x and b > y
+        ]
 
     def live_detect(self) -> dict[str, Any]:
+        boxes = self._person_boxes if self._person_active and time.monotonic() < self._boxes_until else []
         return {
             "person": self._person_active,
-            "personBox": self._person_box,
+            "personBox": boxes[0] if boxes else None,
+            **({"personBoxes": boxes} if self._people_enabled else {}),
+            **({"faceBoxes": self.faces.live_boxes()} if self.faces.threshold is not None else {}),
             "faces": [
                 {"id": pid, "name": name, "box": self.faces.boxes.get(pid)}
                 for pid, name in self.faces.names.items()
@@ -309,7 +313,7 @@ class CameraPipeline:
             np, params, emit=self.emit, on_motion=self.motion_changed if drives_marks else None, on_share=self.share,
             on_person_shot=self.person_shot,
             on_person_score=self.person_score,
-            on_person_box=self.person_box,
+            on_person_boxes=self.person_boxes,
             on_object_best=self.object_best,
             detect_sem=getattr(self.rec, "detect_sem", None),
             load_key=f"cam:{self.plan.id}:{spec.key}",
