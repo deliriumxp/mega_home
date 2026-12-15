@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
 import os
 import shutil
 import time
@@ -26,7 +25,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from . import go2rtc_streams, motion
+from . import go2rtc_streams, motion, nn
 from .activity import ActivityBuckets
 from .const import LOGGER
 from .face_watch import FaceWatch
@@ -301,7 +300,7 @@ class CameraPipeline:
     async def _detection(self, spec: ReaderSpec, proc: asyncio.subprocess.Process, loop: Any, person_r: int | None) -> list[Any]:
         assert self.plan.detect is not None
         params = self.plan.detect.params
-        np = await loop.run_in_executor(None, importlib.import_module, "numpy")
+        np = await loop.run_in_executor(None, nn.import_numpy)
         watch, model, tune = await motion._person_setup(loop, np, params)  # noqa: SLF001
         # Окно метки записи открывается собственной детекцией, если у камеры нет своей подписки на движение
         # (`camera_motion`), даже когда `motionEvents: false` (постоянная запись + распознавание объектов).

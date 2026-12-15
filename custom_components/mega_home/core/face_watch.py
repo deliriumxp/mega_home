@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
 import time
 from typing import TYPE_CHECKING, Any
 
-from . import face, host_load
+from . import face, host_load, nn
 from .const import LOGGER
 
 if TYPE_CHECKING:
@@ -73,7 +72,7 @@ class FaceWatch:
         loop = asyncio.get_running_loop()
         rec = self.pipe.rec
         try:
-            np = await rec.env.run(importlib.import_module, "numpy")
+            np = await rec.env.run(nn.import_numpy)
             last_frame = 0.0
             while loop.time() < self.until:
                 async with rec.face_sem:

@@ -7,47 +7,81 @@ MobileFaceNet). Модели грузятся лениво в одном экз�
 
 from __future__ import annotations
 
+import importlib
 import json
+import os
 import threading
 from pathlib import Path
 from typing import Any
 
+from .const import LOGGER
+
 _cache: dict[str, dict[str, Any]] = {}
 _cache_lock = threading.Lock()
 _blas_limited = False
+_blas_calls = 0
+_BLAS_SETTERS = (
+    "scipy_openblas_set_num_threads64_",
+    "scipy_openblas_set_num_threads32_",
+    "scipy_openblas_set_num_threads",
+    "openblas_set_num_threads64_",
+    "openblas_set_num_threads",
+    "bli_thread_set_num_threads",
+    "MKL_Set_Num_Threads",
+)
 
 
-def limit_blas_threads() -> None:
-    """Ограничить потоки OpenBLAS до 1: на мелких матрицах нейросетей многопоточный BLAS тормозит в 1.5–3×."""
-    global _blas_limited
-    if _blas_limited:
-        return
-    _blas_limited = True
-    try:
-        import ctypes  # noqa: PLC0415
-
-        libs: list[str | None] = [None]
+def limit_blas_threads() -> int:
+    """Ограничить потоки BLAS до 1: на мелких матрицах нейросетей многопоточность тормозит и сжигает ядра вхолостую."""
+    global _blas_limited, _blas_calls
+    with _cache_lock:
+        if _blas_limited:
+            return _blas_calls
         try:
-            for line in Path("/proc/self/maps").read_text(encoding="utf-8", errors="ignore").splitlines():
-                if "openblas" in line.lower() and ".so" in line:
-                    p = line.split()[-1]
-                    if p not in libs:
-                        libs.append(p)
-        except OSError:
-            pass
-        for path in libs:
+            import ctypes  # noqa: PLC0415
+
+            found: list[str] = []
             try:
-                lib = ctypes.CDLL(path)
+                for line in Path("/proc/self/maps").read_text(encoding="utf-8", errors="ignore").splitlines():
+                    parts = line.split(None, 5)
+                    if len(parts) < 6:
+                        continue
+                    path = parts[5].strip()
+                    low = path.lower()
+                    if path.startswith("/") and ".so" in low and ("blas" in low or "blis" in low or "mkl_rt" in low) and path not in found:
+                        found.append(path)
             except OSError:
-                continue
-            for sym in ("openblas_set_num_threads", "scipy_openblas_set_num_threads"):
-                fn = getattr(lib, sym, None)
-                if fn is not None:
-                    fn.argtypes = [ctypes.c_int]
-                    fn(1)
-                    return
-    except Exception:  # noqa: BLE001
-        pass
+                pass
+            limited = 0
+            for path in [None, *found]:
+                try:
+                    lib = ctypes.CDLL(path)
+                except OSError:
+                    continue
+                for sym in _BLAS_SETTERS:
+                    fn = getattr(lib, sym, None)
+                    if fn is not None:
+                        fn.argtypes = [ctypes.c_int]
+                        fn(1)
+                        limited += 1
+            if limited > 0:
+                _blas_limited, _blas_calls = True, limited
+            elif found:
+                LOGGER.warning("Не удалось ограничить потоки BLAS: %s", ", ".join(found))
+                _blas_limited = True
+            return limited
+        except Exception:  # noqa: BLE001
+            return 0
+
+
+def import_numpy() -> Any:
+    """Импортировать numpy с однопоточным BLAS до создания пула фоновых потоков."""
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("BLIS_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    np = importlib.import_module("numpy")
+    limit_blas_threads()
+    return np
 
 
 def load_graph(np: Any, path: Path) -> dict[str, Any]:

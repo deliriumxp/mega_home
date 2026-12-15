@@ -492,9 +492,8 @@ def _file_size(path: Any) -> int:
 async def _face_embed(request: web.Request) -> web.Response:
     """Извлечь вектор лица из загруженного фото на самом контроллере (инсталлятор, некоммерческий тест)."""
     import base64  # noqa: PLC0415
-    import importlib  # noqa: PLC0415
 
-    from . import face  # noqa: PLC0415
+    from . import face, nn  # noqa: PLC0415
 
     recorder: Recorder = request.app[_RECORDER]
     body = await _body(request)
@@ -508,7 +507,7 @@ async def _face_embed(request: web.Request) -> web.Response:
     if len(raw) > 3 * 1024**2:
         return web.json_response({"ok": False, "error": "изображение слишком большое (до 3 МБ)"}, status=400)
     try:
-        np = await recorder.env.run(importlib.import_module, "numpy")
+        np = await recorder.env.run(nn.import_numpy)
     except ImportError:
         return web.json_response({"ok": False, "error": "в системе нет numpy"}, status=503)
     async with recorder.face_sem:
