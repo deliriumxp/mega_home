@@ -59,8 +59,16 @@ class DoorCall:
     started: float = field(default_factory=time)
     talk: str = ""
     bridge: str = ""
-    # Сетевой адрес отправителя — как пришёл; пусто, если диалплан его не дал.
+    # Сетевой адрес отправителя — как пришёл. Пусто, если диалплан его не дал.
     peer: str = ""
+    # Телефон резервирует вызов до первого запроса ARI. Разговор начался только
+    # после добавления обоих каналов. Отказ тоже резервирует вызов до StasisEnd.
+    connected: bool = False
+    rejecting: bool = False
+
+    @property
+    def waiting(self) -> bool:
+        return not self.talk and not self.rejecting
 
     @property
     def key(self) -> str:
@@ -120,14 +128,14 @@ class DoorCalls:
         вызову, которого нет.
         """
         for call in list(self._calls.values()):
-            self._emit("ended" if call.talk else "cancel", call.payload())
+            self._emit("ended" if call.connected else "cancel", call.payload())
         self._calls.clear()
 
     def state(self) -> dict[str, Any]:
         return {
             "connected": self.connected,
             "calls": [
-                {"caller": c.caller, "since": round(c.started), "talking": bool(c.talk)}
+                {"caller": c.caller, "since": round(c.started), "talking": c.connected}
                 for c in self._calls.values()
             ],
             "history": list(self.history),
@@ -214,27 +222,35 @@ class DoorCalls:
 
     async def _answer(self, phone: str, target: str = "") -> None:
         """Телефон набрал `answer`: соединяем с вызовом `target` или последним звонящим."""
-        waiting = [c for c in self._calls.values() if not c.talk and (not target or c.panel == target)]
+        waiting = [c for c in self._calls.values() if c.waiting and (not target or c.panel == target)]
         if not waiting:
             # Гость ушёл, пока жилец открывал приложение, или трубку взял другой.
             await self._hangup(phone, "normal")
             return
         call = max(waiting, key=lambda c: c.started)
         call.talk = phone
-        await self._request("POST", f"/channels/{call.panel}/answer")
-        await self._request("POST", f"/channels/{phone}/answer")
+        if not await self._join(call):
+            LOGGER.warning("SIP-мост: не удалось соединить каналы вызова %s", call.panel)
+            await self._finish(call, "failure")
+            return
+        call.connected = True
+        self._emit("answered", call.payload())
+
+    async def _join(self, call: DoorCall) -> bool:
+        # Успех без тела — {}, ошибка — None. После сбоя следующего шага нет.
+        for channel in (call.panel, call.talk):
+            if await self._request("POST", f"/channels/{channel}/answer") is None:
+                return False
         bridge = await self._request("POST", "/bridges", {"type": "mixing"})
         call.bridge = str((bridge or {}).get("id") or "")
         if not call.bridge:
-            LOGGER.warning("SIP-мост: мост не создан — разговора не будет")
-            await self._finish(call, "failure")
-            return
-        await self._request(
+            return False
+        result = await self._request(
             "POST",
             f"/bridges/{call.bridge}/addChannel",
-            {"channel": f"{call.panel},{phone}"},
+            {"channel": f"{call.panel},{call.talk}"},
         )
-        self._emit("answered", call.payload())
+        return result is not None
 
     async def reject(self, call_id: str) -> bool:
         """Жилец отказался: гасим НАШЕ плечо вызова, не трогая остальные.
@@ -255,28 +271,30 @@ class DoorCalls:
         исход, а не ошибка.
         """
         call = self._calls.get(call_id)
-        if call is None:
+        if call is None or not call.waiting:
             return False
-        # Событие «отмена» и уборку даст `StasisEnd` этого же канала — второй
-        # источник того же события разошёлся бы с первым.
-        await self._hangup(call.panel, "busy")
-        return True
+        call.rejecting = True
+        # До StasisEnd запоздалый ответ с другого телефона уже не принимаем.
+        sent = False
+        try:
+            sent = await self._hangup(call.panel, "busy")
+            return sent
+        finally:
+            call.rejecting = sent
 
     async def _ended(self, channel_id: str) -> None:
-        call = self._calls.get(channel_id)
+        call = self._calls.get(channel_id) or next(
+            (c for c in self._calls.values() if c.talk == channel_id), None
+        )
         if call is not None:
-            self._emit("ended" if call.talk else "cancel", call.payload())
             await self._finish(call, "normal")
-            return
-        for call in list(self._calls.values()):
-            if call.talk == channel_id:
-                # Жилец положил трубку — разговор окончен и для гостя.
-                self._emit("ended", call.payload())
-                await self._finish(call, "normal")
-                return
 
     async def _finish(self, call: DoorCall, reason: str) -> None:
-        self._calls.pop(call.panel, None)
+        # При ошибке соединения StasisEnd придёт уже после удаления вызова.
+        # Итог публикует тот, кто его снял, ровно один раз и до сетевой уборки.
+        if self._calls.pop(call.panel, None) is None:
+            return
+        self._emit("ended" if call.connected else "cancel", call.payload())
         if call.bridge:
             await self._request("DELETE", f"/bridges/{call.bridge}")
         for channel_id in (call.panel, call.talk):
@@ -285,9 +303,9 @@ class DoorCalls:
 
     # --- ARI ----------------------------------------------------------------
 
-    async def _hangup(self, channel_id: str, reason: str) -> None:
+    async def _hangup(self, channel_id: str, reason: str) -> bool:
         # 404 здесь норма: сторона, что повесила трубку первой, уже ушла.
-        await self._request("DELETE", f"/channels/{channel_id}", {"reason": reason})
+        return await self._request("DELETE", f"/channels/{channel_id}", {"reason": reason}) is not None
 
     async def _request(
         self, method: str, path: str, params: dict[str, str] | None = None
@@ -304,10 +322,13 @@ class DoorCalls:
                     if resp.status != 404:
                         LOGGER.debug("SIP-мост: %s %s → %s", method, path, resp.status)
                     return None
-                if resp.content_type == "application/json":
-                    return await resp.json()
-                return {}
-        except (aiohttp.ClientError, TimeoutError) as err:
+                # ARI отвечает на answer/addChannel без тела. Даже при заголовке
+                # JSON это успех, иначе пустой ответ не отличить от ошибки.
+                if resp.status == 204 or resp.content_type != "application/json":
+                    return {}
+                data = await resp.json()
+                return data if isinstance(data, dict) else None
+        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
             LOGGER.debug("SIP-мост: %s %s не выполнен: %s", method, path, err)
             return None
 

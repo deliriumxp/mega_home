@@ -191,3 +191,91 @@ def test_чужой_номер_в_stasis_отбивается() -> None:
     calls = _Calls()
     _run(calls, _start("x1", "что-то"))
     assert calls.sent == [("DELETE", "/channels/x1", {"reason": "unallocated"})]
+
+
+def test_отказ_после_ответа_не_роняет_разговор() -> None:
+    calls = _Calls()
+    _run(calls, _start("p", "panel"), _start("t", "answer"))
+    assert not asyncio.run(calls.reject("p"))
+    assert not any(method == "DELETE" for method, *_ in calls.sent)
+    assert calls.state()["calls"][0]["talking"]
+
+
+def test_захват_вызова_до_первого_ответа_ari() -> None:
+    async def race(reject_first: bool) -> None:
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        class Calls(_Calls):
+            async def _request(self, method, path, params=None):
+                if path in ("/channels/p", "/channels/p/answer"):
+                    started.set()
+                    await resume.wait()
+                return await super()._request(method, path, params)
+
+        calls = Calls()
+        await calls.handle(_start("p", "panel"))
+        answer = _start("t", "answer")
+        first = asyncio.create_task(calls.reject("p") if reject_first else calls.handle(answer))
+        await started.wait()
+        assert not calls.state()["calls"][0]["talking"]
+        assert not await calls.reject("p")
+        if reject_first:
+            await calls.handle(answer)
+        resume.set()
+        await first
+        if reject_first:
+            await calls.handle(_start("t2", "answer"))
+            assert all(method != "POST" or path.endswith("/ring") for method, path, _ in calls.sent)
+            await calls.handle(_end("p"))
+            assert [kind for kind, _ in calls.events] == ["call", "cancel"]
+        else:
+            assert [kind for kind, _ in calls.events] == ["call", "answered"]
+
+    asyncio.run(race(True))
+    asyncio.run(race(False))
+
+
+def test_сбой_любого_шага_соединения_снимает_вызов_один_раз() -> None:
+    steps = ["/channels/p/answer", "/channels/t/answer", "/bridges", "/bridges/br1/addChannel"]
+    for failed in steps:
+        class Calls(_Calls):
+            async def _request(self, method, path, params=None):
+                result = await super()._request(method, path, params)
+                return None if path == failed else result
+
+        calls = Calls()
+        _run(calls, _start("p", "panel"), _start("t", "answer"), _end("t"), _end("p"))
+        assert [kind for kind, _ in calls.events] == ["call", "cancel"]
+        assert not calls.state()["calls"]
+        assert [p for m, p, _ in calls.sent if m == "POST"][1:] == steps[:steps.index(failed) + 1]
+        deleted = [p for m, p, _ in calls.sent if m == "DELETE"]
+        assert deleted == (["/bridges/br1"] if failed == steps[-1] else []) + ["/channels/p", "/channels/t"]
+
+
+def test_ошибка_отказа_не_блокирует_ответ() -> None:
+    class Calls(_Calls):
+        async def _request(self, method, path, params=None):
+            if method == "DELETE":
+                return None
+            return await super()._request(method, path, params)
+
+    calls = Calls()
+    _run(calls, _start("p", "panel"))
+    assert not asyncio.run(calls.reject("p"))
+    _run(calls, _start("t", "answer"))
+    assert [kind for kind, _ in calls.events] == ["call", "answered"]
+
+
+def test_ari_без_тела_и_повреждённый_ответ() -> None:
+    from unittest.mock import MagicMock
+
+    session = MagicMock()
+    resp = session.request.return_value.__aenter__.return_value
+    resp.status = 204
+    resp.content_type = "application/json"
+    calls = DoorCalls(session, 8188, "x")
+    assert asyncio.run(calls._request("POST", "/channels/p/answer")) == {}
+    resp.json.assert_not_called()
+    resp.status = 200
+    resp.json.side_effect = ValueError()
+    assert asyncio.run(calls._request("POST", "/bridges")) is None
