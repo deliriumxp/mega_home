@@ -211,15 +211,13 @@ class EventMarks:
         self.marks = [m for m in self.marks if not (m.recorded and m.stop is not None and not m.dirty)]
         return out
 
-    def active_rows(self, start: float, stop: float, labels: set[str] | None = None) -> list[dict[str, Any]]:
+    def active_rows(self, start: float, stop: float, labels: set[str] | None = None, persons: set[str] | None = None) -> list[dict[str, Any]]:
         """Открытые или ещё не сброшенные на диск метки в окне `[start, stop)` для показа идущих событий."""
         out: list[dict[str, Any]] = []
         for mark in self.marks:
             if mark.stop is not None and not (mark.recorded and mark.dirty):
                 continue
-            if not (start <= mark.start < stop):
-                continue
-            if labels and not (labels & set(mark.labels)):
+            if not (start <= mark.start < stop) or not _matches(set(mark.labels), mark.person, labels, persons):
                 continue
             out.append({**mark.row(), "frame": mark.picture is not None or mark.has_frame})
         return out
@@ -254,8 +252,15 @@ def write(items: list[tuple[Path, dict[str, Any], bytes | None]]) -> None:
             out.write(json.dumps({**row, "frame": frame.is_file()}) + "\n")
 
 
-def read(root: Path, start: float, stop: float, labels: set[str] | None = None) -> list[dict[str, Any]]:
-    """Записанные метки с началом в `[start, stop)` (секунды), новые первыми; `labels` — только с одним из ярлыков."""
+def _matches(row_labels: set[str] | frozenset[str], row_person: str | None, labels: set[str] | None, persons: set[str] | None) -> bool:
+    if not persons:
+        return not labels or bool(labels & row_labels)
+    hit = bool(row_person and (persons & {p.strip() for p in row_person.split(",") if p.strip()}))
+    return hit or bool(((labels or set()) - {"person"}) & row_labels)
+
+
+def read(root: Path, start: float, stop: float, labels: set[str] | None = None, persons: set[str] | None = None) -> list[dict[str, Any]]:
+    """Записанные метки с началом в `[start, stop)` (секунды), новые первыми; `labels`/`persons` — отбор по ярлыкам и именам."""
     days = sorted({day_of(start), day_of(stop)} | {day_of(at) for at in range(int(start), int(stop), 86400)})
     rows: dict[str, dict[str, Any]] = {}
     start_ms, stop_ms = start * 1000, stop * 1000
@@ -274,12 +279,10 @@ def read(root: Path, start: float, stop: float, labels: set[str] | None = None) 
                 except ValueError:
                     continue
                 if isinstance(row, dict):
-                    row_start = int(row.get("start") or 0)
-                    row_labels = frozenset(row.get("labels") or ())
-                    parsed[str(row.get("id"))] = (row_start, row, row_labels)
+                    parsed[str(row.get("id"))] = (int(row.get("start") or 0), row, frozenset(row.get("labels") or ()))
             closed_day_put("events", day_dir, parsed)
         for key, (row_start, row, row_labels) in parsed.items():
-            if start_ms <= row_start < stop_ms and (not labels or bool(labels & row_labels)):
+            if start_ms <= row_start < stop_ms and _matches(row_labels, row.get("person"), labels, persons):
                 rows[key] = row
     return sorted(rows.values(), key=lambda row: -int(row["start"]))
 

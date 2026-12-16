@@ -297,3 +297,37 @@ def test_текущее_событие_и_живые_координаты_отд
     assert live["person"] is True and live["personBox"][0] == 0.5 and live["personBox"][2] == 0.25
     assert live["faces"][0]["name"] == "Кирилл" and live["faces"][0]["box"][0] == 0.32
     assert after == []
+
+
+def test_events_отбирает_по_именам_persons_до_лимита_и_в_паре_с_другими_ярлыками(tmp_path: Path) -> None:
+    camera = _camera(tmp_path)
+    # 1: Кирилл и Анна; 2: Иван; 3: Животное; 4: незнакомый человек.
+    for offset, fn in [
+        (0, lambda: (camera.events.identify("Кирилл", BASE + 1), camera.events.identify("Анна", BASE + 2))),
+        (30, lambda: camera.events.identify("Иван", BASE + 31)),
+        (60, lambda: camera.events.label("animal", None, BASE + 61, 0.8)),
+        (90, lambda: camera.events.label("person", None, BASE + 91, 0.9)),
+    ]:
+        camera.events.open(BASE + offset, None)
+        fn()
+        camera.events.close(BASE + offset + 5)
+        camera.events.recorded(BASE + offset, BASE + offset + 5, 0, 0)
+    recorder_events.write(camera.events.take())
+
+    async def scenario() -> tuple[list[dict], list[dict], list[dict]]:
+        runner = await start_api(camera.rec)
+        try:
+            async with TestClient(TestServer(runner.app)) as client:
+                q = f"/events?camera=onvif-aa&from={BASE - 60}&to={BASE + 200}"
+                only_kirill = (await (await client.get(f"{q}&labels=person&persons=Кирилл")).json())["events"]
+                anna_animal = (await (await client.get(f"{q}&labels=person,animal&persons=Анна")).json())["events"]
+                nobody = (await (await client.get(f"{q}&labels=person&persons=Олег")).json())["events"]
+                return only_kirill, anna_animal, nobody
+        finally:
+            await runner.cleanup()
+            services.unregister(rec.SERVICE)
+
+    only_kirill, anna_animal, nobody = asyncio.run(scenario())
+    assert [r.get("person") for r in only_kirill] == ["Кирилл, Анна"]
+    assert len(anna_animal) == 2 and {"animal" in r["labels"] for r in anna_animal} == {True, False}
+    assert nobody == []
