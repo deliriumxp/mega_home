@@ -125,3 +125,66 @@ def test_смена_версии_диалплана_у_работающего_м
     bridge._ready, bridge._written = True, {"asterisk/pjsip.conf": "1"}
     bridge.apply(DIALPLAN_CONFIG)
     assert host.spawned == ["mega_home sip bridge"]
+
+
+def test_reconcile_дочитывает_отключение_пришедшее_во_время_старта(tmp_path: Path) -> None:
+    store = _store_with_dialplan(tmp_path / "assets")
+    host = FakeHost(root=tmp_path)
+    bridge = sb.SipBridge(host, store)
+    bridge._wanted = True
+    bridge._dialplan_versions = sb._dialplan_versions(DIALPLAN_CONFIG)
+    stopped = []
+
+    async def fake_start(versions=None):  # noqa: ANN001
+        bridge._ready = True
+        bridge._written = dict(versions or {})
+        # Посреди старта пришёл конфиг с выключением моста.
+        bridge._wanted = False
+
+    async def fake_stop():
+        bridge._ready = False
+        stopped.append(True)
+
+    bridge._async_start = fake_start  # type: ignore[method-assign]
+    bridge._async_stop = fake_stop  # type: ignore[method-assign]
+    asyncio.run(bridge._async_reconcile())
+    assert stopped == [True]
+    assert bridge.is_running() is False
+
+
+def test_неудачный_core_reload_не_затирает_версию_для_повтора(tmp_path: Path) -> None:
+    store = _store_with_dialplan(tmp_path / "assets")
+    host = FakeHost(root=tmp_path)
+    bridge = sb.SipBridge(host, store)
+    bridge._root = tmp_path / "sip"
+    bridge._wanted = True
+    bridge._ready = True
+    bridge._written = {"asterisk/pjsip.conf": "0", "asterisk/extensions.conf": "0", "asterisk/ari.conf": "0"}
+    bridge._dialplan_versions = sb._dialplan_versions(DIALPLAN_CONFIG)
+
+    async def fail_ctl(_cmd: str):
+        return None
+
+    bridge._async_ctl = fail_ctl  # type: ignore[method-assign]
+    asyncio.run(bridge._async_reconcile())
+    assert bridge._written["asterisk/pjsip.conf"] == "0"
+
+
+def test_падение_asterisk_снимает_вызовы_и_планирует_перезапуск(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    host = FakeHost(root=tmp_path)
+    bridge = sb.SipBridge(host, AssetStore(tmp_path))
+    proc = MagicMock()
+    proc.returncode = 137
+    bridge._proc = proc
+    bridge._ready = True
+    bridge._wanted = True
+    bridge.calls = MagicMock()
+    bridge.calls.stop = AsyncMock()
+
+    asyncio.run(bridge._on_proc_exit(proc))
+    assert bridge.is_running() is False
+    assert "137" in bridge.state()["why"]
+    bridge.calls.stop.assert_awaited_once()
+    assert "mega_home sip restart" in host.spawned

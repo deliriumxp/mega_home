@@ -207,7 +207,7 @@ def test_захват_вызова_до_первого_ответа_ari() -> Non
 
         class Calls(_Calls):
             async def _request(self, method, path, params=None):
-                if path in ("/channels/p", "/channels/p/answer"):
+                if path in ("/channels/p", "/channels/t/answer"):
                     started.set()
                     await resume.wait()
                 return await super()._request(method, path, params)
@@ -235,9 +235,30 @@ def test_захват_вызова_до_первого_ответа_ari() -> Non
     asyncio.run(race(False))
 
 
-def test_сбой_любого_шага_соединения_снимает_вызов_один_раз() -> None:
-    steps = ["/channels/p/answer", "/channels/t/answer", "/bridges", "/bridges/br1/addChannel"]
-    for failed in steps:
+def test_сбой_телефона_или_моста_не_гасит_звонок_панели() -> None:
+    """Сбой ответа телефона или создания моста ДО ответа панели оставляет панель звонить мониторам."""
+    for failed in ("/channels/t1/answer", "/bridges"):
+        class Calls(_Calls):
+            async def _request(self, method, path, params=None):
+                result = await super()._request(method, path, params)
+                return None if path == failed else result
+
+        calls = Calls()
+        _run(calls, _start("p", "panel"), _start("t1", "answer"))
+        assert [kind for kind, _ in calls.events] == ["call"]
+        assert len(calls.state()["calls"]) == 1 and not calls.state()["calls"][0]["talking"]
+        assert ("POST", "/channels/p/answer", None) not in calls.sent
+        assert ("DELETE", "/channels/p", {"reason": "failure"}) not in calls.sent
+        assert ("DELETE", "/channels/t1", {"reason": "failure"}) in calls.sent
+        # Другой телефон может ответить на тот же звонок, пока панель звонит.
+        _run(calls, _start("t2", "answer"))
+        if failed == "/channels/t1/answer":
+            assert [kind for kind, _ in calls.events] == ["call", "answered"]
+
+
+def test_сбой_ответа_панели_или_соединения_снимает_вызов_один_раз() -> None:
+    steps = ["/channels/t/answer", "/bridges", "/channels/p/answer", "/bridges/br1/addChannel"]
+    for failed in ("/channels/p/answer", "/bridges/br1/addChannel"):
         class Calls(_Calls):
             async def _request(self, method, path, params=None):
                 result = await super()._request(method, path, params)
@@ -249,7 +270,43 @@ def test_сбой_любого_шага_соединения_снимает_вы
         assert not calls.state()["calls"]
         assert [p for m, p, _ in calls.sent if m == "POST"][1:] == steps[:steps.index(failed) + 1]
         deleted = [p for m, p, _ in calls.sent if m == "DELETE"]
-        assert deleted == (["/bridges/br1"] if failed == steps[-1] else []) + ["/channels/p", "/channels/t"]
+        assert deleted == ["/bridges/br1", "/channels/p", "/channels/t"]
+
+
+def test_ошибка_ring_не_публикует_призрачный_вызов() -> None:
+    class Calls(_Calls):
+        async def _request(self, method, path, params=None):
+            if path.endswith("/ring"):
+                return None
+            return await super()._request(method, path, params)
+
+    calls = Calls()
+    _run(calls, _start("p1", "panel", peer="192.168.88.90"))
+    assert calls.events == []
+    assert calls.state()["calls"] == []
+    assert calls._last_call == {}
+
+
+def test_зависший_вызов_без_stasis_end_снимается_по_сроку() -> None:
+    calls = _Calls()
+    calls.configure({"maxRingSec": 30, "callCooldownSec": 0.5})
+    _run(calls, _start("p1", "panel", peer="192.168.88.90"))
+    calls._calls["p1"].started_mono -= 40.0
+    calls._last_call["192.168.88.90"] -= 40.0
+    _run(calls, _start("p2", "panel", peer="192.168.88.90"))
+    assert [kind for kind, _ in calls.events] == ["call", "cancel", "call"]
+    assert list(calls._calls) == ["p2"]
+
+
+def test_адрес_отправителя_разбирает_ipv6_и_транк() -> None:
+    calls = _Calls()
+    _run(
+        calls,
+        {"type": "StasisStart", "args": ["panel", "[::1]:5060"], "channel": {"id": "p1", "caller": {"number": "1"}}},
+        {"type": "StasisStart", "args": ["panel", "999222@192.168.88.100:5060"], "channel": {"id": "p2", "caller": {"number": "999222"}}},
+    )
+    assert calls.events[0][1]["peer"] == "::1"
+    assert calls.events[1][1]["peer"] == "999222@192.168.88.100"
 
 
 def test_ошибка_отказа_не_блокирует_ответ() -> None:
