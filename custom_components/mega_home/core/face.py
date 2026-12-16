@@ -337,7 +337,8 @@ def recognize_jpeg(np: Any, raw: bytes, profiles: tuple[dict[str, Any], ...], th
             for ref in profile.get("vectors") or ():
                 if len(ref) != len(vec):
                     continue
-                sim = float(np.dot(vec, np.asarray(ref, dtype=np.float32)))
+                ref_arr = ref if isinstance(ref, np.ndarray) and ref.dtype == np.float32 else np.asarray(ref, dtype=np.float32)
+                sim = float(np.dot(vec, ref_arr))
                 if sim > best_sim:
                     best_sim, best_profile = sim, profile
         match = (

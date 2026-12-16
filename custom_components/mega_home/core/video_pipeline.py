@@ -146,9 +146,10 @@ class CameraPipeline:
             for x, y, r, b in boxes if r > x and b > y
         ]
 
-    def live_detect(self) -> dict[str, Any]:
+    def live_detect(self, *, watch: bool = False) -> dict[str, Any]:
         now = time.monotonic()
-        self._live_until = now + self._live_watch_s
+        if watch:
+            self._live_until = now + self._live_watch_s
         boxes = self._person_boxes if now < self._boxes_until else []
         return {
             "person": self._person_active,

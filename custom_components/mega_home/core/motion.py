@@ -64,8 +64,9 @@ class Detector:
         lightning: float = 0.8,
         alpha: float = 0.01,
         mask: Any = None,
+        need_boxes: bool = True,
     ) -> None:
-        self.np, self.threshold, self.area, self.lightning, self.alpha = np, threshold, area, lightning, alpha
+        self.np, self.threshold, self.area, self.lightning, self.alpha, self.need_boxes = np, threshold, area, lightning, alpha, need_boxes
         # ⚠ Порога размера у движения нет, как у Frigate: его `contour_area` — шум в 10 точек (здесь — `area`
         # окна), а размер объекта (`min_area`) проверяется у рамки ОБЪЕКТА. Порог по изменившимся точкам
         # (0.5.38–0.6.5) отсекал людей целиком: у идущего человека меняется 1,6–5,3 % кадра при пороге
@@ -147,6 +148,7 @@ class Detector:
             self.calibrating = False
         if share > self.lightning:
             self.calibrating = True
+            self.contrast_at = -1
         rate = 0.2 if self.calibrating else self.alpha
         # Фон впитывает кадр с движением, только если оно держится (Frigate: 10 кадров) — так
         # оставленная машина за полминуту становится фоном, а идущий человек — нет.
@@ -159,7 +161,7 @@ class Detector:
             self.box = None
             self.boxes = []
             self._live_history.clear()
-        elif live is not None:
+        elif live is not None and self.need_boxes:
             self._live_history.append(live)
             union = self._live_history[0].copy()
             for prev in list(self._live_history)[1:]:
@@ -289,7 +291,7 @@ class MotionLoop:
             np, emit, on_motion, on_share, on_person_shot, on_person_score, on_person_boxes, on_object_best, live_watch, detect_sem, load_key,
         )
         self.person_load_key = person_load_key or load_key
-        self.detector = Detector(np, threshold=_number(spec, "threshold", 30, 5, 120), area=int(_number(spec, "area", 6, 1, 256)), lightning=_number(spec, "lightning", 0.8, 0.1, 1.0), alpha=_number(spec, "alpha", 0.01, 0.001, 0.5), mask=spec.get("mask"))
+        self.detector = Detector(np, threshold=_number(spec, "threshold", 30, 5, 120), area=int(_number(spec, "area", 6, 1, 256)), lightning=_number(spec, "lightning", 0.8, 0.1, 1.0), alpha=_number(spec, "alpha", 0.01, 0.001, 0.5), mask=spec.get("mask"), need_boxes=person is not None)
         fps, self.need, self.off_s = _number(spec, "fps", 5, 1, 10), int(_number(spec, "frames", 2, 1, 50)), _number(spec, "offDelay", 30, 1, 600)
         # Движение публикуется, если описание не сказало иначе: у камеры, чьё движение приходит от неё
         # самой, детекция дома нужна для объектов и лиц (`motionEvents: false`), и строк движения дважды нет.
@@ -352,17 +354,16 @@ class MotionLoop:
         if self.watches:
             # Все области движения передаются детектору для пересечения с рамками объектов; `minSize`
             # применяется к фактической рамке найденного объекта (а не к пятну движения).
-            self.boxes.append((self.index, list(self.detector.boxes)))
-        if share is None:
-            return
+            self.boxes.append((self.index, [] if share is None else list(self.detector.boxes)))
         now = loop.time()
-        self.moving = self.moving + 1 if share else 0
-        if share:
-            self.last_motion, self.peak = now, max(self.peak, share)
-        if not self.active and self.moving >= self.need:
-            self.active = True
-            self._changed(True, {"state": "start", "share": round(share, 4)})
-        elif self.active and now - self.last_motion >= self.off_s:
+        if share is not None:
+            self.moving = self.moving + 1 if share else 0
+            if share:
+                self.last_motion, self.peak = now, max(self.peak, share)
+            if not self.active and self.moving >= self.need:
+                self.active = True
+                self._changed(True, {"state": "start", "share": round(share, 4)})
+        if self.active and now - self.last_motion >= self.off_s:
             self._stop(now)
         if self.active and share and self.on_share is not None:
             # Сила движения для ленты архива (`activity.py`) — только внутри окна, как полоса движения.

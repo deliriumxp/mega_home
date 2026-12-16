@@ -125,7 +125,8 @@ def _read_graph(np: Any, path: Path) -> dict[str, Any]:
                             item["w2"] = np.ascontiguousarray(w.transpose(0, 3, 1, 2).reshape(cout, cin_g * kh * kw))
                             item["k"] = (kh, kw)
                     elif item["g"] == cout and cin_g == 1:
-                        item["dw"] = np.ascontiguousarray(w.reshape(cout, kh, kw))
+                        item["dw"] = np.ascontiguousarray(w.reshape(cout, 1, kh * kw))
+                        item["dk"] = (kh, kw)
                     else:
                         g = item["g"]
                         cout_g = cout // g
@@ -190,18 +191,21 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
                 y = (item["w2"] @ col.reshape(c * kh * kw, oh * ow)).reshape(-1, oh, ow)
                 del col  # Матрица первого слоя не нужна до конца графа.
             elif "dw" in item:
-                # einsum только умножает на коэффициент канала. Суммируем в прежнем порядке float32.
+                # Развёртка по блокам каналов → пакетный BLAS SGEMM (быстрее цикла einsum при ограниченной памяти).
                 dw = item["dw"]
-                kh, kw = dw.shape[1], dw.shape[2]
+                kh, kw = item["dk"]
                 oh, ow = (sh - kh) // s + 1, (sw - kw) // s + 1
-                y = np.empty((c, oh, ow), dtype=np.float32)
-                tmp = np.empty_like(y)
-                np.einsum("ijk,i->ijk", src[:, 0 : oh * s : s, 0 : ow * s : s], dw[:, 0, 0], out=y)
-                for dy in range(kh):
-                    for dx in range(kw):
-                        if dy or dx:
-                            np.einsum("ijk,i->ijk", src[:, dy : dy + oh * s : s, dx : dx + ow * s : s], dw[:, dy, dx], out=tmp)
-                            y += tmp
+                block = min(c, max(1, 524_288 // max(kh * kw * oh * ow, 1)))
+                y = np.empty((c, 1, oh * ow), dtype=np.float32)
+                col = np.empty((block, kh, kw, oh, ow), dtype=np.float32)
+                for i in range(0, c, block):
+                    count = min(c - i, block)
+                    for dy in range(kh):
+                        for dx in range(kw):
+                            col[:count, dy, dx] = src[i : i + count, dy : dy + oh * s : s, dx : dx + ow * s : s]
+                    np.matmul(dw[i : i + count], col[:count].reshape(count, kh * kw, oh * ow), out=y[i : i + count])
+                del col
+                y = y.reshape(c, oh, ow)
             else:
                 g, cin_g, kh, kw = item["gk"]
                 oh, ow = (sh - kh) // s + 1, (sw - kw) // s + 1
@@ -231,8 +235,8 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
             else:
                 y = np.maximum(inp, 0.0)
         elif op == "silu":
-            y = np.clip(inp, np.float32(-50.0), np.float32(50.0))
-            np.negative(y, out=y)
+            y = np.negative(inp)
+            np.minimum(y, np.float32(50.0), out=y)
             np.exp(y, out=y)
             y += np.float32(1.0)
             np.divide(inp, y, out=y)
@@ -247,11 +251,12 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
                 y = np.maximum(inp, 0.0)
                 y += neg
         elif op == "sigmoid":
-            y = np.clip(inp, np.float32(-50.0), np.float32(50.0))
-            np.negative(y, out=y)
+            y = inp if in0 in drops else np.empty_like(inp)
+            np.negative(inp, out=y)
+            np.minimum(y, np.float32(50.0), out=y)
             np.exp(y, out=y)
             y += np.float32(1.0)
-            np.divide(np.float32(1.0), y, out=y)
+            np.reciprocal(y, out=y)
         elif op == "maxpool":
             k, s = item.get("k", 2), item["s"]
             pt, pl, pb, pr = item.get("p") or (0, 0, 0, 0)
@@ -279,11 +284,15 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
         elif op == "upsample2":
             y = np.repeat(np.repeat(inp, 2, axis=1), 2, axis=2)
         elif op == "add":
+            in1 = item["in"][1]
             if in0 in drops:
-                inp += reg[item["in"][1]]
+                inp += reg[in1]
                 y = inp
+            elif in1 in drops:
+                y = reg[in1]
+                y += inp
             else:
-                y = inp + reg[item["in"][1]]
+                y = inp + reg[in1]
         elif op == "concat":
             y = np.concatenate([reg[tid] for tid in item["in"]], axis=0)
         elif op == "flatten":

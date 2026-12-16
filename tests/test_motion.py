@@ -288,7 +288,10 @@ def test_живой_просмотр_держит_рамку_неподвижн�
     monkeypatch.setattr("mega_home.core.video_pipeline.time.monotonic", lambda: now_t[0])
     pipe.person_boxes([(10.0, 10.0, 80.0, 90.0)])
     now_t[0] = 104.0
-    live = pipe.live_detect()
+    # Пассивный опрос (`watch=False`, например из `ops.states`) не должен будить `_live_until`.
+    passive = pipe.live_detect()
+    assert len(passive["personBoxes"]) == 1 and pipe._live_until == 0.0
+    live = pipe.live_detect(watch=True)
     assert len(live["personBoxes"]) == 1
     assert pipe._live_until == 107.0
 
@@ -373,5 +376,30 @@ def test_присутствие_людей_животных_и_машин_пер
         await run.frame(_frame())
         assert seen_calls and seen_calls[-1] == ({"vehicle", "animal"}, None)
         assert all(w.last_hit > now - 1.0 for w in run.watches.values())
+
+    asyncio.run(scenario())
+
+
+def test_кадры_повторы_не_вешают_таймауты_движения_и_объектов():
+    from mega_home.core import person as ps
+
+    async def scenario():
+        now = asyncio.get_running_loop().time()
+        emitted: list[tuple[str, dict[str, Any]]] = []
+        watch = ps.PersonWatch(every=1.0, threshold=0.5, frames=1, hold=5.0)
+        watch.present, watch.last_hit = True, now - 10.0
+        run = mo.MotionLoop(
+            np, {"fps": 5, "frames": 1, "offDelay": 5},
+            emit=lambda ev, data, _f: emitted.append((ev, data)),
+            person=(watch, object(), mo.PersonTune()),
+        )
+        # Подаём два одинаковых кадра: второй вернёт share=None, но оба таймаута обязаны сработать.
+        same = _frame()
+        await run.frame(same)
+        run.active, run.last_motion = True, now - 10.0
+        await run.frame(same)
+        assert not run.active and not watch.present
+        assert ("motion", {"state": "stop", "share": 0.0}) in emitted
+        assert any(ev == "person" and data.get("person") == "stop" for ev, data in emitted)
 
     asyncio.run(scenario())
