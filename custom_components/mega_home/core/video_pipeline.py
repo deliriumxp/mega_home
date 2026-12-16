@@ -84,11 +84,11 @@ class CameraPipeline:
         self._consumers: dict[str, list[Any]] = {}
         self.faces = FaceWatch(self)
         options = plan.detect.params.get("person") if plan.detect else None
-        self._people_enabled = isinstance(options, dict) and "person" in dict(motion._parse_classes(options.get("classes")))
-        self._person_active = False
-        self._active_objects: set[str] = set()
-        self._person_boxes: list[list[float]] = []
-        self._boxes_until = 0.0
+        opts = options if isinstance(options, dict) else {}
+        self._people_enabled = isinstance(options, dict) and "person" in dict(motion._parse_classes(opts.get("classes")))
+        self._person_active, self._active_objects, self._person_boxes = False, set(), []
+        self._boxes_until, self._live_until = 0.0, 0.0
+        self._box_ttl_s, self._live_watch_s = motion._number(opts, "boxTtlSec", 5.0, 1.0, 30.0), motion._number(opts, "liveWatchSec", 3.0, 1.0, 15.0)
 
     def latest(self) -> tuple[bytes, float] | None:
         return self.frame.jpeg()
@@ -137,8 +137,8 @@ class CameraPipeline:
             self.record.events.note_score("person", value)
 
     def person_boxes(self, boxes: list[tuple[float, float, float, float]]) -> None:
-        # Удержание датчика длится десятки секунд. У координат на видео свой короткий срок.
-        self._boxes_until = time.monotonic() + 2.0
+        # Удержание датчика длится десятки секунд. У координат на видео свой срок из конфига.
+        self._boxes_until = time.monotonic() + self._box_ttl_s
         self._person_boxes = [
             [round(x / motion.WIDTH, 4), round(y / motion.HEIGHT, 4),
              round((r - x) / motion.WIDTH, 4), round((b - y) / motion.HEIGHT, 4)]
@@ -146,6 +146,7 @@ class CameraPipeline:
         ]
 
     def live_detect(self) -> dict[str, Any]:
+        self._live_until = time.monotonic() + self._live_watch_s
         boxes = self._person_boxes if self._person_active and time.monotonic() < self._boxes_until else []
         return {
             "person": self._person_active,
@@ -315,6 +316,7 @@ class CameraPipeline:
             on_person_score=self.person_score,
             on_person_boxes=self.person_boxes,
             on_object_best=self.object_best,
+            live_watch=lambda: time.monotonic() < self._live_until,
             detect_sem=getattr(self.rec, "detect_sem", None),
             load_key=f"cam:{self.plan.id}:{spec.key}",
             person_load_key=f"person:{self.plan.id}",

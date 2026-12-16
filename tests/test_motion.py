@@ -271,3 +271,56 @@ def test_движение_вне_маски_включает_лица_без_п�
         pipe.faces.close()
 
     asyncio.run(scenario())
+
+
+def test_живой_просмотр_держит_рамку_неподвижного_человека_и_не_прореживает_детектор(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from mega_home.core import person as ps
+    from mega_home.core.video_pipeline import CameraPipeline
+
+    # 1) Срок жизни рамки задаётся из конфига (по умолчанию 5 с) и переживает 3-секундный шаг.
+    params = {"person": {"classes": {"person": [0]}, "boxTtlSec": 5, "liveWatchSec": 3}}
+    plan = SimpleNamespace(id="hall", streams={}, detect=SimpleNamespace(params=params), record=None)
+    pipe = CameraPipeline(SimpleNamespace(publish=Mock()), plan, tmp_path)
+    pipe._person_active = True
+    now_t = [100.0]
+    monkeypatch.setattr("mega_home.core.video_pipeline.time.monotonic", lambda: now_t[0])
+    pipe.person_boxes([(10.0, 10.0, 80.0, 90.0)])
+    now_t[0] = 104.0
+    live = pipe.live_detect()
+    assert len(live["personBoxes"]) == 1
+    assert pipe._live_until == 107.0
+
+    # 2) Пока открыт live_watch: _detect_due не прореживается до 3 с, а при паузе движения обновляется рамка.
+    calls: list[Any] = []
+
+    def fake_detect(_np, _model, _frame, classes, boxes, _min_size, _thr):
+        calls.append((set(classes), boxes))
+        return {"person": (0.9, (10.0, 10.0, 80.0, 90.0))}, None, [(10.0, 10.0, 80.0, 90.0)], 0.001
+
+    monkeypatch.setattr(mo, "_detect_objects", fake_detect)
+
+    async def scenario():
+        now = asyncio.get_running_loop().time()
+        watch = ps.PersonWatch(every=1.0, threshold=0.5, frames=1, hold=30.0)
+        watch.present, watch.started_at, watch.last_hit, watch.checked = True, now - 20.0, now, now
+        watching = [False]
+        got_boxes: list[list[Any]] = []
+        run = mo.MotionLoop(
+            np, {"fps": 5, "frames": 1}, emit=Mock(), on_person_boxes=got_boxes.append,
+            live_watch=lambda: watching[0], person=(watch, object(), mo.PersonTune()),
+        )
+        run._last_detect = now
+        assert not run._detect_due(now + 1.5)
+        watching[0] = True
+        assert run._detect_due(now + 1.5)
+        for _ in range(55):
+            await run.frame(_frame())
+        run.big.append(((run.index + 1) // run.ratio, b"jpeg"))
+        run._last_detect = -1e9
+        await run.frame(_frame())
+        assert calls and calls[-1] == ({"person"}, None)
+        assert got_boxes and got_boxes[-1] == [(10.0, 10.0, 80.0, 90.0)]
+
+    asyncio.run(scenario())
