@@ -23,13 +23,15 @@ from . import connect
 from .ops_base import OpError
 
 CHUNK = 64 * 1024
+MIN_STEP = 256 * 1024
+MAX_DOWN_STEP = 8 * 1024 * 1024
+MAX_UP_STEP = 4 * 1024 * 1024
 DEFAULT_STREAMS = 4
 DEFAULT_DOWN_BYTES = 160 * 1024 * 1024
 DEFAULT_UP_BYTES = 96 * 1024 * 1024
 DEFAULT_DOWN_DURATION_MS = 3500
 DEFAULT_UP_DURATION_MS = 3000
 PING_COUNT = 3
-_PAYLOAD = os.urandom(CHUNK)
 
 
 class _BadInput(Exception):
@@ -153,26 +155,35 @@ class NetSpeed:
             return web.json_response({"error": str(err)}, status=400)
         if self._lock.locked():
             return web.json_response({"error": "замер скорости уже выполняется"}, status=409)
+        phase = ["ping"]
         async with self._lock:
             try:
-                result = await self._measure(spec)
+                result = await self._measure(spec, phase)
             except _UpstreamError as err:
                 return web.json_response({"error": str(err), "upstreamStatus": err.status}, status=502)
             except OpError as err:
                 return web.json_response({"error": err.message}, status=502)
             except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
-                return web.json_response({"error": f"ошибка связи с сервером замера: {type(err).__name__}"}, status=502)
+                return web.json_response(
+                    {"error": f"ошибка связи с сервером замера ({phase[0]}): {type(err).__name__}"}, status=502
+                )
         return web.json_response(result)
 
-    async def _measure(self, spec: dict[str, Any]) -> dict[str, Any]:
+    async def _measure(self, spec: dict[str, Any], phase_ref: list[str] | None = None) -> dict[str, Any]:
         base = spec["base_url"]
         headers = spec["headers"]
         streams: int = spec["streams"]
         async with await self._open_session(spec["host"], spec["port"]) as session:
+            if phase_ref is not None:
+                phase_ref[0] = "ping"
             ping_ms = await self._measure_ping(session, base, headers, streams)
+            if phase_ref is not None:
+                phase_ref[0] = "down"
             down_total, down_ms, down_slots = await self._measure_down(
                 session, base, headers, streams, spec["down_bytes"], spec["down_ms"]
             )
+            if phase_ref is not None:
+                phase_ref[0] = "up"
             up_total, up_ms, up_slots = await self._measure_up(
                 session, base, headers, streams, spec["up_bytes"], spec["up_ms"]
             )
@@ -221,32 +232,44 @@ class NetSpeed:
         first_at: float | None = None
         last_at: float | None = None
         slots: dict[int, int] = defaultdict(int)
-        timeout = aiohttp.ClientTimeout(total=duration_ms / 1000.0 + 5.0, sock_read=3.0)
+        last_err: Exception | None = None
+        req_timeout = aiohttp.ClientTimeout(total=15.0, sock_read=8.0)
 
         async def worker() -> None:
-            nonlocal total, first_at, last_at
-            url = f"{base}/down?bytes={per_stream}"
-            async with session.get(url, headers=headers, allow_redirects=False, timeout=timeout) as resp:
-                if resp.status >= 400:
-                    raise _UpstreamError(resp.status)
-                while True:
-                    left = deadline - time.monotonic()
-                    if left <= 0:
-                        break
-                    try:
-                        chunk = await asyncio.wait_for(resp.content.read(CHUNK), timeout=left)
-                    except asyncio.TimeoutError:
-                        break
-                    if not chunk:
-                        break
-                    now = time.monotonic()
-                    if first_at is None:
-                        first_at = now
-                    last_at = now
-                    total += len(chunk)
-                    slots[int(now * 10)] += len(chunk)
+            nonlocal total, first_at, last_at, last_err
+            done = 0
+            step = min(MIN_STEP, per_stream)
+            while done < per_stream:
+                left = deadline - time.monotonic()
+                if done > 0 and left < 0.2:
+                    break
+                req_bytes = min(step, per_stream - done)
+                req_start = time.monotonic()
+                try:
+                    async with session.get(
+                        f"{base}/down?bytes={req_bytes}",
+                        headers=headers,
+                        allow_redirects=False,
+                        timeout=req_timeout,
+                    ) as resp:
+                        if resp.status >= 400:
+                            raise _UpstreamError(resp.status)
+                        while chunk := await resp.content.read(CHUNK):
+                            now = time.monotonic()
+                            if first_at is None:
+                                first_at = now
+                            last_at = now
+                            total += len(chunk)
+                            slots[int(now * 10)] += len(chunk)
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
+                    last_err = err
+                    break
+                done += req_bytes
+                step = _adapt_step(step, req_bytes, time.monotonic() - req_start, deadline - time.monotonic(), MAX_DOWN_STEP)
 
         await asyncio.gather(*(worker() for _ in range(streams)))
+        if total == 0 and last_err is not None:
+            raise last_err
         wall_ms = max(1, round((time.monotonic() - started) * 1000))
         if first_at is not None and last_at is not None and last_at - first_at >= 0.005:
             elapsed_ms = round((last_at - first_at) * 1000)
@@ -264,39 +287,67 @@ class NetSpeed:
         duration_ms: int,
     ) -> tuple[int, int, dict[int, int]]:
         per_stream = max(1, math.ceil(up_bytes / streams))
+        payload_view = memoryview(os.urandom(min(MAX_UP_STEP, per_stream)))
         started = time.monotonic()
         deadline = started + duration_ms / 1000.0
         total = 0
-        max_ms = 0
+        max_worker_ms = 0
         slots: dict[int, int] = defaultdict(int)
-        timeout = aiohttp.ClientTimeout(total=duration_ms / 1000.0 + 10.0, sock_read=10.0)
-
-        async def gen():
-            sent = 0
-            while sent < per_stream and time.monotonic() < deadline:
-                take = min(CHUNK, per_stream - sent)
-                sent += take
-                yield _PAYLOAD[:take] if take < CHUNK else _PAYLOAD
+        last_err: Exception | None = None
+        req_timeout = aiohttp.ClientTimeout(total=18.0, sock_read=12.0)
 
         async def worker() -> None:
-            nonlocal total, max_ms
-            async with session.post(
-                f"{base}/up", data=gen(), headers=headers, allow_redirects=False, timeout=timeout
-            ) as resp:
-                if resp.status >= 400:
-                    raise _UpstreamError(resp.status)
-                data = await resp.json(content_type=None)
-                if not isinstance(data, dict):
-                    return
-                total += int(data.get("bytes") or 0)
-                max_ms = max(max_ms, int(data.get("elapsedMs") or 0))
-                raw_slots = data.get("slots")
-                if isinstance(raw_slots, list):
-                    for pair in raw_slots:
-                        if isinstance(pair, list) and len(pair) == 2:
-                            slots[int(pair[0])] += int(pair[1])
+            nonlocal total, max_worker_ms, last_err
+            done = 0
+            step = min(MIN_STEP, per_stream)
+            worker_ms = 0
+            while done < per_stream:
+                left = deadline - time.monotonic()
+                if done > 0 and left < 0.2:
+                    break
+                req_bytes = min(step, per_stream - done)
+                req_start = time.monotonic()
+                try:
+                    # Передача memoryview с известной длиной не даёт залить TCP-буфер чанками.
+                    async with session.post(
+                        f"{base}/up",
+                        data=payload_view[:req_bytes],
+                        headers=headers,
+                        allow_redirects=False,
+                        timeout=req_timeout,
+                    ) as resp:
+                        if resp.status >= 400:
+                            raise _UpstreamError(resp.status)
+                        data = await resp.json(content_type=None)
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
+                    last_err = err
+                    break
+                if isinstance(data, dict):
+                    total += int(data.get("bytes") or 0)
+                    worker_ms += int(data.get("elapsedMs") or 0)
+                    max_worker_ms = max(max_worker_ms, worker_ms)
+                    raw_slots = data.get("slots")
+                    if isinstance(raw_slots, list):
+                        for pair in raw_slots:
+                            if isinstance(pair, list) and len(pair) == 2:
+                                slots[int(pair[0])] += int(pair[1])
+                done += req_bytes
+                step = _adapt_step(step, req_bytes, time.monotonic() - req_start, deadline - time.monotonic(), MAX_UP_STEP)
 
         await asyncio.gather(*(worker() for _ in range(streams)))
+        if total == 0 and last_err is not None:
+            raise last_err
+        elapsed_slots = (max(slots) - min(slots)) * 100 if len(slots) >= 2 else 0
         wall_ms = max(1, round((time.monotonic() - started) * 1000))
-        elapsed_ms = max_ms if max_ms > 0 else (wall_ms if total > 0 else 0)
+        elapsed_ms = max(max_worker_ms, elapsed_slots)
+        if elapsed_ms <= 0:
+            elapsed_ms = wall_ms if total > 0 else 0
         return total, elapsed_ms, dict(slots)
+
+
+def _adapt_step(step: int, req_bytes: int, dt: float, rem: float, cap: int) -> int:
+    if dt <= 0:
+        return step
+    nxt = step * 4 if dt < 0.2 else (step * 2 if dt < 0.45 else step)
+    est = max(MIN_STEP, int((req_bytes / dt) * min(max(rem, 0.0), 1.0)))
+    return max(MIN_STEP, min(nxt, est, cap))
