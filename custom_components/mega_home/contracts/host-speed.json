@@ -1,0 +1,26 @@
+{
+  "_": "Образец ответа службы `host` по маршруту `POST /speed` (core/net_speed.py, дом 0.7.8+). Контракт с менеджером: спека `net-speed.contract.spec.ts` разбирает его своим кодом.",
+  "request": {
+    "url": "https://srv1.hthouse.ru/__speed",
+    "headers": {
+      "X-Speed-Token": "0123456789abcdef.1700000120.50331648.deadbeef"
+    },
+    "streams": 4,
+    "downBytes": 167772160,
+    "upBytes": 100663296,
+    "downDurationMs": 3500,
+    "upDurationMs": 3000
+  },
+  "response": {
+    "v": 1,
+    "at": 1700000060,
+    "pingMs": 58.4,
+    "downBps": 642500000,
+    "upBps": 318000000,
+    "downBytes": 167772160,
+    "upBytes": 100663296,
+    "downMs": 2480,
+    "upMs": 3002,
+    "streams": 4
+  }
+}

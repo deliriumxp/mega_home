@@ -248,7 +248,7 @@ def test_служба_host_только_менеджеру() -> None:
         try:
             assert services.resolve("host")
             assert [interval.total_seconds() for _action, interval in env.timers] == [60.0, 10.0]
-            for path in ("/load?since=0", "/%6Coad", "/x/../load", "/net"):
+            for path in ("/load?since=0", "/%6Coad", "/x/../load", "/net", "/speed"):
                 with pytest.raises(OpError, match="только менеджер") as err:
                     connect.with_service({"host": "host", "path": path}, bundle=True)
                 assert err.value.status == 403

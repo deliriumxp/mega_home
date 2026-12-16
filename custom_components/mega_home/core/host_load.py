@@ -36,6 +36,7 @@ from aiohttp import web
 from . import services
 from .host import Host
 from .net_quality import NetQuality
+from .net_speed import NetSpeed
 
 SERVICE = "host"
 STEP_S = 60
@@ -220,6 +221,7 @@ class HostLoad:
     def __init__(self, env: Host, own: str) -> None:
         self.env, self.own = env, own
         self.net = NetQuality(env)
+        self.speed = NetSpeed()
         self.samples: deque[dict[str, Any]] = deque(maxlen=KEEP)
         self.cpus = os.cpu_count() or 1
         self._prev: tuple[float, tuple[int, int] | None, dict[int, tuple[int, int, int, int]]] | None = None
@@ -231,6 +233,7 @@ class HostLoad:
         app = web.Application()
         app.router.add_get("/load", self._load)
         app.router.add_post("/net", self.net.handle)
+        app.router.add_post("/speed", self.speed.handle)
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
         await web.TCPSite(self._runner, "127.0.0.1", 0).start()
