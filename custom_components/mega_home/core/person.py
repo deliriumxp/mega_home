@@ -203,6 +203,7 @@ def detect_objects(
     motion_boxes: list[tuple[float, float, float, float]] | None = None,
     scale_from: tuple[int, int] | None = None,
     people_all: bool = False,
+    keep_labels: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, tuple[float, tuple[float, float, float, float]]], Any]:
     """Найти объекты запрошенных групп классов за один проход YOLOX-nano.
 
@@ -272,7 +273,7 @@ def detect_objects(
                     box = (x0, y0, x1, y1)
                 if collect and people_all:
                     candidates.append((sc, box))
-                if motion_px is not None and not _overlaps_motion((x0, y0, x1, y1), motion_px):
+                if motion_px is not None and label not in keep_labels and not _overlaps_motion((x0, y0, x1, y1), motion_px):
                     continue
                 if sc > cur_best:
                     best[label] = (sc, box)

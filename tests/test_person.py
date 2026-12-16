@@ -165,10 +165,10 @@ def _person_run(
     """`MotionLoop` + `_person_frames`: маленькие кадры в цикл, крупные BMP — через трубу."""
     answers = iter(results)
 
-    def fake_detect(_np, _m, frame, _classes, boxes, min_size, _thr):
+    def fake_detect(_np, _m, frame, _classes, boxes, min_size, _thr, *_extra):
         row = next(answers, {})
         found = {}
-        box = boxes[0]
+        box = boxes[0] if boxes else (0, 0, 10, 10)
         if min_size <= 0.0 or mo.box_share(box) >= min_size:
             for k, v in row.items():
                 found[k] = (v, box)
@@ -461,3 +461,7 @@ def test_рамки_нескольких_людей_без_дублей_не_м�
     found_live, _ = person.detect_objects(np, model, frame, motion_boxes=motion, people=all_people, people_all=True)
     assert found_live == orig
     assert len(all_people) == 3 and (272, 48, 304, 80) in all_people
+
+    # Уже присутствующий класс (`keep_labels`) удерживается по всему кадру без пересечения с движением.
+    found_keep, _ = person.detect_objects(np, model, frame, motion_boxes=[(0, 0, 32, 32)], keep_labels=frozenset({"person"}))
+    assert "person" in found_keep and found_keep["person"][0] == orig["person"][0]

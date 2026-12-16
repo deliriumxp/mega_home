@@ -311,25 +311,31 @@ class MotionLoop:
                         every=self.watch.every, threshold=self.watch.threshold, frames=self.watch.frames, hold=lbl_hold,
                     )
         self.ratio = max(round(fps * self.watch.every), 1) if self.watch is not None else 1
+        popts = spec.get("person") if isinstance(spec.get("person"), dict) else {}
+        self.present_step_s, self.idle_step_s = _number(popts, "presentStepSec", 3.0, 0.5, 30.0), _number(popts, "idleStepSec", 5.0, 1.0, 60.0)
         self.big: deque[tuple[int, Any]] = deque(maxlen=4)
         self.boxes: deque[tuple[int, Any]] = deque(maxlen=4 * self.ratio)
         self.index = -1
         self.moving, self.peak, self.last_motion, self.active = 0, 0.0, 0.0, False
         self._last_detect = -1e9
 
-    def _detect_due(self, now: float) -> bool:
+    def _detect_due(self, now: float, *, idle: bool = False) -> bool:
         every = min(w.every for w in self.watches.values())
         if self.live_watch is not None and self.live_watch():
             return now - self._last_detect >= every * person._DUE_JITTER  # noqa: SLF001
+        present = [w for w in self.watches.values() if w.present]
+        if idle:
+            interval = max(every, min(self.idle_step_s, min(w.hold for w in present) / 2.0)) if present else every
+            return now - self._last_detect >= interval * person._DUE_JITTER  # noqa: SLF001
         if len(self.watches) == 1:
             return next(iter(self.watches.values())).due(now)
-        present = [w for w in self.watches.values() if w.present]
         rising = any(not w.present and w.hits > 0 for w in self.watches.values())
-        interval = max(every, min(max(every * 3.0, 3.0), min(w.hold for w in present) / 3.0)) if present and not rising and all(now - w.started_at > person.BEST_SHOT_S for w in present) else every
+        interval = max(every, min(max(every * 3.0, self.present_step_s), min(w.hold for w in present) / 3.0)) if present and not rising and all(now - w.started_at > person.BEST_SHOT_S for w in present) else every
         return now - self._last_detect >= interval * person._DUE_JITTER  # noqa: SLF001
 
-    async def _run_detect(self, loop: Any, frame: Any, classes: dict[str, tuple[int, ...]], boxes: Any, min_thr: float, people_all: bool = False) -> Any:
-        args = (_detect_objects, self.np, self.model, frame, classes, boxes, self.tune.min_size, min_thr, *([True] if people_all else []))
+    async def _run_detect(self, loop: Any, frame: Any, classes: dict[str, tuple[int, ...]], boxes: Any, min_thr: float, people_all: bool = False, keep_labels: frozenset[str] = frozenset()) -> Any:
+        extra = [people_all, keep_labels] if keep_labels else ([True] if people_all else [])
+        args = (_detect_objects, self.np, self.model, frame, classes, boxes, self.tune.min_size, min_thr, *extra)
         if self.detect_sem is not None:
             async with self.detect_sem:
                 return await loop.run_in_executor(None, *args)
@@ -364,6 +370,7 @@ class MotionLoop:
         pairs = _person_pairs(self.big, self.boxes, self.ratio, self.index) if self.watches else ()
         chosen = next(((f, b) for f, b in reversed(pairs) if b), None) if (self.watches and self.active and pairs) else None
         watching = self.live_watch is not None and self.live_watch()
+        present = {lbl: w for lbl, w in self.watches.items() if w.present}
         if self.watches and self.active and pairs and chosen is None:
             for w in self.watches.values():
                 w.miss()
@@ -371,7 +378,7 @@ class MotionLoop:
             frame, boxes = chosen
             min_thr = min(w.threshold for w in self.watches.values())
             self._last_detect = now
-            found, decoded, people, spent = await self._run_detect(loop, frame, self.classes, boxes, min_thr, watching)
+            found, decoded, people, spent = await self._run_detect(loop, frame, self.classes, boxes, min_thr, watching, frozenset(present))
             host_load.spent(self.person_load_key, spent)
             for label, w in self.watches.items():
                 hit = found.get(label)
@@ -391,13 +398,20 @@ class MotionLoop:
                             self.on_person_score(value)
                         if picture and self.on_person_shot is not None:
                             self.on_person_shot(picture)
-        elif chosen is None and pairs and self.on_person_boxes is not None and watching:
-            pw = self.watches.get("person")
-            if pw is not None and self._detect_due(now):
+        elif chosen is None and pairs and (present or (watching and self.on_person_boxes is not None)):
+            active_cls = {lbl: self.classes[lbl] for lbl in present}
+            if watching and self.on_person_boxes is not None and "person" in self.watches:
+                active_cls["person"] = self.classes["person"]
+            if active_cls and self._detect_due(now, idle=not self.active):
+                min_thr = min(self.watches[lbl].threshold for lbl in active_cls)
                 self._last_detect = now
-                _, _, people, spent = await self._run_detect(loop, pairs[-1][0], {"person": self.classes["person"]}, None, pw.threshold, True)
+                found, _, people, spent = await self._run_detect(loop, pairs[-1][0], active_cls, None, min_thr, watching, frozenset(present))
                 host_load.spent(self.person_load_key, spent)
-                self.on_person_boxes(people)
+                for label, w in present.items():
+                    hit = found.get(label)
+                    w.seen(hit[0] if hit is not None else 0.0, now)
+                if "person" in active_cls and self.on_person_boxes is not None:
+                    self.on_person_boxes(people)
         for label, w in self.watches.items():
             last_hit = w.last_hit
             if w.gone(now):
@@ -407,16 +421,20 @@ class MotionLoop:
     def close(self) -> None:
         """Источник встал: окно записи и метка ленты не висят открытыми посреди движения."""
         if self.active:
-            self._stop()
+            self._stop(force=True)
         else:
             for label, w in self.watches.items():
                 if w.end():
                     self.emit(label, {label: "stop"}, None)
 
-    def _stop(self, now: float | None = None) -> None:
+    def _stop(self, now: float | None = None, *, force: bool = False) -> None:
         self.active = False
-        self._last_detect = -1e9
+        if force:
+            self._last_detect = -1e9
         for label, w in self.watches.items():
+            if not force:
+                w.miss()
+                continue
             last_hit = w.last_hit
             if w.end():
                 data: dict[str, Any] = {label: "stop"}
@@ -558,13 +576,14 @@ def _detect_objects(
     min_size: float,
     threshold: float,
     people_all: bool = False,
+    keep_labels: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, tuple[float, Box]], Any, list[Box], float]:
     """Найти движущиеся объекты всех включённых типов за один проход сети (в исполнителе)."""
     began = time.thread_time()
     people: list[Box] = []
     try:
         found, decoded = person.detect_objects(
-            np, model, frame, classes, people=people, threshold=threshold, min_size=min_size, motion_boxes=boxes, scale_from=(WIDTH, HEIGHT), people_all=people_all,
+            np, model, frame, classes, people=people, threshold=threshold, min_size=min_size, motion_boxes=boxes, scale_from=(WIDTH, HEIGHT), people_all=people_all, keep_labels=keep_labels,
         )
     except (OSError, ValueError) as err:
         LOGGER.debug("Кадр детектора объектов не разобрался: %s", err)

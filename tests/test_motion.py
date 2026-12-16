@@ -295,8 +295,8 @@ def test_живой_просмотр_держит_рамку_неподвижн�
     # 2) Пока открыт live_watch: _detect_due не прореживается до 3 с, а при паузе движения обновляется рамка.
     calls: list[Any] = []
 
-    def fake_detect(_np, _model, _frame, classes, boxes, _min_size, _thr, people_all=False):
-        calls.append((set(classes), boxes, people_all))
+    def fake_detect(_np, _model, _frame, classes, boxes, _min_size, _thr, people_all=False, keep_labels=frozenset()):
+        calls.append((set(classes), boxes, people_all, set(keep_labels)))
         return {"person": (0.9, (10.0, 10.0, 80.0, 90.0))}, None, [(10.0, 10.0, 80.0, 90.0)], 0.001
 
     monkeypatch.setattr(mo, "_detect_objects", fake_detect)
@@ -321,7 +321,7 @@ def test_живой_просмотр_держит_рамку_неподвижн�
         run.big.append(((run.index + 1) // run.ratio, b"jpeg"))
         run._last_detect = -1e9
         await run.frame(_frame())
-        assert calls and calls[-1] == ({"person"}, None, True)
+        assert calls and calls[-1] == ({"person"}, None, True, {"person"})
         assert got_boxes and got_boxes[-1] == [(10.0, 10.0, 80.0, 90.0)]
 
         # Даже когда датчик `person` уже не активен (человек сидит неподвижно), при живом просмотре рамка обновляется без запуска события.
@@ -333,5 +333,45 @@ def test_живой_просмотр_держит_рамку_неподвижн�
         await run.frame(_frame())
         assert got_boxes == [[(10.0, 10.0, 80.0, 90.0)]]
         assert not emitted
+
+    asyncio.run(scenario())
+
+
+def test_присутствие_людей_животных_и_машин_переживает_остановку_движения(monkeypatch):
+    from mega_home.core import person as ps
+
+    seen_calls: list[tuple[set[str], Any]] = []
+    present_in_frame = [{"vehicle": (0.9, (10.0, 10.0, 80.0, 90.0)), "animal": (0.85, (10.0, 10.0, 50.0, 60.0))}]
+
+    def fake_detect(_np, _model, _frame, classes, boxes, _min_size, _thr, *_extra):
+        seen_calls.append((set(classes), boxes))
+        return dict(present_in_frame[0]), None, [], 0.001
+
+    monkeypatch.setattr(mo, "_detect_objects", fake_detect)
+
+    async def scenario():
+        now = asyncio.get_running_loop().time()
+        watch = ps.PersonWatch(every=1.0, threshold=0.5, frames=1, hold=30.0)
+        emitted: list[tuple[str, dict[str, Any]]] = []
+        tune = mo.PersonTune(classes=(("vehicle", (2,)), ("animal", (15,))))
+        run = mo.MotionLoop(
+            np, {"fps": 5, "frames": 1, "offDelay": 1, "person": {"idleStepSec": 5}},
+            emit=lambda ev, data, _f: emitted.append((ev, data)),
+            person=(watch, object(), tune),
+        )
+        for w in run.watches.values():
+            w.present, w.started_at, w.last_hit = True, now - 20.0, now - 10.0
+        run.active = True
+        run._stop(now)
+        # Остановка движения закрыла только motion, а припаркованная машина и животное остались present.
+        assert emitted == [("motion", {"state": "stop", "share": 0.0})]
+        assert all(w.present for w in run.watches.values())
+        for _ in range(55):
+            await run.frame(_frame())
+        run.big.append(((run.index + 1) // run.ratio, b"jpeg"))
+        run._last_detect = -1e9
+        await run.frame(_frame())
+        assert seen_calls and seen_calls[-1] == ({"vehicle", "animal"}, None)
+        assert all(w.last_hit > now - 1.0 for w in run.watches.values())
 
     asyncio.run(scenario())
