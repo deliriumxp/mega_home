@@ -455,3 +455,9 @@ def test_рамки_нескольких_людей_без_дублей_не_м�
     found, _ = person.detect_objects(np, model, frame, motion_boxes=motion, people=people)
     assert found == orig
     assert people == [found["person"][1], (176, 48, 208, 80)]
+
+    # При живом просмотре (`people_all=True`) рамки включают и неподвижных людей вне пятна движения, не меняя событие.
+    all_people = []
+    found_live, _ = person.detect_objects(np, model, frame, motion_boxes=motion, people=all_people, people_all=True)
+    assert found_live == orig
+    assert len(all_people) == 3 and (272, 48, 304, 80) in all_people

@@ -295,8 +295,8 @@ def test_живой_просмотр_держит_рамку_неподвижн�
     # 2) Пока открыт live_watch: _detect_due не прореживается до 3 с, а при паузе движения обновляется рамка.
     calls: list[Any] = []
 
-    def fake_detect(_np, _model, _frame, classes, boxes, _min_size, _thr):
-        calls.append((set(classes), boxes))
+    def fake_detect(_np, _model, _frame, classes, boxes, _min_size, _thr, people_all=False):
+        calls.append((set(classes), boxes, people_all))
         return {"person": (0.9, (10.0, 10.0, 80.0, 90.0))}, None, [(10.0, 10.0, 80.0, 90.0)], 0.001
 
     monkeypatch.setattr(mo, "_detect_objects", fake_detect)
@@ -307,8 +307,9 @@ def test_живой_просмотр_держит_рамку_неподвижн�
         watch.present, watch.started_at, watch.last_hit, watch.checked = True, now - 20.0, now, now
         watching = [False]
         got_boxes: list[list[Any]] = []
+        emitted: list[Any] = []
         run = mo.MotionLoop(
-            np, {"fps": 5, "frames": 1}, emit=Mock(), on_person_boxes=got_boxes.append,
+            np, {"fps": 5, "frames": 1}, emit=lambda *a: emitted.append(a), on_person_boxes=got_boxes.append,
             live_watch=lambda: watching[0], person=(watch, object(), mo.PersonTune()),
         )
         run._last_detect = now
@@ -320,7 +321,17 @@ def test_живой_просмотр_держит_рамку_неподвижн�
         run.big.append(((run.index + 1) // run.ratio, b"jpeg"))
         run._last_detect = -1e9
         await run.frame(_frame())
-        assert calls and calls[-1] == ({"person"}, None)
+        assert calls and calls[-1] == ({"person"}, None, True)
         assert got_boxes and got_boxes[-1] == [(10.0, 10.0, 80.0, 90.0)]
+
+        # Даже когда датчик `person` уже не активен (человек сидит неподвижно), при живом просмотре рамка обновляется без запуска события.
+        watch.present = False
+        emitted.clear()
+        got_boxes.clear()
+        run.big.append(((run.index + 1) // run.ratio, b"jpeg"))
+        run._last_detect = -1e9
+        await run.frame(_frame())
+        assert got_boxes == [[(10.0, 10.0, 80.0, 90.0)]]
+        assert not emitted
 
     asyncio.run(scenario())

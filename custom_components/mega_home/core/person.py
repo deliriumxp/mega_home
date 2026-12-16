@@ -202,6 +202,7 @@ def detect_objects(
     min_size: float = 0.0,
     motion_boxes: list[tuple[float, float, float, float]] | None = None,
     scale_from: tuple[int, int] | None = None,
+    people_all: bool = False,
 ) -> tuple[dict[str, tuple[float, tuple[float, float, float, float]]], Any]:
     """Найти объекты запрошенных групп классов за один проход YOLOX-nano.
 
@@ -265,18 +266,21 @@ def detect_objects(
                     continue
                 if min_size > 0.0 and ((x1 - x0) * (y1 - y0) / frame_area) * 100.0 < min_size:
                     continue
-                if motion_px is not None and not _overlaps_motion((x0, y0, x1, y1), motion_px):
-                    continue
                 if scale_from is not None:
                     box = (x0 * scale_from[0] / w_px, y0 * scale_from[1] / h_px, x1 * scale_from[0] / w_px, y1 * scale_from[1] / h_px)
                 else:
                     box = (x0, y0, x1, y1)
+                if collect and people_all:
+                    candidates.append((sc, box))
+                if motion_px is not None and not _overlaps_motion((x0, y0, x1, y1), motion_px):
+                    continue
                 if sc > cur_best:
                     best[label] = (sc, box)
                     cur_best = sc
                 if not collect:
                     break
-                candidates.append((sc, box))
+                if not people_all:
+                    candidates.append((sc, box))
 
     if people is not None:
         people.extend(_distinct_people(candidates))

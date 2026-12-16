@@ -117,7 +117,8 @@ class CameraPipeline:
         elif state == "stop":
             if event == "person":
                 self._person_active = False
-                self._person_boxes = []
+                if time.monotonic() >= self._live_until:
+                    self._person_boxes = []
             else:
                 self._active_objects.discard(event)
             if self.record is not None:
@@ -146,11 +147,12 @@ class CameraPipeline:
         ]
 
     def live_detect(self) -> dict[str, Any]:
-        self._live_until = time.monotonic() + self._live_watch_s
-        boxes = self._person_boxes if self._person_active and time.monotonic() < self._boxes_until else []
+        now = time.monotonic()
+        self._live_until = now + self._live_watch_s
+        boxes = self._person_boxes if now < self._boxes_until else []
         return {
             "person": self._person_active,
-            "personBox": boxes[0] if boxes else None,
+            "personBox": boxes[0] if self._person_active and boxes else None,
             **({"personBoxes": boxes} if self._people_enabled else {}),
             **({"faceBoxes": self.faces.live_boxes()} if self.faces.threshold is not None else {}),
             "faces": [
