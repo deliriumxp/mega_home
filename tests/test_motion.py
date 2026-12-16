@@ -265,7 +265,7 @@ def test_движение_вне_маски_включает_лица_без_п�
         assert pipe.faces.task is None
         for i in range(20):
             await run.frame(_frame(100 + i * 2))
-        assert pipe.faces.task is not None and pipe.faces.mask == mask
+        assert pipe.faces.task is not None and pipe.faces.mask is None
         assert not run.watches
         rec.publish.assert_not_called()
         pipe.faces.close()

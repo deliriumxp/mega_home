@@ -13,22 +13,22 @@ if TYPE_CHECKING:
     from .video_pipeline import CameraPipeline
 
 
-def _face_tune(params: dict[str, Any]) -> face.FaceTune | None:
+def _face_cfg(params: dict[str, Any]) -> dict[str, Any] | None:
     # Старые менеджеры передавали настройки лиц внутри настроек людей.
     legacy = params.get("person")
     cfg = params.get("face", legacy.get("face") if isinstance(legacy, dict) else None)
-    if not isinstance(cfg, dict):
-        return None
-    return face.tune_of(cfg)
+    return cfg if isinstance(cfg, dict) else None
 
 
 class FaceWatch:
     def __init__(self, pipe: CameraPipeline) -> None:
         self.pipe = pipe
         params = pipe.plan.detect.params if pipe.plan.detect else {}
-        self.tune = _face_tune(params)
+        cfg = _face_cfg(params)
+        self.tune = face.tune_of(cfg) if cfg is not None else None
         self.threshold = self.tune.threshold if self.tune is not None else None
-        self.mask = params.get("mask")
+        # Зоны исключения движения не режут лица: дальний фон уже отсечён по minFacePx, а головы у двери его перекрывают.
+        self.mask = cfg.get("mask") if cfg is not None else None
         self.task: asyncio.Task[None] | None = None
         self.until = 0.0
         self.names: dict[str, str] = {}
