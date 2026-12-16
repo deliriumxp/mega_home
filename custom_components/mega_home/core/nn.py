@@ -193,7 +193,11 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
             elif "dw" in item:
                 # Развёртка по блокам каналов → пакетный BLAS SGEMM (быстрее цикла einsum при ограниченной памяти).
                 dw = item["dw"]
-                kh, kw = item["dk"]
+                if "dk" in item:
+                    kh, kw = item["dk"]
+                else:
+                    kh, kw = dw.shape[1], dw.shape[2]
+                    dw = np.ascontiguousarray(dw.reshape(c, 1, kh * kw))
                 oh, ow = (sh - kh) // s + 1, (sw - kw) // s + 1
                 block = min(c, max(1, 524_288 // max(kh * kw * oh * ow, 1)))
                 y = np.empty((c, 1, oh * ow), dtype=np.float32)

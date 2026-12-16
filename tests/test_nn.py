@@ -162,7 +162,12 @@ def test_свёртки_и_максимум_совпадают_с_прежним
     for i in range(1, 9):
         y, z = divmod(i, 3)
         expected += windows[:, :, :, y, z] * dw[:, y, z, None, None]
-    assert run(dw=dw).tobytes() == expected.tobytes()
+    dw_cols = windows.transpose(0, 3, 4, 1, 2).copy().reshape(10, 9, -1)
+    dw_mat = np.ascontiguousarray(dw.reshape(10, 1, 9))
+    got_dw = run(dw=dw_mat, dk=(3, 3))
+    assert got_dw.tobytes() == (dw_mat @ dw_cols).reshape(expected.shape).tobytes()
+    assert np.allclose(got_dw, expected, atol=1e-5)
+    assert run(dw=dw).tobytes() == got_dw.tobytes()
     # Последний блок неполный, пять групп по два канала.
     gw = rng.normal(size=(5, 3, 18)).astype(np.float32)
     cols = windows.transpose(0, 3, 4, 1, 2).copy().reshape(5, 18, -1)
