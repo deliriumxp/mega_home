@@ -9,9 +9,11 @@
 from __future__ import annotations
 
 import io
+import math
 import time
 import uuid
 from collections import deque
+from dataclasses import make_dataclass
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +27,40 @@ _DST_5 = (
     (41.5493, 92.3655),
     (70.7299, 92.2041),
 )
-MIN_FACE_PX = 28
+MIN_FACE_PX = 48
+MIN_SIGHTING_PX = 56
+DETECT_SCORE_THR = 0.75
 MAX_FACES_PER_FRAME = 5
+
+_TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
+    "threshold": ("threshold", 0.35, 0.15, 0.9, False),
+    "detect_threshold": ("detectThreshold", DETECT_SCORE_THR, 0.1, 0.99, False),
+    "min_face_px": ("minFacePx", MIN_FACE_PX, 16, 512, True),
+    "min_sighting_px": ("minSightingPx", MIN_SIGHTING_PX, 16, 512, True),
+    "detect_max_w": ("detectMaxW", 320, 160, 1280, True),
+    "max_faces": ("maxFaces", MAX_FACES_PER_FRAME, 1, 16, True),
+    "crop_size": ("cropSize", 160, 64, 320, True),
+    "tail_s": ("tailSec", 2.0, 0.5, 30.0, False),
+    "burst_s": ("burstSec", 2.0, 0.0, 10.0, False),
+    "burst_step_s": ("burstStepSec", 0.5, 0.1, 5.0, False),
+    "step_s": ("stepSec", 1.0, 0.2, 10.0, False),
+    "same_score": ("sameScore", 0.55, 0.2, 0.95, False),
+}
+# Параметры детекции и очереди лиц из конфига менеджера (единая таблица имён, умолчаний и границ).
+FaceTune: Any = make_dataclass("FaceTune", [(a, int if s[4] else float, s[1]) for a, s in _TUNE_SPEC.items()], frozen=True)
+
+
+def _bound(raw: Any, default: float, lo: float, hi: float, as_int: bool = False) -> Any:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        val = default
+    clamped = min(max(val, lo), hi) if math.isfinite(val) else default
+    return int(round(clamped)) if as_int else clamped
+
+
+def tune_of(cfg: Any) -> Any:
+    return FaceTune(**{a: _bound(cfg.get(k), d, lo, hi, i) for a, (k, d, lo, hi, i) in _TUNE_SPEC.items()}) if isinstance(cfg, dict) else FaceTune()
 
 from .nn import import_numpy, limit_blas_threads, load_graph, run_graph  # noqa: F401
 
@@ -107,7 +141,7 @@ def _open_rgb(raw: bytes) -> Any:
     return rgb
 
 
-def embed_jpeg(np: Any, raw: bytes, score_thr: float = 0.6) -> dict[str, Any]:
+def embed_jpeg(np: Any, raw: bytes, score_thr: float = 0.6, min_face_px: int = MIN_FACE_PX, max_w: int = 640) -> dict[str, Any]:
     """Извлечь эталонный вектор лица из загруженного фото (вызывается службой `recorder` при добавлении жильца)."""
     if not DET_MODEL.is_file() or not REC_MODEL.is_file():
         return {"ok": False, "error": "Модели распознавания лиц отсутствуют в интеграции"}
@@ -117,19 +151,18 @@ def embed_jpeg(np: Any, raw: bytes, score_thr: float = 0.6) -> dict[str, Any]:
         return {"ok": False, "error": "В системе нет Pillow"}
     except (OSError, ValueError) as err:
         return {"ok": False, "error": f"Не удалось прочитать изображение: {err}"}
-    det = load_graph(np, DET_MODEL)
-    rec = load_graph(np, REC_MODEL)
+    det, rec = load_graph(np, DET_MODEL), load_graph(np, REC_MODEL)
     t0 = time.perf_counter()
-    faces = detect(np, det, rgb, score_thr=score_thr, max_w=640)
+    faces = detect(np, det, rgb, score_thr=_bound(score_thr, 0.6, 0.1, 0.99), max_w=_bound(max_w, 640, 160, 1280, True))
     det_ms = (time.perf_counter() - t0) * 1000
     if not faces:
         return {"ok": False, "error": "Лицо на фото не найдено", "detMs": round(det_ms, 1)}
-    # Берём самое крупное лицо среди найденных.
     faces.sort(key=lambda item: -((item[1][2] - item[1][0]) * (item[1][3] - item[1][1])))
     fscore, fbox, pts = faces[0]
     fw, fh = int(round(fbox[2] - fbox[0])), int(round(fbox[3] - fbox[1]))
-    if fw < MIN_FACE_PX or fh < MIN_FACE_PX:
-        return {"ok": False, "error": f"Лицо слишком мелкое ({fw}×{fh} px, нужно от {MIN_FACE_PX} px)", "detMs": round(det_ms, 1)}
+    min_px = _bound(min_face_px, MIN_FACE_PX, 16, 512, True)
+    if fw < min_px or fh < min_px:
+        return {"ok": False, "error": f"Лицо слишком мелкое ({fw}×{fh} px, нужно от {min_px} px)", "detMs": round(det_ms, 1)}
     t1 = time.perf_counter()
     vec = embed(np, rec, align(np, rgb, pts))
     rec_ms = (time.perf_counter() - t1) * 1000
@@ -252,15 +285,10 @@ def prepare_profiles(profiles: tuple[dict[str, Any], ...]) -> tuple[dict[str, An
     return tuple({**p, "vectors": tuple(np.asarray(v, dtype=np.float32) for v in p["vectors"])} for p in profiles)
 
 
-def recognize_jpeg(
-    np: Any,
-    raw: bytes,
-    profiles: tuple[dict[str, Any], ...],
-    threshold: float = 0.35,
-    mask: Any = None,
-) -> dict[str, Any]:
-    """Найти до `MAX_FACES_PER_FRAME` лиц на кадре и сравнить каждое с эталонами дома (в исполнителе)."""
+def recognize_jpeg(np: Any, raw: bytes, profiles: tuple[dict[str, Any], ...], threshold: float = 0.35, mask: Any = None, tune: Any = None) -> dict[str, Any]:
+    """Найти до `tune.max_faces` лиц на кадре и сравнить каждое с эталонами дома (в исполнителе)."""
     began = time.thread_time()
+    cfg = tune if tune is not None else FaceTune(threshold=threshold)
     if not DET_MODEL.is_file() or not REC_MODEL.is_file():
         return {"match": None, "face": None, "faces": [], "detMs": 0.0, "recMs": 0.0, "spent": 0.0}
     try:
@@ -271,7 +299,7 @@ def recognize_jpeg(
         return {"match": None, "face": None, "faces": [], "detMs": 0.0, "recMs": 0.0, "spent": time.thread_time() - began}
     det = load_graph(np, DET_MODEL)
     t0 = time.perf_counter()
-    faces = detect(np, det, rgb, score_thr=0.6, max_w=320)
+    faces = detect(np, det, rgb, score_thr=cfg.detect_threshold, max_w=cfg.detect_max_w)
     if excluded is not None:
         # Частично видимое лицо на границе исключаем по центру рамки.
         def allowed(box: tuple[float, float, float, float]) -> bool:
@@ -292,8 +320,8 @@ def recognize_jpeg(
     }
     eligible = [
         item for item in faces
-        if int(round(item[1][2] - item[1][0])) >= MIN_FACE_PX and int(round(item[1][3] - item[1][1])) >= MIN_FACE_PX
-    ][:MAX_FACES_PER_FRAME]
+        if int(round(item[1][2] - item[1][0])) >= cfg.min_face_px and int(round(item[1][3] - item[1][1])) >= cfg.min_face_px
+    ][:cfg.max_faces]
     if not eligible:
         return {"match": None, "face": largest_info, "faces": [], "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began}
 
@@ -303,7 +331,7 @@ def recognize_jpeg(
     for fscore, fbox, pts in eligible:
         fw, fh = int(round(fbox[2] - fbox[0])), int(round(fbox[3] - fbox[1]))
         vec = embed(np, rec, align(np, rgb, pts))
-        crop = _crop_face_jpeg(rgb, fbox)
+        crop = _crop_face_jpeg(rgb, fbox, size=cfg.crop_size)
         best_sim, best_profile = -1.0, None
         for profile in profiles:
             for ref in profile.get("vectors") or ():
@@ -314,7 +342,7 @@ def recognize_jpeg(
                     best_sim, best_profile = sim, profile
         match = (
             {"id": str(best_profile["id"]), "name": str(best_profile["name"]), "score": round(best_sim, 3)}
-            if best_profile is not None and best_sim >= threshold
+            if best_profile is not None and best_sim >= cfg.threshold
             else None
         )
         nx = round(min(max(fbox[0] / max(full_w, 1), 0.0), 1.0), 4)

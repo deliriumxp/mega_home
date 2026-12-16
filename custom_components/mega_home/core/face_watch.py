@@ -12,27 +12,22 @@ from .const import LOGGER
 if TYPE_CHECKING:
     from .video_pipeline import CameraPipeline
 
-TAIL_S = 2.0
-BURST_S = 2.0
 
-
-def _threshold(params: dict[str, Any]) -> float | None:
+def _face_tune(params: dict[str, Any]) -> face.FaceTune | None:
     # Старые менеджеры передавали настройки лиц внутри настроек людей.
     legacy = params.get("person")
     cfg = params.get("face", legacy.get("face") if isinstance(legacy, dict) else None)
     if not isinstance(cfg, dict):
         return None
-    try:
-        return min(max(float(cfg.get("threshold", 0.35)), 0.15), 0.9)
-    except (TypeError, ValueError):
-        return 0.35
+    return face.tune_of(cfg)
 
 
 class FaceWatch:
     def __init__(self, pipe: CameraPipeline) -> None:
         self.pipe = pipe
         params = pipe.plan.detect.params if pipe.plan.detect else {}
-        self.threshold = _threshold(params)
+        self.tune = _face_tune(params)
+        self.threshold = self.tune.threshold if self.tune is not None else None
         self.mask = params.get("mask")
         self.task: asyncio.Task[None] | None = None
         self.until = 0.0
@@ -45,12 +40,12 @@ class FaceWatch:
         self.unknown: list[dict[str, Any]] = []
 
     def pulse(self) -> None:
-        if self.threshold is None:
+        if self.tune is None:
             return
         now = asyncio.get_running_loop().time()
-        self.until = now + TAIL_S
+        self.until = now + self.tune.tail_s
         if self.task is None:
-            self.task = asyncio.create_task(self._run(now, self.threshold))
+            self.task = asyncio.create_task(self._run(now, self.tune))
 
     def _leave(self, pid: str) -> None:
         self.names.pop(pid)
@@ -74,7 +69,7 @@ class FaceWatch:
     def live_boxes(self) -> list[list[float]]:
         return self._visible if time.monotonic() < self._visible_until else []
 
-    async def _run(self, start: float, threshold: float) -> None:
+    async def _run(self, start: float, tune: face.FaceTune) -> None:
         loop = asyncio.get_running_loop()
         rec = self.pipe.rec
         try:
@@ -87,15 +82,15 @@ class FaceWatch:
                         break
                     # Читаем свежий JPEG после ожидания других камер, без нового ffmpeg на каждый кадр.
                     shot = self.pipe.latest()
-                    if shot and shot[1] > last_frame and time.time() - shot[1] < TAIL_S:
+                    if shot and shot[1] > last_frame and time.time() - shot[1] < tune.tail_s:
                         raw, last_frame = shot
-                        result = await rec.env.run(face.recognize_jpeg, np, raw, rec.faces, threshold, self.mask)
+                        result = await rec.env.run(face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune)
                         host_load.spent(f"face:{self.pipe.plan.id}", float(result.get("spent") or 0.0))
                         self._observe(np, result, last_frame, began)
                 for pid, last in list(self.seen.items()):
-                    if began - last >= TAIL_S:
+                    if began - last >= tune.tail_s:
                         self._leave(pid)
-                step = 0.5 if began - start < BURST_S else 1.0
+                step = tune.burst_step_s if began - start < tune.burst_s else tune.step_s
                 # Не ставим пропущенные кадры в очередь при медленном распознавании.
                 await asyncio.sleep(max(0.0, min(self.until, began + step) - loop.time()))
         except Exception as err:  # noqa: BLE001
@@ -114,7 +109,8 @@ class FaceWatch:
 
     def _observe(self, np: Any, result: dict[str, Any], at: float, now: float) -> None:
         # Дедупликация снимков и удержание имени не должны скрывать или задерживать рамки.
-        self._visible_until = time.monotonic() + TAIL_S
+        tune = self.tune or face.FaceTune()
+        self._visible_until = time.monotonic() + tune.tail_s
         self._visible = []
         self.boxes.clear()
         for item in result.get("faces") or ():
@@ -127,10 +123,12 @@ class FaceWatch:
             match = item.get("match")
 
             def same(other: Any) -> bool:
-                return len(other) == len(vec) and float(np.dot(other, vec)) >= 0.55
+                return len(other) == len(vec) and float(np.dot(other, vec)) >= tune.same_score
 
             if match is None:
                 if any(same(v) for v in self.known.values()):
+                    continue
+                if min(info["w"], info["h"]) < tune.min_sighting_px:
                     continue
                 item["_vec"] = vec
                 item["_area"] = info["w"] * info["h"]
@@ -140,7 +138,7 @@ class FaceWatch:
                             self.unknown[i] = item
                         break
                 else:
-                    if len(self.unknown) < face.MAX_FACES_PER_FRAME:
+                    if len(self.unknown) < tune.max_faces:
                         self.unknown.append(item)
                 continue
 

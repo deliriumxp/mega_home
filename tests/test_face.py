@@ -278,7 +278,7 @@ def test_конвейер_ведёт_независимые_датчики_не�
     times = []
     now = 0.0
 
-    def recognize(_np, raw, profiles, threshold, mask):
+    def recognize(_np, raw, profiles, threshold, mask, _tune=None):
         assert threshold == 0.5 and mask is None
         times.append(now)
         if now < 2:
@@ -373,3 +373,101 @@ def test_живые_рамки_отделены_от_удержания_датч
     stale = pipe.live_detect()
     assert stale["person"] and stale["personBox"] is None
     assert stale["personBoxes"] == stale["faceBoxes"] == []
+
+
+def test_отсев_мелких_лиц_до_эмбеддинга_и_мелких_незнакомцев_до_очереди(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from mega_home.core import video_pipeline
+
+    seen_thr: list[float] = []
+    loaded: list[Path] = []
+    monkeypatch.setattr(face, "load_graph", lambda _np, path: loaded.append(path))
+
+    def fake_detect(_np, _det, _rgb, **kw):
+        seen_thr.append(float(kw.get("score_thr", 0.0)))
+        return [(0.85, (10.0, 10.0, 52.0, 58.0), None)]
+
+    monkeypatch.setattr(face, "detect", fake_detect)
+    buf = io.BytesIO()
+    Image.new("RGB", (120, 120)).save(buf, "JPEG")
+    assert face.recognize_jpeg(np, buf.getvalue(), ())["faces"] == []
+    assert seen_thr == [face.DETECT_SCORE_THR]
+    assert loaded == [face.DET_MODEL]
+
+    sightings = face.FaceSightings()
+    rec = SimpleNamespace(sightings=sightings, publish=lambda *_a, **_kw: None)
+    plan = SimpleNamespace(id="onvif-door", record=None, detect=SimpleNamespace(params={"face": {"threshold": 0.4}}))
+    pipe = video_pipeline.CameraPipeline(rec, plan, tmp_path)
+    pipe.faces._observe(np, {
+        "detMs": 10.0,
+        "recMs": 20.0,
+        "faces": [
+            {"match": None, "bestScore": 0.1, "face": {"w": 48, "h": 54, "score": 0.8}, "vector": [1.0, 0.0], "crop": b"small"},
+            {"match": None, "bestScore": 0.1, "face": {"w": 56, "h": 64, "score": 0.85}, "vector": [0.0, 1.0], "crop": b"good"},
+        ],
+    }, 1.0, 1.0)
+    pipe.faces.close()
+    saved = sightings.list()
+    assert len(saved) == 1 and saved[0]["w"] == 56 and saved[0]["h"] == 64
+
+
+def test_параметры_детекции_лиц_управляются_данными_конфига(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from mega_home.core import video_pipeline
+
+    tune = face.tune_of({
+        "threshold": 0.42,
+        "detectThreshold": 0.82,
+        "minFacePx": 60,
+        "minSightingPx": 72,
+        "detectMaxW": 480,
+        "maxFaces": 2,
+        "cropSize": 128,
+        "tailSec": 3.5,
+        "burstSec": 1.5,
+        "burstStepSec": 0.25,
+        "stepSec": 0.8,
+        "sameScore": 0.65,
+    })
+    assert tune.detect_threshold == 0.82 and tune.min_face_px == 60 and tune.min_sighting_px == 72
+    assert tune.detect_max_w == 480 and tune.max_faces == 2 and tune.crop_size == 128
+
+    seen: list[dict] = []
+    pts = np.array([[130.0, 95.0], [170.0, 95.0], [150.0, 115.0], [135.0, 135.0], [165.0, 135.0]], dtype=np.float32)
+
+    def fake_detect(_np, _det, _rgb, **kw):
+        seen.append(kw)
+        return [
+            (0.9, (10.0, 10.0, 68.0, 68.0), pts),   # 58x58 < min_face_px=60 -> отсев
+            (0.9, (100.0, 60.0, 170.0, 130.0), pts), # 70x70 >= 60 -> пройдёт
+        ]
+
+    monkeypatch.setattr(face, "detect", fake_detect)
+    monkeypatch.setattr(face, "align", lambda _np, rgb, _pts: rgb.resize((112, 112)))
+    monkeypatch.setattr(face, "embed", lambda *_a: np.array([1.0, 0.0], dtype=np.float32))
+    buf = io.BytesIO()
+    Image.new("RGB", (320, 240), (100, 100, 100)).save(buf, "JPEG")
+    res = face.recognize_jpeg(np, buf.getvalue(), (), tune=tune)
+    assert seen == [{"score_thr": 0.82, "max_w": 480}]
+    assert len(res["faces"]) == 1 and res["faces"][0]["face"]["w"] == 70
+    assert Image.open(io.BytesIO(res["crop"])).size == (128, 128)
+
+    # Очередь незнакомцев уважает minSightingPx из конфига камеры.
+    sightings = face.FaceSightings()
+    rec = SimpleNamespace(sightings=sightings, publish=lambda *_a, **_kw: None)
+    plan = SimpleNamespace(
+        id="onvif-door",
+        record=None,
+        detect=SimpleNamespace(params={"face": {"threshold": 0.4, "minSightingPx": 72}}),
+    )
+    pipe = video_pipeline.CameraPipeline(rec, plan, tmp_path)
+    pipe.faces._observe(np, {
+        "detMs": 5.0,
+        "recMs": 5.0,
+        "faces": [
+            {"match": None, "bestScore": 0.1, "face": {"w": 64, "h": 70, "score": 0.9}, "vector": [1.0, 0.0], "crop": b"a"},
+            {"match": None, "bestScore": 0.1, "face": {"w": 72, "h": 80, "score": 0.9}, "vector": [0.0, 1.0], "crop": b"b"},
+        ],
+    }, 1.0, 1.0)
+    pipe.faces.close()
+    assert [it["w"] for it in sightings.list()] == [72]
