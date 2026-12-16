@@ -19,6 +19,8 @@ WS_PATH = "/inbound/home"
 # Our own keepalive on top of the server's ping: a NAT that silently drops an
 # idle connection is the classic way a link looks alive and delivers nothing.
 HEARTBEAT = 30
+# Ограничение на рукопожатие WS: умолчание aiohttp 300 с вешало переподключение после перезапуска менеджера.
+CONNECT_TIMEOUT = 15.0
 # Очередь кадров `event`/`dev-log` в сокет: буфер источника (100 событий) плюс очередь лога разработки — с запасом.
 EVENT_QUEUE_MAX = 500
 
@@ -104,9 +106,11 @@ class ManagerLink:
         relink = Relink()
         while True:
             try:
-                async with session.ws_connect(
-                    url, headers=headers, heartbeat=HEARTBEAT
-                ) as socket:
+                ws = await asyncio.wait_for(
+                    session.ws_connect(url, headers=headers, heartbeat=HEARTBEAT),
+                    timeout=CONNECT_TIMEOUT,
+                )
+                async with ws as socket:
                     self._connected = True
                     relink.connected()
                     LOGGER.info("Manager link is up")
@@ -138,6 +142,12 @@ class ManagerLink:
                     relink.closed(socket.close_code)
             except asyncio.CancelledError:
                 raise
+            except aiohttp.WSServerHandshakeError as err:
+                relink.http_error(err.status)
+                if self._connected:
+                    LOGGER.info("Manager link is down: %s", err)
+                else:
+                    LOGGER.debug("Manager link retry failed: %s", err)
             except Exception as err:  # noqa: BLE001 - a link must never die
                 # One line per state change, not per attempt: an object that is
                 # offline for good would otherwise fill the log for years.

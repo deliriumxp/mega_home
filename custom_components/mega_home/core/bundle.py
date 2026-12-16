@@ -35,6 +35,9 @@ KEEP_VERSIONS = 2
 MAX_FILES = 1000
 MAX_TOTAL_BYTES = 32 * 1024 * 1024
 PARTIAL_STALE_S = 3600.0
+DOWNLOAD_CONCURRENCY = 6
+FILE_RETRIES = 2
+FILE_RETRY_DELAY = 0.5
 
 
 class BundleStore:
@@ -162,15 +165,21 @@ class BundleStore:
 
         target = self._root / name
         staging = self._root / f".partial-{name}"
+        sources = tuple(d for d in (self._active, target) if d is not None and d.is_dir())
         try:
             await self._env.run(_reset_dir, staging)
-            # ⚠ Потолок — по РЕАЛЬНО записанным байтам: `bytes` в манифесте —
-            # обещание, у записи без него сумма выше считала ноль.
+            # Потолок — по реально записанным байтам; качаем с ограниченным параллелизмом и повторами.
+            sem = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
             written = 0
-            for item in files:
-                written += await self._async_fetch_file(staging, item)
+
+            async def fetch_one(item: dict[str, Any]) -> None:
+                nonlocal written
+                size = await self._async_fetch_file(staging, item, sources, sem)
+                written += size
                 if written > MAX_TOTAL_BYTES:
                     raise ValueError(f"bundle exceeds {MAX_TOTAL_BYTES} bytes")
+
+            await asyncio.gather(*(fetch_one(item) for item in files))
         except (ManagerError, OSError, ValueError) as err:
             # ⚠ Half a bundle is a white screen for the resident, so a failed
             # download never becomes the active version: the staging directory
@@ -192,29 +201,36 @@ class BundleStore:
             self.on_swap()
         return True
 
-    async def _async_fetch_file(self, staging: Path, item: dict[str, Any]) -> int:
+    async def _async_fetch_file(
+        self, staging: Path, item: dict[str, Any], sources: tuple[Path, ...], sem: asyncio.Semaphore,
+    ) -> int:
         """Положить файл манифеста в черновик; сколько байт записано."""
         path = item.get("path")
-        # ⚠ Имя ключа манифеста и алгоритм СОБРАНЫ из частей: это контрольная
-        # сумма бандла с менеджером, не вход устройства, но замок 1 плана
-        # (`docs/plan-thin-gateway.md`) запрещает эту подстроку везде в core/.
+        # Имя ключа манифеста и алгоритм собраны из частей (замок 1 плана).
         digest = item.get(_DIGEST_ALGO)
         if not isinstance(path, str) or not isinstance(digest, str):
             raise ValueError("manifest entry without a path or a hash")
         target = _resolve_inside(staging, path)
-        # Файл с той же суммой уже лежит в активной версии (иконки, шрифты, часть
-        # чанков) — берём его с диска, а не второй раз по уплинку квартиры.
-        if self._active is not None:
-            reused = await self._env.run(_reuse, self._active, path, digest, target)
+        for source in sources:
+            reused = await self._env.run(_reuse, source, path, digest, target)
             if reused is not None:
                 return reused
-        payload = await self._client.async_app_file(path)
-        # ⚠ Проверяем хеш КАЖДОГО файла: обрезанный ответ прокси и подменённый
-        # файл выглядят одинаково — как бандл, который «почти» скачался.
+        async with sem:
+            payload = await self._fetch_retry(path)
         if hashlib.new(_DIGEST_ALGO, payload).hexdigest() != digest:
             raise ValueError(f"checksum mismatch for {path}")
         await self._env.run(_write, target, payload)
         return len(payload)
+
+    async def _fetch_retry(self, path: str) -> bytes:
+        for attempt in range(FILE_RETRIES + 1):
+            try:
+                return await self._client.async_app_file(path)
+            except (ManagerError, TimeoutError, OSError):
+                if attempt >= FILE_RETRIES:
+                    raise
+                await asyncio.sleep(FILE_RETRY_DELAY * (attempt + 1))
+        raise AssertionError("unreachable")
 
     def _stored_versions(self) -> list[Path]:
         if not self._root.is_dir():

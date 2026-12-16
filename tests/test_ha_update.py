@@ -409,3 +409,41 @@ def test_без_перезапуска_on_restart_не_вызывается(tmp_
     )
     assert answer["restarting"] is False
     assert notified == []
+
+
+def test_неизменившиеся_файлы_берутся_с_диска_без_повторной_скачки(tmp_path: Path) -> None:
+    package = _package(tmp_path, "0.4.9")
+    (package / "core").mkdir()
+    (package / "core" / "weights.npz").write_bytes(b"heavy-model-bytes")
+    files = {**_new("0.5.0"), "core/weights.npz": b"heavy-model-bytes"}
+    client = _Client("0.5.0", files)
+    answer = _run(_Hass(), client, package, "0.5.0")
+    assert answer["installing"] is True
+    assert "core/weights.npz" not in client.fetched
+    assert (package / "core" / "weights.npz").read_bytes() == b"heavy-model-bytes"
+
+
+def test_синтаксически_битый_python_отвергается_до_подмены(tmp_path: Path) -> None:
+    package = _package(tmp_path, "0.4.9")
+    hass = _Hass()
+    files = {**_new("0.5.0"), "core/broken.py": b"def broken(:\n"}
+    with pytest.raises(OpError, match="некорректный Python-файл"):
+        _run(hass, _Client("0.5.0", files), package, "0.5.0")
+    assert (package / "__init__.py").read_text() == "old"
+    assert hass.tasks == []
+
+
+def test_разовый_обрыв_скачивания_файла_повторяется_и_проходит(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ha_update, "FILE_RETRY_DELAY", 0.0)
+    package = _package(tmp_path, "0.4.9")
+    flaky_left = {"core/new.py": 1}
+
+    class FlakyClient(_Client):
+        async def async_integration_file(self, path: str) -> bytes:
+            if flaky_left.get(path, 0) > 0:
+                flaky_left[path] -= 1
+                raise ManagerError("502")
+            return await super().async_integration_file(path)
+
+    answer = _run(_Hass(), FlakyClient("0.5.0", _new("0.5.0")), package, "0.5.0")
+    assert answer["installing"] is True and (package / "core" / "new.py").read_text() == "new"

@@ -65,6 +65,10 @@ DOWNLOAD_TIMEOUT = 120.0
 # останавливаться и закроет канал, иначе инсталлятор увидит «дом отключился»
 # вместо «обновление поставлено».
 RESTART_DELAY = 2.0
+# Параллельная докачка и повторы отдельных файлов: экономим время и не срываем всё обновление на одном сбое LTE.
+DOWNLOAD_CONCURRENCY = 6
+FILE_RETRIES = 2
+FILE_RETRY_DELAY = 0.5
 # Пределы разумного для манифеста интеграции: больше — это не наш пакет.
 MAX_FILES = 400
 MAX_TOTAL_BYTES = 16 * 1024 * 1024
@@ -137,7 +141,7 @@ async def _self_update(
         staging = work / "new"
         try:
             async with asyncio.timeout(DOWNLOAD_TIMEOUT):
-                await _download(hass, client, files, staging, target)
+                await _download(hass, client, files, staging, target, package_dir)
         except TimeoutError as err:
             await hass.async_add_executor_job(shutil.rmtree, staging, True)
             raise OpError(
@@ -172,33 +176,96 @@ async def _self_update(
 
 
 async def _download(
-    hass: HomeAssistant, client: ManagerClient, files: list[Any], staging: Path, target: str
+    hass: HomeAssistant,
+    client: ManagerClient,
+    files: list[Any],
+    staging: Path,
+    target: str,
+    current_dir: Path | None = None,
 ) -> None:
     if len(files) > MAX_FILES:
         raise ValueError(f"в манифесте {len(files)} файлов — это не наш пакет")
     total = sum(int(item.get("bytes", 0)) for item in files if isinstance(item, dict))
     if total > MAX_TOTAL_BYTES:
         raise ValueError(f"пакет весит {total} байт — это не наш пакет")
-    paths = {item.get("path") for item in files if isinstance(item, dict)}
-    missing = [name for name in REQUIRED_FILES if name not in paths]
-    if missing:
-        raise ValueError(f"в манифесте нет {', '.join(missing)} — это не целая интеграция")
-    await hass.async_add_executor_job(_reset_dir, staging)
+    entries: list[tuple[str, str, Path]] = []
+    paths: set[str] = set()
     for item in files:
         path = item.get("path") if isinstance(item, dict) else None
         digest = item.get("sha256") if isinstance(item, dict) else None
         if not isinstance(path, str) or not isinstance(digest, str):
             raise ValueError("запись манифеста без пути или хеша")
-        dest = _resolve_inside(staging, path)
-        payload = await client.async_integration_file(path)
-        # ⚠ Хеш КАЖДОГО файла: обрезанный ответ прокси и подменённый файл выглядят
-        # одинаково — как пакет, который «почти» скачался.
-        if hashlib.sha256(payload).hexdigest() != digest:
-            raise ValueError(f"не сошлась контрольная сумма {path}")
+        paths.add(path)
+        entries.append((path, digest, _resolve_inside(staging, path)))
+    missing = [name for name in REQUIRED_FILES if name not in paths]
+    if missing:
+        raise ValueError(f"в манифесте нет {', '.join(missing)} — это не целая интеграция")
+    await hass.async_add_executor_job(_reset_dir, staging)
+
+    sem = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
+    written = 0
+
+    async def fetch_one(path: str, digest: str, dest: Path) -> None:
+        nonlocal written
+        # Неизменившиеся файлы (включая веса нейросетей >4 МБ) копируем с диска без сети.
+        if current_dir is not None:
+            reused = await hass.async_add_executor_job(_reuse, current_dir, path, digest, dest)
+            if reused is not None:
+                written += reused
+                if written > MAX_TOTAL_BYTES:
+                    raise ValueError(f"пакет превышает {MAX_TOTAL_BYTES} байт")
+                return
+        async with sem:
+            payload = await _fetch_with_retry(client, path, digest)
+        written += len(payload)
+        if written > MAX_TOTAL_BYTES:
+            raise ValueError(f"пакет превышает {MAX_TOTAL_BYTES} байт")
         await hass.async_add_executor_job(_write, dest, payload)
+
+    await asyncio.gather(*(fetch_one(path, digest, dest) for path, digest, dest in entries))
     staged = await hass.async_add_executor_job(_manifest_version, staging)
     if staged != target:
         raise ValueError(f"скачан manifest.json версии «{staged}», объявлена {target}")
+    # Проверяем синтаксис всех .py ДО подмены каталога: битый код не должен оставлять дом без интеграции.
+    await hass.async_add_executor_job(_verify_python, staging)
+
+
+async def _fetch_with_retry(client: ManagerClient, path: str, digest: str) -> bytes:
+    last_err: Exception | None = None
+    for attempt in range(FILE_RETRIES + 1):
+        try:
+            payload = await client.async_integration_file(path)
+        except (ManagerError, TimeoutError, OSError) as err:
+            last_err = err
+            if attempt < FILE_RETRIES:
+                await asyncio.sleep(FILE_RETRY_DELAY * (attempt + 1))
+                continue
+            raise
+        if hashlib.sha256(payload).hexdigest() != digest:
+            raise ValueError(f"не сошлась контрольная сумма {path}")
+        return payload
+    assert last_err is not None
+    raise last_err
+
+
+def _reuse(source_dir: Path, relative: str, digest: str, dest: Path) -> int | None:
+    try:
+        payload = _resolve_inside(source_dir, relative).read_bytes()
+    except (OSError, ValueError):
+        return None
+    if hashlib.sha256(payload).hexdigest() != digest:
+        return None
+    _write(dest, payload)
+    return len(payload)
+
+
+def _verify_python(root: Path) -> None:
+    for py_file in root.rglob("*.py"):
+        try:
+            source = py_file.read_bytes()
+            compile(source, str(py_file.relative_to(root)), "exec")
+        except (SyntaxError, ValueError, OSError) as err:
+            raise ValueError(f"некорректный Python-файл {py_file.relative_to(root)}: {err}") from err
 
 
 def _differs(package_dir: Path, files: list[Any]) -> bool:
@@ -281,7 +348,10 @@ def _swap(staging: Path, target: Path, previous: Path) -> None:
 async def _restart_later(hass: HomeAssistant) -> None:
     await asyncio.sleep(RESTART_DELAY)
     LOGGER.warning("Перезапуск Home Assistant по команде менеджера")
-    await hass.services.async_call("homeassistant", "restart", {})
+    try:
+        await hass.services.async_call("homeassistant", "restart", {})
+    except Exception as err:  # noqa: BLE001 - логируем отказ, например при ошибке конфигурации HA
+        LOGGER.error("Перезапуск Home Assistant не удался: %s", err)
 
 
 @callback

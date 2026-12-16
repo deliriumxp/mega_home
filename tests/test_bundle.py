@@ -259,3 +259,37 @@ def test_брошенный_черновик_уходит_на_старте(tmp_
     os.utime(stale, (old, old))
     asyncio.run(store(tmp_path, FakeClient({})).async_load())
     assert not stale.exists() and fresh.exists()
+
+
+def test_откат_на_сохранённый_бандл_не_качает_файлы_по_сети(tmp_path: Path) -> None:
+    v1 = {"index.html": b"<html>v1", "main-A.js": b"one"}
+    v2 = {"index.html": b"<html>v2", "main-B.js": b"two"}
+    client = FakeClient(v1)
+    bundle = store(tmp_path, client)
+    assert asyncio.run(bundle.async_sync()) is True
+    client.publish(v2)
+    assert asyncio.run(bundle.async_sync()) is True
+    client.downloads.clear()
+    client.publish(v1)
+    assert asyncio.run(bundle.async_sync()) is True
+    assert client.downloads == []
+    assert (bundle.active_dir / "main-A.js").read_bytes() == b"one"
+
+
+def test_разовый_сбой_скачивания_файла_бандла_повторяется(tmp_path: Path, monkeypatch) -> None:
+    from mega_home.core import bundle as module
+    from mega_home.core.api import ManagerError
+
+    monkeypatch.setattr(module, "FILE_RETRY_DELAY", 0.0)
+    flaky = {"main-A.js": 1}
+
+    class FlakyClient(FakeClient):
+        async def async_app_file(self, path: str) -> bytes:
+            if flaky.get(path, 0) > 0:
+                flaky[path] -= 1
+                raise ManagerError("502")
+            return await super().async_app_file(path)
+
+    bundle = store(tmp_path, FlakyClient({"index.html": b"<html>", "main-A.js": b"one"}))
+    assert asyncio.run(bundle.async_sync()) is True
+    assert (bundle.active_dir / "main-A.js").read_bytes() == b"one"

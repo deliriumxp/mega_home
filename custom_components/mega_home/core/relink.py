@@ -24,10 +24,13 @@ RESTART_CODE = 1012
 RESTART_RETRY = 2.0
 RESTART_JITTER = 1.5
 RESTART_WINDOW = 600.0
+# Короткое окно быстрого переподключения при 502/503/504 (перезапуск менеджера за прокси).
+TRANSIENT_WINDOW = 60.0
+TRANSIENT_STATUSES = frozenset({502, 503, 504})
 
 
 class Relink:
-    """Чья очередь стучаться: `connected` при подъёме, `closed` с кодом закрытия, `next` — пауза."""
+    """Чья очередь стучаться: `connected` при подъёме, `closed`/`http_error` при обрыве, `next` — пауза."""
 
     def __init__(
         self,
@@ -38,14 +41,23 @@ class Relink:
         self._rand = rand
         self._delay = FIRST_RETRY
         self._restart_until = 0.0
+        self._transient_used = False
 
     def connected(self) -> None:
         self._delay = FIRST_RETRY
         self._restart_until = 0.0
+        self._transient_used = False
 
     def closed(self, code: int | None) -> None:
         if code == RESTART_CODE:
             self._restart_until = self._clock() + RESTART_WINDOW
+
+    def http_error(self, status: int | None) -> None:
+        # Одно короткое окно на серию 502/503/504: если менеджер перезапускается, дом вернётся
+        # за 2–3,5 с, а при долгом простое прокси уйдёт в обычную растущую паузу.
+        if status in TRANSIENT_STATUSES and not self._transient_used and self._clock() >= self._restart_until:
+            self._transient_used = True
+            self._restart_until = self._clock() + TRANSIENT_WINDOW
 
     def next(self) -> float:
         if self._clock() < self._restart_until:

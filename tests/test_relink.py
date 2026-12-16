@@ -41,3 +41,17 @@ def test_подключение_сбрасывает_и_паузу_и_окно()
     relink.connected()
     relink.closed(1006)
     assert relink.next() == 5
+
+
+def test_ошибка_503_включает_короткое_окно_быстрого_повтора_и_не_зацикливается():
+    clock = _Clock()
+    relink = Relink(clock=clock, rand=lambda: 0.5)
+    relink.http_error(503)
+    assert 2.0 <= relink.next() <= 3.5
+    clock.now = 65.0
+    # Повторный 503 после истечения короткого окна не продлевает быстрый цикл бесконечно.
+    relink.http_error(503)
+    assert [relink.next() for _ in range(3)] == [5, 10, 20]
+    relink.connected()
+    relink.http_error(502)
+    assert 2.0 <= relink.next() <= 3.5
