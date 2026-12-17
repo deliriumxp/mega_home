@@ -9,6 +9,8 @@ from __future__ import annotations
 from collections import deque
 from typing import Any
 
+from . import native_nn
+
 WIDTH, HEIGHT, CELL = 176, 96, 8
 FRAME = WIDTH * HEIGHT
 # Окно живое, если оно менялось от кадра к кадру в 2 из 3 последних кадров.
@@ -35,18 +37,20 @@ class Detector:
             np, threshold, area, lightning, alpha, need_boxes,
         )
         self.masked = masked_area(np, mask)
-        self.background = np.zeros((HEIGHT, WIDTH), np.float32)
-        self._cur = np.empty((HEIGHT, WIDTH), np.float32)
-        self._prev_f = np.empty((HEIGHT, WIDTH), np.float32)
-        self._diff = np.empty((HEIGHT, WIDTH), np.float32)
-        self._prev_raw: Any = None
-        self._has_prev = False
-        self.contrast = np.zeros((50, 2), np.float32)
-        self.contrast_at = -1
+        self._native = native_nn.create_motion(np, threshold, area, lightning, alpha, self.masked, need_boxes)
+        if self._native is None:
+            self.background = np.zeros((HEIGHT, WIDTH), np.float32)
+            self._cur = np.empty((HEIGHT, WIDTH), np.float32)
+            self._prev_f = np.empty((HEIGHT, WIDTH), np.float32)
+            self._diff = np.empty((HEIGHT, WIDTH), np.float32)
+            self._prev_raw: Any = None
+            self._has_prev = False
+            self.contrast = np.zeros((50, 2), np.float32)
+            self.contrast_at = -1
+            self.moving_frames = 0
+            self.lively: deque[Any] = deque(maxlen=LIVELY_OF)
+            self._live_history: deque[Any] = deque(maxlen=BOX_HISTORY)
         self.calibrating = True
-        self.moving_frames = 0
-        self.lively: deque[Any] = deque(maxlen=LIVELY_OF)
-        self._live_history: deque[Any] = deque(maxlen=BOX_HISTORY)
         self.box: tuple[int, int, int, int] | None = None
         self.boxes: list[tuple[int, int, int, int]] = []
 
@@ -58,6 +62,14 @@ class Detector:
 
     def detect(self, raw: bytes) -> float | None:
         """Доля изменений; None — кадр-повтор: поток камеры реже `fps`, и ffmpeg дублирует кадры."""
+        if self._native is not None:
+            res = self._native.detect(raw)
+            if res is None:
+                return None
+            self.calibrating = self._native.calibrating
+            self.box = self._native.box
+            self.boxes = self._native.boxes
+            return res
         np = self.np
         pixels = np.frombuffer(raw, np.uint8).reshape(HEIGHT, WIDTH)
         if self._prev_raw is not None and np.array_equal(pixels, self._prev_raw):

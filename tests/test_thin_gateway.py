@@ -653,6 +653,9 @@ def test_размер_ядра_не_растёт_прикладной_логик
     и гистерезиса рамок (`live_boxes.BoxTracker`, `person.py`, `face.py`, `motion.py`), длинное ожидание
     ревизии `/live-detect` (`video_pipeline.py`, `recorder_events_api.py`) и деление `motion.py` (вынос
     пиксельного детектора в `motion_detector.py`), без отдельного читателя основного потока. Замер — 16 520; планка — +40.
+    ⚠ 16 560 → 16 978 (0.7.20), п. 2 закрытого списка — автономный нативный SIMD-исполнитель нейросетей
+    и детектора движения (`core/native_nn.py`, `core/native_graph.py`, C-библиотеки `_megann_*.so` для
+    x86_64 AVX2/SSE2 и aarch64 NEON, вызов из `nn.py`, `motion_detector.py`, `person.py`). Замер — 16 938; планка — +40.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 16560
+    assert total <= 16978

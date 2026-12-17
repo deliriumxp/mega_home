@@ -156,11 +156,21 @@ def _read_graph(np: Any, path: Path) -> dict[str, Any]:
         for step_idx, op_item in enumerate(ops):
             op_item["drop"] = tuple(drop_at[step_idx])
         graph = {"ops": ops, "outputs": meta["outputs"], "strides": tuple(meta.get("strides") or ())}
+        from . import native_nn  # noqa: PLC0415
+
+        native_plan = native_nn.compile_graph(np, graph)
+        if native_plan is not None:
+            graph["_native"] = native_plan
     return graph
 
 
 def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
-    """Прямой проход NCHW-графа на чистом numpy + BLAS SGEMM."""
+    """Прямой проход NCHW-графа на чистом numpy + BLAS SGEMM (или через нативный SIMD-движок)."""
+    native_plan = graph.get("_native")
+    if native_plan is not None:
+        from . import native_nn  # noqa: PLC0415
+
+        return native_nn.run_graph(np, native_plan, x)
     reg: dict[int, Any] = {0: x}
     for item in graph["ops"]:
         op = item["op"]

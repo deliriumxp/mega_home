@@ -1,0 +1,189 @@
+"""Компиляция графа нейросети в плоский массив дескрипторов для нативного исполнителя."""
+
+from __future__ import annotations
+
+import ctypes
+import heapq
+from collections import Counter
+from typing import Any
+
+_OP_CODES = {
+    "conv": 1, "focus": 2, "maxpool": 3, "upsample2": 4,
+    "add": 5, "concat": 6, "flatten": 7, "fc": 8, "act": 9,
+}
+_ACT_CODES = {"none": 0, "relu": 1, "silu": 2, "sigmoid": 3, "prelu": 4}
+_STANDALONE_ACTS = ("relu", "silu", "sigmoid", "prelu")
+
+
+class MegaOp(ctypes.Structure):
+    _fields_ = [
+        ("op", ctypes.c_int32), ("act", ctypes.c_int32),
+        ("in_tid", ctypes.c_int32 * 4), ("in_slot", ctypes.c_int32 * 4), ("n_in", ctypes.c_int32),
+        ("out_tid", ctypes.c_int32), ("out_slot", ctypes.c_int32),
+        ("kh", ctypes.c_int32), ("kw", ctypes.c_int32), ("stride", ctypes.c_int32),
+        ("pt", ctypes.c_int32), ("pl", ctypes.c_int32), ("pb", ctypes.c_int32), ("pr", ctypes.c_int32),
+        ("groups", ctypes.c_int32), ("cout", ctypes.c_int32), ("cin_g", ctypes.c_int32),
+        ("has_bias", ctypes.c_int32), ("prelu_size", ctypes.c_int32),
+        ("w", ctypes.c_void_p), ("b", ctypes.c_void_p), ("act_w", ctypes.c_void_p),
+    ]
+
+
+def _fuse_ops(orig_ops: list[dict[str, Any]], outputs: set[int]) -> list[dict[str, Any]]:
+    use_cnt: Counter[int] = Counter(tid for item in orig_ops for tid in item["in"])
+    fused: list[dict[str, Any]] = []
+    i = 0
+    while i < len(orig_ops):
+        cur = dict(orig_ops[i])
+        if (
+            i + 1 < len(orig_ops)
+            and cur["op"] in ("conv", "add")
+            and orig_ops[i + 1]["op"] in _STANDALONE_ACTS
+            and orig_ops[i + 1]["in"][0] == cur["out"]
+            and cur["out"] not in outputs
+            and use_cnt[cur["out"]] == 1
+        ):
+            nxt = orig_ops[i + 1]
+            cur["act"] = nxt["op"]
+            cur["out"] = nxt["out"]
+            if nxt["op"] == "prelu":
+                cur["act_w"] = nxt["w"]
+            i += 2
+        else:
+            i += 1
+        fused.append(cur)
+    return fused
+
+
+def _bind_vec(np: Any, raw: Any, keep_refs: list[Any]) -> tuple[int, int]:
+    vec = np.ascontiguousarray(raw.reshape(-1), dtype=np.float32)
+    keep_refs.append(vec)
+    return int(vec.ctypes.data), int(vec.size)
+
+
+def _pack_conv(np: Any, cop: MegaOp, item: dict[str, Any], keep_refs: list[Any]) -> None:
+    cop.stride, cop.groups = int(item["s"]), int(item["g"])
+    cop.pt, cop.pl, cop.pb, cop.pr = [int(v) for v in item["p"]]
+    if "w1" in item:
+        w = np.ascontiguousarray(item["w1"], dtype=np.float32)
+        cop.kh = cop.kw = 1
+        cop.cout, cop.cin_g = w.shape[0], w.shape[1]
+    elif "w2" in item:
+        w = np.ascontiguousarray(item["w2"], dtype=np.float32)
+        kh, kw = item["k"]
+        cop.kh, cop.kw = int(kh), int(kw)
+        cop.cout, cop.cin_g = w.shape[0], w.shape[1] // (int(kh) * int(kw))
+    elif "dw" in item:
+        dw = item["dw"]
+        if "dk" in item:
+            kh, kw = item["dk"]
+            w = np.ascontiguousarray(dw, dtype=np.float32)
+        else:
+            kh, kw = dw.shape[1], dw.shape[2]
+            w = np.ascontiguousarray(dw.reshape(dw.shape[0], 1, kh * kw), dtype=np.float32)
+        cop.kh, cop.kw = int(kh), int(kw)
+        cop.cout, cop.cin_g = w.shape[0], 1
+    else:
+        w = np.ascontiguousarray(item["gw"], dtype=np.float32)
+        g, cin_g, kh, kw = item["gk"]
+        cop.kh, cop.kw, cop.groups = int(kh), int(kw), int(g)
+        cop.cout, cop.cin_g = int(g) * w.shape[1], int(cin_g)
+    keep_refs.append(w)
+    cop.w = w.ctypes.data
+    if "bias" in item:
+        cop.b, _ = _bind_vec(np, item["bias"], keep_refs)
+        cop.has_bias = 1
+
+
+def _pack_op(np: Any, cop: MegaOp, op_name: str, item: dict[str, Any], keep_refs: list[Any]) -> None:
+    if op_name in _STANDALONE_ACTS:
+        cop.op, cop.act = _OP_CODES["act"], _ACT_CODES[op_name]
+        if op_name == "prelu":
+            cop.act_w, cop.prelu_size = _bind_vec(np, item["w"], keep_refs)
+        return
+    cop.op = _OP_CODES[op_name]
+    act_name = item.get("act", "none")
+    cop.act = _ACT_CODES[act_name]
+    if act_name == "prelu":
+        cop.act_w, cop.prelu_size = _bind_vec(np, item["act_w"], keep_refs)
+    if op_name == "conv":
+        _pack_conv(np, cop, item, keep_refs)
+    elif op_name == "maxpool":
+        cop.kh = cop.kw = int(item.get("k", 2))
+        cop.stride = int(item["s"])
+        cop.pt, cop.pl, cop.pb, cop.pr = [int(v) for v in (item.get("p") or (0, 0, 0, 0))]
+    elif op_name == "fc":
+        w = np.ascontiguousarray(item["wt"].T, dtype=np.float32)
+        keep_refs.append(w)
+        cop.w, cop.cout, cop.cin_g = w.ctypes.data, w.shape[0], w.shape[1]
+        if "bias" in item:
+            cop.b, _ = _bind_vec(np, item["bias"], keep_refs)
+            cop.has_bias = 1
+
+
+def build_plan(np: Any, graph: dict[str, Any]) -> dict[str, Any] | None:
+    outputs = set(graph["outputs"])
+    fused = _fuse_ops(graph["ops"], outputs)
+    if len(fused) > 512:
+        return None
+    last_use: dict[int, int] = {}
+    for sidx, item in enumerate(fused):
+        for tid in item["in"]:
+            last_use[tid] = sidx
+    for oid in outputs:
+        last_use[oid] = len(fused)
+
+    tid_to_slot: dict[int, int] = {0: -1}
+    is_1d: dict[int, bool] = {0: False}
+    free_slots: list[int] = []
+    next_slot = 0
+    keep_refs: list[Any] = []
+    c_ops = (MegaOp * len(fused))()
+
+    for sidx, item in enumerate(fused):
+        op_name = item["op"]
+        if op_name not in _OP_CODES and op_name not in _ACT_CODES:
+            return None
+        in_tids = item["in"]
+        if len(in_tids) > 4:
+            return None
+        out_tid = item["out"]
+        if op_name in ("flatten", "fc"):
+            is_1d[out_tid] = True
+        elif op_name in ("conv", "focus", "maxpool", "upsample2", "concat"):
+            is_1d[out_tid] = False
+        else:
+            is_1d[out_tid] = is_1d[in_tids[0]]
+
+        reused = -1
+        if op_name in ("add", *_STANDALONE_ACTS, "flatten"):
+            for cand in in_tids:
+                if cand != 0 and cand not in outputs and last_use.get(cand, -1) == sidx:
+                    reused = tid_to_slot[cand]
+                    break
+        out_slot = reused if reused >= 0 else (heapq.heappop(free_slots) if free_slots else (next_slot := next_slot + 1) - 1)
+        tid_to_slot[out_tid] = out_slot
+        for cand in set(in_tids):
+            if cand != 0 and cand not in outputs and last_use.get(cand, -1) == sidx and tid_to_slot[cand] != out_slot:
+                heapq.heappush(free_slots, tid_to_slot[cand])
+
+        cop = c_ops[sidx]
+        cop.n_in = len(in_tids)
+        for k, tid in enumerate(in_tids):
+            cop.in_tid[k], cop.in_slot[k] = tid, tid_to_slot[tid]
+        cop.out_tid, cop.out_slot = out_tid, out_slot
+        _pack_op(np, cop, op_name, item, keep_refs)
+
+    if next_slot > 64:
+        return None
+    out_list = list(graph["outputs"])
+    n_outs = len(out_list)
+    return {
+        "c_ops": c_ops,
+        "n_ops": len(fused),
+        "c_out_tids": (ctypes.c_int32 * n_outs)(*out_list),
+        "c_out_slots": (ctypes.c_int32 * n_outs)(*(tid_to_slot[t] for t in out_list)),
+        "out_is_1d": tuple(is_1d[t] for t in out_list),
+        "n_outs": n_outs,
+        "n_slots": next_slot,
+        "keep_refs": keep_refs,
+    }

@@ -16,7 +16,7 @@ import io
 from pathlib import Path
 from typing import Any
 
-from . import nn
+from . import native_nn, nn
 
 Box = tuple[float, float, float, float]
 MODEL = Path(__file__).with_name("object_model.npz")
@@ -155,6 +155,13 @@ def _prepare_input(np: Any, src: Any, w_px: int, h_px: int, is_pil: bool, mw: in
             canvas.paste(resized, (pad_x, pad_y))
             rgb = np.asarray(canvas, dtype=np.float32)
     else:
+        if (
+            src.dtype == np.uint8
+            and src.ndim == 3
+            and src.shape[2] == 3
+            and (eng := native_nn.get_engine()) is not None
+        ):
+            return eng.prepare_letterbox(np, src, mw, mh), scale, pad_x, pad_y
         resized = _resize_np(np, src, nw, nh)
         if nw == mw and nh == mh:
             rgb = resized
