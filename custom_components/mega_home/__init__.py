@@ -142,7 +142,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: MegaHomeConfigEntry) -> 
     device_events_store = DeviceEventStore(coordinator.env)
     await device_events_store.async_load()
     coordinator.device_events = device_events_store
-    coordinator.events = EventHub(device_events_store)
+    coordinator.events = EventHub(device_events_store, env=coordinator.env)
+    await coordinator.events.async_load()
     # Вложения к событиям (`event_files.py`): правило конфига исполняется на
     # опубликованное событие и кладёт ответ файлом рядом с лентой. Правила — сразу, а не
     # в `apply_config` ниже: событие первой оценки уведомлений обязано их застать.
@@ -432,6 +433,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: MegaHomeConfigEntry) ->
             coordinator.alerts,
             coordinator.changes,
             coordinator.device_events,
+            coordinator.events,
             coordinator.dev_log,
             coordinator.reduce_cache,
         ):

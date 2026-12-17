@@ -161,3 +161,35 @@ def test_обрыв_сокета_на_ответе_не_роняет_канал(
     instance = link(lambda op, payload: {})
     # Исключения быть не должно: канал переподключится сам.
     assert answer(instance, {"t": "req", "id": "r1", "op": "states"}, _DeadSocket()) == []
+
+
+def test_неподтверждённое_событие_переотправляется_по_живому_каналу(monkeypatch):
+    from mega_home.core.device_events import EventHub
+    import mega_home.link as link_mod
+
+    monkeypatch.setattr(link_mod, "EVENT_RESEND_MIN_S", 0.02)
+    hub = EventHub()
+
+    class _Coord:
+        events = hub
+        dev_log = None
+        data = {"eventResendSec": 0.02}
+
+    instance = ManagerLink.__new__(ManagerLink)
+    instance._coordinator = _Coord()
+    instance._event_pump = None
+    socket = _Socket()
+
+    async def run():
+        instance._attach_events(socket)
+        ev = hub.publish("home", "leak", "alert", {"op": "on"}, ttl=3600)
+        await asyncio.sleep(0.06)
+        count_before_ack = len([f for f in socket.sent if f.get("id") == ev["id"]])
+        assert count_before_ack >= 2
+        hub.ack(ev["id"])
+        await asyncio.sleep(0.05)
+        count_after_ack = len([f for f in socket.sent if f.get("id") == ev["id"]])
+        instance._detach_events()
+        assert count_after_ack == count_before_ack
+
+    asyncio.run(run())

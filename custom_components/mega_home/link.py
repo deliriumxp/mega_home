@@ -23,6 +23,9 @@ HEARTBEAT = 30
 CONNECT_TIMEOUT = 15.0
 # Очередь кадров `event`/`dev-log` в сокет: буфер источника (100 событий) плюс очередь лога разработки — с запасом.
 EVENT_QUEUE_MAX = 500
+EVENT_RESEND_INTERVAL_S = 15.0
+EVENT_RESEND_MIN_S = 5.0
+EVENT_RESEND_MAX_S = 120.0
 
 
 class ManagerLink:
@@ -246,12 +249,32 @@ class ManagerLink:
             return True
 
         for source in sources:
+            mark = getattr(source, "mark_sent", None)
             for frame in source.attach(enqueue):
-                enqueue(frame)
+                if enqueue(frame) and mark is not None and isinstance(frame.get("id"), str):
+                    mark(frame["id"])
+
+        def resend_interval() -> float:
+            raw = (getattr(self._coordinator, "data", None) or {}).get("eventResendSec")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                return max(EVENT_RESEND_MIN_S, min(EVENT_RESEND_MAX_S, float(raw)))
+            return EVENT_RESEND_INTERVAL_S
 
         async def pump() -> None:
             while True:
-                frame = await queue.get()
+                interval = resend_interval()
+                try:
+                    frame = await asyncio.wait_for(queue.get(), timeout=interval)
+                except asyncio.TimeoutError:
+                    for source in sources:
+                        due = getattr(source, "due_resend", None)
+                        if due is None:
+                            continue
+                        mark = getattr(source, "mark_sent", None)
+                        for item in due(interval):
+                            if enqueue(item) and mark is not None and isinstance(item.get("id"), str):
+                                mark(item["id"])
+                    continue
                 try:
                     await socket.send_json(frame, dumps=dumps)
                 except Exception as err:  # noqa: BLE001 — канал переподключится сам

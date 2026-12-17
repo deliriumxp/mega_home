@@ -34,10 +34,13 @@ from typing import Any
 from uuid import uuid4
 
 from .const import LOGGER
+from .host import Host, PeriodicSave
 
 BUFFER = 100
 BUFFER_TTL_S = 60.0
 MAX_DATA_BYTES = 64 * 1024
+PENDING_STORE_KEY = "mega_home_pending_events"
+RESEND_INTERVAL_S = 15.0
 
 Listener = Callable[[dict[str, Any]], None]
 
@@ -45,7 +48,7 @@ Listener = Callable[[dict[str, Any]], None]
 class EventHub:
     """Раздаёт событие подписчикам; менеджеру — до подтверждения."""
 
-    def __init__(self, store: Any = None) -> None:
+    def __init__(self, store: Any = None, env: Host | None = None) -> None:
         self._listeners: list[Listener] = []
         self._unacked: OrderedDict[str, dict[str, Any]] = OrderedDict()
         # Свой срок ожидания подтверждения — у событий, которым минуты мало (`publish`, `ttl`).
@@ -53,6 +56,13 @@ class EventHub:
         # Когда случилось событие, по монотонным часам: `age` кадра и срок ожидания. Стенные `at`
         # для срока не годятся — поправка часов дома выбрасывала бы свежие кадры или держала старые.
         self._born: dict[str, float] = {}
+        self._sent_at: dict[str, float] = {}
+        self._expires_at: dict[str, float] = {}
+        self._env = env
+        self._pending_store = env.store(PENDING_STORE_KEY) if env is not None else None
+        self._pending_saver = (
+            PeriodicSave(self._pending_store, self._pending_snapshot) if self._pending_store is not None else None
+        )
         self._sender: Callable[[dict[str, Any]], bool] | None = None
         self.recent: deque[dict[str, Any]] = deque(maxlen=20)
         self.dropped = 0
@@ -114,9 +124,13 @@ class EventHub:
         if ttl != BUFFER_TTL_S:
             self._ttl[frame["id"]] = ttl
         self._born[frame["id"]] = monotonic()
+        if ttl > BUFFER_TTL_S:
+            self._expires_at[frame["id"]] = time() + ttl
         self._keep(frame)
-        if self._sender is not None:
-            self._sender(self._outgoing(frame))
+        if ttl > BUFFER_TTL_S and self._pending_saver is not None and self._env is not None:
+            self._env.spawn(self.flush(), "mega_home pending events flush")
+        if self._sender is not None and self._sender(self._outgoing(frame)):
+            self._sent_at[frame["id"]] = monotonic()
         # ⚠ ПОСЛЕ отправки: вложение (`event_files.py`) догоняет событие, а не
         # задерживает его.
         if self.on_published is not None:
@@ -151,17 +165,87 @@ class EventHub:
     def watch_alive(self, listener: Callable[[str, str, bool], None]) -> Callable[[], None]:
         return add_listener(self._alive_listeners, listener)
 
+    async def async_load(self) -> None:
+        """Восстановить неподтверждённые длинные события (тревоги датчиков) после перезапуска."""
+        if self._pending_store is None or self._pending_saver is None:
+            return
+        saved = await self._pending_store.async_load() or {}
+        items = saved.get("items") if isinstance(saved, dict) else None
+        if not isinstance(items, list):
+            return
+        now_wall, now_mono = time(), monotonic()
+        changed = False
+        for item in items:
+            if not isinstance(item, dict):
+                changed = True
+                continue
+            frame = item.get("frame")
+            ttl = item.get("ttl")
+            expires_at = item.get("expires_at")
+            if (
+                not isinstance(frame, dict)
+                or not isinstance(frame.get("id"), str)
+                or not isinstance(ttl, (int, float))
+                or not isinstance(expires_at, (int, float))
+                or expires_at <= now_wall
+            ):
+                changed = True
+                continue
+            frame_id = frame["id"]
+            if frame_id in self._unacked:
+                continue
+            age = max(0.0, now_wall - float(frame.get("at") or now_wall))
+            self._unacked[frame_id] = frame
+            self._ttl[frame_id] = float(ttl)
+            self._born[frame_id] = now_mono - age
+            self._expires_at[frame_id] = float(expires_at)
+        if changed:
+            self._pending_saver.touch()
+
+    async def flush(self) -> None:
+        if self._pending_saver is not None:
+            await self._pending_saver.flush()
+
+    def _pending_snapshot(self) -> dict[str, Any]:
+        self._expire()
+        items = [
+            {"frame": frame, "ttl": self._ttl[fid], "expires_at": self._expires_at[fid]}
+            for fid, frame in self._unacked.items()
+            if fid in self._expires_at and fid in self._ttl
+        ]
+        return {"items": items}
+
     def attach(self, sender: Callable[[dict[str, Any]], bool]) -> list[dict[str, Any]]:
         """Канал поднялся: вернуть неподтверждённое свежее (в порядке событий)."""
         self._sender = sender
+        self._sent_at.clear()
         self._expire()
         return [self._outgoing(frame) for frame in self._unacked.values()]
 
+    def mark_sent(self, frame_id: str) -> None:
+        if frame_id in self._unacked:
+            self._sent_at[frame_id] = monotonic()
+
+    def due_resend(self, interval_s: float = RESEND_INTERVAL_S) -> list[dict[str, Any]]:
+        """Неподтверждённые кадры, не отправлявшиеся дольше `interval_s` (или не влезшие в очередь)."""
+        self._expire()
+        now = monotonic()
+        due: list[dict[str, Any]] = []
+        for frame_id, frame in self._unacked.items():
+            sent = self._sent_at.get(frame_id)
+            if sent is None or now - sent >= interval_s:
+                due.append(self._outgoing(frame))
+        return due
+
     def detach(self) -> None:
         self._sender = None
+        self._sent_at.clear()
 
     def ack(self, frame_id: Any) -> None:
+        had_persisted = str(frame_id) in self._expires_at
         self._forget(str(frame_id))
+        if had_persisted and self._pending_saver is not None:
+            self._pending_saver.touch()
 
     def _outgoing(self, frame: dict[str, Any]) -> dict[str, Any]:
         """Кадр каналу: копия с `age` на момент передачи (буферный кадр не меняется — повтор
@@ -174,6 +258,8 @@ class EventHub:
         self._unacked.pop(frame_id, None)
         self._ttl.pop(frame_id, None)
         self._born.pop(frame_id, None)
+        self._sent_at.pop(frame_id, None)
+        self._expires_at.pop(frame_id, None)
 
     def state(self) -> dict[str, Any]:
         return {"unacked": len(self._unacked), "dropped": self.dropped, "recent": list(self.recent)}
