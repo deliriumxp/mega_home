@@ -1,31 +1,4 @@
-"""Своя детекция движения камеры: алгоритм и разбор кадров (`MotionLoop`).
-
-Зачем. У большинства камер объекта детектора нет или он не отдаётся наружу (решение заказчика
-2026-10-23: «свою детекцию — в дом»). Что смотреть и насколько чувствительно — данные описания
-источника от менеджера; дом считает долю изменившихся пикселей и говорит «началось/кончилось».
-
-Как — по образцу Frigate (`frigate/motion/improved_motion.py`, `ImprovedMotionDetector`, его
-умолчания), но дешевле на слабом контроллере:
-  * декодирует ffmpeg дополнительный поток у своего go2rtc (RTSP на петле — подключение к камере
-    одно на всех): `-skip_loop_filter all` (деблокинг движению не нужен, замер −15…25 % процессора),
-    один поток декодера, приоритет ниже HA (`nice`). Замер 2026-10-23, Tapo 640×360: 1,2 % ядра x86;
-    основной поток 1080p — 3,5 %, поэтому описание даёт дополнительный;
-  * кадр сразу маленький и серый: `fps=5` (детект Frigate), 176×96 усреднением, размытие — тоже у
-    ffmpeg; Python получает 17 КБ на кадр;
-  * numpy вместо OpenCV (его нет в образе HA, numpy есть): растяжка контраста по скользящим
-    процентилям 4/96, разница с фоном, порог, расширение 3×3; контуры заменены сжатием 3×3 и счётом
-    по окнам 16×16 — пятно меньше ~3×3 пикселей шумом не считается (у Frigate — площадь контура 10).
-    Замер — 0,2 мс на кадр x86.
-⚠ Фон и контраст — как у Frigate: пока доля изменений не упала ниже 5 %, детектор «калибруется»
-и движения не объявляет; доля выше `lightning` (смена ИК-режима, вспышка) — снова калибровка.
-⚠ История контраста стартует с первого кадра, а не с 0/255, как у Frigate: иначе первые 10 секунд
-растяжка «плывёт», и тишина видится движением (замер на кадрах Tapo: 34 ложных кадра из 100).
-⚠ Отступление от Frigate — «живость»: движение объявляется только в окне, которое менялось от
-кадра к кадру в 2 из 3 последних кадров. Часы, которые камера впечатывает в кадр (есть почти у
-всех), меняются раз в секунду — у Frigate их закрывают маской руками, иначе секунды — вечное
-движение. Замер 2026-10-23, Tapo, минута пустой комнаты: без живости 77 кадров «движения» из
-300, все в окне секунд; с ней — 0. Живой объект при 5 кадрах в секунду меняет кадр почти всегда.
-"""
+"""Своя детекция движения камеры: цикл разбора кадров (`MotionLoop`) и запуск детекторов объектов."""
 
 from __future__ import annotations
 
@@ -37,237 +10,31 @@ from typing import Any, Callable, NamedTuple
 
 from . import host_load, latest_frame, person
 from .const import LOGGER
+from .motion_detector import (  # noqa: F401
+    BOX_HISTORY,
+    CELL,
+    FRAME,
+    HEIGHT,
+    LIVELY_NEED,
+    LIVELY_OF,
+    MAX_BOXES,
+    WIDTH,
+    Detector,
+    _connected_boxes,
+    _grow,
+    _live_box,
+    _number,
+    box_share,
+    masked_area,
+)
 from .person import DEFAULT_CLASSES, Box
 
-WIDTH, HEIGHT, CELL = 176, 96, 8
-# Умолчания раздела `person` описания (менеджер шлёт их данными — подстройка без релиза дома). Ширина
-# кадра для выреза: человек на трети высоты — сотня с лишним пикселей, сети хватает; снимок события —
-# ширина JPEG крупного участка (`person.shot`).
 PERSON_WIDTH = 640
 SHOT_WIDTH = 480
-FRAME = WIDTH * HEIGHT
-# Окно живое, если оно менялось от кадра к кадру в 2 из 3 последних кадров (см. шапку).
-LIVELY_OF, LIVELY_NEED = 3, 2
-# Сколько последних кадров объединять для выреза человека и сколько отдельных областей движения проверять.
-BOX_HISTORY = 3
-MAX_BOXES = 3
-
-
-class Detector:
-    """Доля изменившейся площади кадра; 0 — движения нет (или детектор калибруется)."""
-
-    def __init__(
-        self,
-        np: Any,
-        threshold: float = 30,
-        area: int = 6,
-        lightning: float = 0.8,
-        alpha: float = 0.01,
-        mask: Any = None,
-        need_boxes: bool = True,
-    ) -> None:
-        self.np, self.threshold, self.area, self.lightning, self.alpha, self.need_boxes = np, threshold, area, lightning, alpha, need_boxes
-        # ⚠ Порога размера у движения нет, как у Frigate: его `contour_area` — шум в 10 точек (здесь — `area`
-        # окна), а размер объекта (`min_area`) проверяется у рамки ОБЪЕКТА. Порог по изменившимся точкам
-        # (0.5.38–0.6.5) отсекал людей целиком: у идущего человека меняется 1,6–5,3 % кадра при пороге
-        # 10–15 % (записи объекта .90.250, 2026-10-26/27). Размер человека — `PersonTune.min_size`.
-        # Маска — многоугольники в долях кадра, как у Frigate (блик, мигающий фонарь, ветки): там
-        # кадр обнуляется, и ни фон, ни живость изменений не видят.
-        self.masked = masked_area(np, mask)
-        self.background = np.zeros((HEIGHT, WIDTH), np.float32)
-        self._cur = np.empty((HEIGHT, WIDTH), np.float32)
-        self._prev_f = np.empty((HEIGHT, WIDTH), np.float32)
-        self._diff = np.empty((HEIGHT, WIDTH), np.float32)
-        self._prev_raw: Any = None
-        self._has_prev = False
-        self.contrast = np.zeros((50, 2), np.float32)
-        self.contrast_at = -1
-        self.calibrating = True
-        self.moving_frames = 0
-        self.lively: deque[Any] = deque(maxlen=LIVELY_OF)
-        self._live_history: deque[Any] = deque(maxlen=BOX_HISTORY)
-        # Рамка живого движения последнего кадра (пиксели кадра 176×96); None — движения нет.
-        self.box: tuple[int, int, int, int] | None = None
-        # Связные области движения за короткое окно (до MAX_BOXES крупнейших) — кандидаты для сети «человек».
-        self.boxes: list[tuple[int, int, int, int]] = []
-
-    def _windows(self, mask: Any) -> Any:
-        """Окна 16×16 с шагом 8, где точек маски не меньше `area`."""
-        rows = mask.view(self.np.uint8).reshape(HEIGHT // CELL, CELL, WIDTH).sum(axis=1, dtype=self.np.uint16)
-        cells = rows.reshape(HEIGHT // CELL, WIDTH // CELL, CELL).sum(axis=2)
-        return (cells[:-1, :-1] + cells[1:, :-1] + cells[:-1, 1:] + cells[1:, 1:]) >= self.area
-
-    def detect(self, raw: bytes) -> float | None:
-        """Доля изменений; None — кадр-повтор: поток камеры реже `fps`, и ffmpeg дублирует кадры.
-        Повтор нового не говорит (живой кадр отличается хоть шумом матрицы) и не должен считаться
-        вторым кадром движения."""
-        np = self.np
-        pixels = np.frombuffer(raw, np.uint8).reshape(HEIGHT, WIDTH)
-        if self._prev_raw is not None and np.array_equal(pixels, self._prev_raw):
-            return None
-        counts = np.cumsum(np.bincount(pixels[::2, ::2].ravel(), minlength=256))
-        low, high = np.searchsorted(counts, counts[-1] * 0.04), np.searchsorted(counts, counts[-1] * 0.96)
-        frame = self._cur
-        np.copyto(frame, pixels)
-        if low < high:
-            if self.contrast_at < 0:
-                self.contrast[:] = (low, high)
-            self.contrast_at = (self.contrast_at + 1) % len(self.contrast)
-            self.contrast[self.contrast_at] = (low, high)
-            floor, ceiling = self.contrast.mean(axis=0)
-            if ceiling > floor:
-                np.clip(frame, floor, ceiling, out=frame)
-                frame -= floor
-                frame *= 255.0 / (ceiling - floor)
-        if self.masked is not None:
-            frame[self.masked] = 0
-        np.subtract(frame, self.background, out=self._diff)
-        np.abs(self._diff, out=self._diff)
-        changed = self._diff > self.threshold
-        dilated = _grow(changed, np.bitwise_or)
-        found = self._windows(_grow(dilated, np.bitwise_and))
-        spots = int(np.count_nonzero(found))
-        share = np.count_nonzero(dilated) / dilated.size
-        if self._has_prev:
-            np.subtract(frame, self._prev_f, out=self._diff)
-            np.abs(self._diff, out=self._diff)
-            self.lively.append(self._windows(self._diff > self.threshold))
-        self._prev_raw = pixels
-        self._cur, self._prev_f = self._prev_f, self._cur
-        self._has_prev = True
-        if len(self.lively) == LIVELY_OF:
-            lively_sum = self.lively[0].astype(np.uint8)
-            for item in list(self.lively)[1:]:
-                lively_sum += item
-            live = found & (lively_sum >= LIVELY_NEED)
-        else:
-            live = None
-        self.box = _live_box(np, live) if live is not None else None
-        alive = self.box is not None
-        if share < 0.05 and spots <= 4:
-            self.calibrating = False
-        if share > self.lightning:
-            self.calibrating = True
-            self.contrast_at = -1
-        rate = 0.2 if self.calibrating else self.alpha
-        # Фон впитывает кадр с движением, только если оно держится (Frigate: 10 кадров) — так
-        # оставленная машина за полминуту становится фоном, а идущий человек — нет.
-        self.moving_frames = self.moving_frames + 1 if spots else 0
-        if not spots or self.moving_frames >= 10:
-            np.subtract(self._prev_f, self.background, out=self._diff)
-            self._diff *= rate
-            self.background += self._diff
-        if self.calibrating:
-            self.box = None
-            self.boxes = []
-            self._live_history.clear()
-        elif live is not None and self.need_boxes:
-            self._live_history.append(live)
-            union = self._live_history[0].copy()
-            for prev in list(self._live_history)[1:]:
-                union |= prev
-            self.boxes = _connected_boxes(union)
-        else:
-            self.boxes = []
-        return 0.0 if self.calibrating or not alive else float(share)
-
-
-def _live_box(np: Any, windows: Any) -> tuple[int, int, int, int] | None:
-    """Рамка живых окон (пиксели кадра) или None. Окно (r, c) — 16×16 пикселей от (c, r)·CELL (склейка 2×2 ячеек)."""
-    rows, cols = np.nonzero(windows)
-    if not len(rows):
-        return None
-    return int(cols.min()) * CELL, int(rows.min()) * CELL, (int(cols.max()) + 2) * CELL, (int(rows.max()) + 2) * CELL
-
-
-def _connected_boxes(windows: Any, limit: int = MAX_BOXES) -> list[tuple[int, int, int, int]]:
-    """Связные области движения на сетке окон (8-связность), отсортированные по размеру (не больше `limit`)."""
-    h, w = windows.shape
-    if not windows.any():
-        return []
-    seen = [[False] * w for _ in range(h)]
-    grid = windows.tolist()
-    found: list[tuple[int, tuple[int, int, int, int]]] = []
-    for r in range(h):
-        for c in range(w):
-            if not grid[r][c] or seen[r][c]:
-                continue
-            stack = [(r, c)]
-            seen[r][c] = True
-            r0 = r1 = r
-            c0 = c1 = c
-            count = 0
-            while stack:
-                cr, cc = stack.pop()
-                count += 1
-                if cr < r0:
-                    r0 = cr
-                if cr > r1:
-                    r1 = cr
-                if cc < c0:
-                    c0 = cc
-                if cc > c1:
-                    c1 = cc
-                for dr in (-1, 0, 1):
-                    nr = cr + dr
-                    if nr < 0 or nr >= h:
-                        continue
-                    for dc in (-1, 0, 1):
-                        nc = cc + dc
-                        if 0 <= nc < w and grid[nr][nc] and not seen[nr][nc]:
-                            seen[nr][nc] = True
-                            stack.append((nr, nc))
-            found.append((count, (c0 * CELL, r0 * CELL, (c1 + 2) * CELL, (r1 + 2) * CELL)))
-    found.sort(key=lambda item: -item[0])
-    return [box for _, box in found[:limit]]
-
-
-def box_share(box: tuple[int, int, int, int]) -> float:
-    """Площадь рамки в процентах кадра — мера `person.minSize`, как `min_area` объекта у Frigate."""
-    return (box[2] - box[0]) * (box[3] - box[1]) * 100.0 / (WIDTH * HEIGHT)
-
-
-def masked_area(np: Any, polygons: Any) -> Any:
-    """Многоугольники `[[x, y], …]` в долях кадра → маска пикселей (чёт-нечет лучом); нет — None."""
-    rows, cols = np.mgrid[0:HEIGHT, 0:WIDTH]
-    py, px = (rows + 0.5) / HEIGHT, (cols + 0.5) / WIDTH
-    out = np.zeros((HEIGHT, WIDTH), bool)
-    for polygon in polygons if isinstance(polygons, list) else []:
-        try:
-            points = [(float(x), float(y)) for x, y in polygon]
-        except (TypeError, ValueError):
-            continue
-        if len(points) < 3:
-            continue
-        inside = np.zeros((HEIGHT, WIDTH), bool)
-        for (x1, y1), (x2, y2) in zip(points, points[1:] + points[:1]):
-            if y1 == y2:
-                continue
-            inside ^= ((y1 > py) != (y2 > py)) & (px < (x2 - x1) * (py - y1) / (y2 - y1) + x1)
-        out |= inside
-    return out if out.any() else None
-
-
-def _grow(mask: Any, join: Any) -> Any:
-    """Расширение (`or`) или сжатие (`and`) маски окном 3×3 — без OpenCV."""
-    across = mask.copy()
-    join(across[:, 1:], mask[:, :-1], out=across[:, 1:])
-    join(across[:, :-1], mask[:, 1:], out=across[:, :-1])
-    out = across.copy()
-    join(out[1:], across[:-1], out=out[1:])
-    join(out[:-1], across[1:], out=out[:-1])
-    return out
-
-
-def _number(spec: dict[str, Any], key: str, default: float, low: float, high: float) -> float:
-    try:
-        return min(max(float(spec.get(key, default)), low), high)
-    except (TypeError, ValueError):
-        return default
 
 
 class MotionLoop:
-    """Кадры детекции одной камеры -> «началось/кончилось», сила движения, люди."""
+    """Кадры детекции одной камеры -> «началось/кончилось», сила движения, объекты."""
 
     def __init__(
         self,
@@ -291,10 +58,16 @@ class MotionLoop:
             np, emit, on_motion, on_share, on_person_shot, on_person_score, on_person_boxes, on_object_best, live_watch, detect_sem, load_key,
         )
         self.person_load_key = person_load_key or load_key
-        self.detector = Detector(np, threshold=_number(spec, "threshold", 30, 5, 120), area=int(_number(spec, "area", 6, 1, 256)), lightning=_number(spec, "lightning", 0.8, 0.1, 1.0), alpha=_number(spec, "alpha", 0.01, 0.001, 0.5), mask=spec.get("mask"), need_boxes=person is not None)
+        self.detector = Detector(
+            np,
+            threshold=_number(spec, "threshold", 30, 5, 120),
+            area=int(_number(spec, "area", 6, 1, 256)),
+            lightning=_number(spec, "lightning", 0.8, 0.1, 1.0),
+            alpha=_number(spec, "alpha", 0.01, 0.001, 0.5),
+            mask=spec.get("mask"),
+            need_boxes=person is not None,
+        )
         fps, self.need, self.off_s = _number(spec, "fps", 5, 1, 10), int(_number(spec, "frames", 2, 1, 50)), _number(spec, "offDelay", 30, 1, 600)
-        # Движение публикуется, если описание не сказало иначе: у камеры, чьё движение приходит от неё
-        # самой, детекция дома нужна для объектов и лиц (`motionEvents: false`), и строк движения дважды нет.
         self.publish = spec.get("motionEvents") is not False
         self.watch, self.model, self.tune = person if person is not None else (None, None, PersonTune())
         self.classes: dict[str, tuple[int, ...]] = dict(self.tune.classes) if self.tune.classes else dict(DEFAULT_CLASSES)
@@ -312,19 +85,29 @@ class MotionLoop:
                     self.watches[label] = watch_cls(
                         every=self.watch.every, threshold=self.watch.threshold, frames=self.watch.frames, hold=lbl_hold,
                     )
-        self.ratio = max(round(fps * self.watch.every), 1) if self.watch is not None else 1
         popts = spec.get("person") if isinstance(spec.get("person"), dict) else {}
+        if self.watch is not None:
+            self.live_step_s = _number(popts, "liveStepSec", self.watch.every, 0.2, 5.0) if "liveStepSec" in popts else self.watch.every
+            self.keep_threshold: float | None = _number(popts, "keepThreshold", self.watch.threshold, 0.05, 0.99) if "keepThreshold" in popts else None
+            self.ratio = max(round(fps * min(self.watch.every, self.live_step_s)), 1)
+        else:
+            self.live_step_s = 1.0
+            self.keep_threshold = None
+            self.ratio = 1
         self.present_step_s, self.idle_step_s = _number(popts, "presentStepSec", 3.0, 0.5, 30.0), _number(popts, "idleStepSec", 5.0, 1.0, 60.0)
         self.big: deque[tuple[int, Any]] = deque(maxlen=4)
         self.boxes: deque[tuple[int, Any]] = deque(maxlen=4 * self.ratio)
         self.index = -1
         self.moving, self.peak, self.last_motion, self.active = 0, 0.0, 0.0, False
         self._last_detect = -1e9
+        self._pending_motion: tuple[Any, Any] | None = None
+        self._pending_idle: Any = None
+        self._prev_people: tuple[Box, ...] = ()
 
     def _detect_due(self, now: float, *, idle: bool = False) -> bool:
         every = min(w.every for w in self.watches.values())
         if self.live_watch is not None and self.live_watch():
-            return now - self._last_detect >= every * person._DUE_JITTER  # noqa: SLF001
+            return now - self._last_detect >= min(every, self.live_step_s) * person._DUE_JITTER  # noqa: SLF001
         present = [w for w in self.watches.values() if w.present]
         if idle:
             interval = max(every, min(self.idle_step_s, min(w.hold for w in present) / 2.0)) if present else every
@@ -336,24 +119,24 @@ class MotionLoop:
         return now - self._last_detect >= interval * person._DUE_JITTER  # noqa: SLF001
 
     async def _run_detect(self, loop: Any, frame: Any, classes: dict[str, tuple[int, ...]], boxes: Any, min_thr: float, people_all: bool = False, keep_labels: frozenset[str] = frozenset()) -> Any:
-        extra = [people_all, keep_labels] if keep_labels else ([True] if people_all else [])
+        extra: list[Any] = [people_all, keep_labels] if keep_labels else ([True] if people_all else [])
         args = (_detect_objects, self.np, self.model, frame, classes, boxes, self.tune.min_size, min_thr, *extra)
+        kwargs: dict[str, Any] = {}
+        if self.keep_threshold is not None and self._prev_people:
+            kwargs = {"keep_threshold": self.keep_threshold, "prev_people": self._prev_people}
+        call = (lambda: _detect_objects(*args[1:], **kwargs)) if kwargs else None
         if self.detect_sem is not None:
             async with self.detect_sem:
-                return await loop.run_in_executor(None, *args)
-        return await loop.run_in_executor(None, *args)
+                return await loop.run_in_executor(None, call) if call is not None else await loop.run_in_executor(None, *args)
+        return await loop.run_in_executor(None, call) if call is not None else await loop.run_in_executor(None, *args)
 
     async def frame(self, raw: bytes) -> None:
         loop = asyncio.get_running_loop()
-        # Счёт идёт в процессе дома, а не в ffmpeg. Время ПОТОКА, а не процесса (`process_time`):
-        # тот считал бы и работу других потоков HA, шедшую в эти доли миллисекунды.
         began = time.thread_time()
         share = self.detector.detect(raw)
         host_load.spent(self.load_key, time.thread_time() - began)
         self.index += 1
         if self.watches:
-            # Все области движения передаются детектору для пересечения с рамками объектов; `minSize`
-            # применяется к фактической рамке найденного объекта (а не к пятну движения).
             self.boxes.append((self.index, [] if share is None else list(self.detector.boxes)))
         now = loop.time()
         if share is not None:
@@ -366,27 +149,37 @@ class MotionLoop:
         if self.active and now - self.last_motion >= self.off_s:
             self._stop(now)
         if self.active and share and self.on_share is not None:
-            # Сила движения для ленты архива (`activity.py`) — только внутри окна, как полоса движения.
             self.on_share(time.time(), share)
         pairs = _person_pairs(self.big, self.boxes, self.ratio, self.index) if self.watches else ()
         chosen = next(((f, b) for f, b in reversed(pairs) if b), None) if (self.watches and self.active and pairs) else None
+        if chosen is not None:
+            self._pending_motion = chosen
+        elif not self.active or (pairs and chosen is None):
+            self._pending_motion = None
+        if pairs:
+            self._pending_idle = pairs[-1][0]
         watching = self.live_watch is not None and self.live_watch()
         present = {lbl: w for lbl, w in self.watches.items() if w.present}
         if self.watches and self.active and pairs and chosen is None:
             for w in self.watches.values():
                 w.miss()
-        if chosen is not None and self._detect_due(now):
-            frame, boxes = chosen
+        motion_pick = chosen if chosen is not None else (self._pending_motion if (self.watches and self.active) else None)
+        idle_pick = pairs[-1][0] if pairs else self._pending_idle
+        if motion_pick is not None and self._detect_due(now):
+            frame, boxes = motion_pick
+            self._pending_motion = None
+            self._pending_idle = None
             min_thr = min(w.threshold for w in self.watches.values())
             self._last_detect = now
             found, decoded, people, spent = await self._run_detect(loop, frame, self.classes, boxes, min_thr, watching, frozenset(present))
+            self._prev_people = tuple(people)
             host_load.spent(self.person_load_key, spent)
             for label, w in self.watches.items():
                 hit = found.get(label)
                 value, best_box = hit if hit is not None else (0.0, None)
                 started = w.seen(value, now)
                 if label == "person" and self.on_person_boxes is not None:
-                    self.on_person_boxes(people if (watching or (w.present and value >= w.threshold)) else [])
+                    self.on_person_boxes(people if (watching or w.present) else [])
                 if started and best_box is not None:
                     picture = await loop.run_in_executor(None, _person_shot, decoded if decoded is not None else frame, best_box, self.tune)
                     self.emit(label, {label: "start", "score": round(value, 3)}, ("image/jpeg", picture) if picture else None)
@@ -399,14 +192,16 @@ class MotionLoop:
                             self.on_person_score(value)
                         if picture and self.on_person_shot is not None:
                             self.on_person_shot(picture)
-        elif chosen is None and pairs and (present or (watching and self.on_person_boxes is not None)):
+        elif motion_pick is None and idle_pick is not None and (present or (watching and self.on_person_boxes is not None)):
             active_cls = {lbl: self.classes[lbl] for lbl in present}
             if watching and self.on_person_boxes is not None and "person" in self.watches:
                 active_cls["person"] = self.classes["person"]
             if active_cls and self._detect_due(now, idle=not self.active):
+                self._pending_idle = None
                 min_thr = min(self.watches[lbl].threshold for lbl in active_cls)
                 self._last_detect = now
-                found, _, people, spent = await self._run_detect(loop, pairs[-1][0], active_cls, None, min_thr, watching, frozenset(present))
+                found, _, people, spent = await self._run_detect(loop, idle_pick, active_cls, None, min_thr, watching, frozenset(present))
+                self._prev_people = tuple(people)
                 host_load.spent(self.person_load_key, spent)
                 for label, w in present.items():
                     hit = found.get(label)
@@ -418,9 +213,15 @@ class MotionLoop:
             if w.gone(now):
                 ago = round(max(0.0, now - last_hit), 2) if last_hit > -1e8 else 0.0
                 self.emit(label, {label: "stop", "ago": ago}, None)
+                if label == "person" and not watching and self.on_person_boxes is not None:
+                    self._prev_people = ()
+                    self.on_person_boxes([])
 
     def close(self) -> None:
         """Источник встал: окно записи и метка ленты не висят открытыми посреди движения."""
+        self._pending_motion = None
+        self._pending_idle = None
+        self._prev_people = ()
         if self.active:
             self._stop(force=True)
         else:
@@ -430,8 +231,11 @@ class MotionLoop:
 
     def _stop(self, now: float | None = None, *, force: bool = False) -> None:
         self.active = False
+        self._pending_motion = None
         if force:
             self._last_detect = -1e9
+            self._pending_idle = None
+            self._prev_people = ()
         for label, w in self.watches.items():
             if not force:
                 w.miss()
@@ -529,8 +333,7 @@ async def _person_frames(
     jpeg: bool = False,
     on_frame: Callable[[bytes], None] | None = None,
 ) -> None:
-    """Кадры для выреза из второй трубы ffmpeg с их номерами. ⚠ Читать ВСЕГДА: кадр крупнее буфера трубы,
-    и непрочитанная труба остановила бы ffmpeg, а с ним и движение."""
+    """Кадры для выреза из второй трубы ffmpeg с их номерами. ⚠ Читать ВСЕГДА: кадр крупнее буфера трубы."""
     reader = asyncio.StreamReader(limit=2**24)
     transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), os.fdopen(fd, "rb", 0))
     buf = bytearray()
@@ -552,12 +355,7 @@ async def _person_frames(
 
 
 def _person_pairs(big: deque[tuple[int, Any]], boxes: deque[tuple[int, Any]], ratio: int, index: int) -> list[tuple[Any, Any]]:
-    """Крупные кадры, чей маленький двойник уже разобран, — с рамкой движения ТОГО ЖЕ момента.
-
-    ⚠ По номеру, а не по времени прихода: два выхода одного ffmpeg приходят пачками (пять маленьких и
-    крупный разом, проба 2026-10-24), а идущий человек за секунду уходит на сотню пикселей — вырез из
-    кадра другого момента мимо (0,13 вместо 0,9). После общего `fps` фильтр `select` считает от нуля: крупный № j —
-    тот же момент, что маленький № j·ratio."""
+    """Крупные кадры, чей маленький двойник уже разобран, — с рамкой движения ТОГО ЖЕ момента."""
     if not big or big[0][0] * ratio > index:
         return []
     known = dict(boxes)
@@ -578,13 +376,16 @@ def _detect_objects(
     threshold: float,
     people_all: bool = False,
     keep_labels: frozenset[str] = frozenset(),
+    keep_threshold: float | None = None,
+    prev_people: tuple[Box, ...] = (),
 ) -> tuple[dict[str, tuple[float, Box]], Any, list[Box], float]:
     """Найти движущиеся объекты всех включённых типов за один проход сети (в исполнителе)."""
     began = time.thread_time()
     people: list[Box] = []
     try:
+        extra = {"keep_threshold": keep_threshold, "prev_people": prev_people} if (keep_threshold is not None and prev_people) else {}
         found, decoded = person.detect_objects(
-            np, model, frame, classes, people=people, threshold=threshold, min_size=min_size, motion_boxes=boxes, scale_from=(WIDTH, HEIGHT), people_all=people_all, keep_labels=keep_labels,
+            np, model, frame, classes, people=people, threshold=threshold, min_size=min_size, motion_boxes=boxes, scale_from=(WIDTH, HEIGHT), people_all=people_all, keep_labels=keep_labels, **extra,
         )
     except (OSError, ValueError) as err:
         LOGGER.debug("Кадр детектора объектов не разобрался: %s", err)

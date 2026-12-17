@@ -90,17 +90,19 @@ def reader_plan(camera: CameraPlan, cache: Path, record_on: bool, preview_root: 
     person = params.get("person") if params else None
     fps = _bounded(params.get("fps", 5), 5.0, 1.0, 10.0) if params is not None else None
     every = _bounded(person.get("every", 1.0), 1.0, 0.2, 10.0) if isinstance(person, dict) else 1.0
+    live_step = _bounded(person.get("liveStepSec", every), every, 0.2, 5.0) if isinstance(person, dict) and "liveStepSec" in person else every
     person_width = (
         int(_bounded(person.get("width", PERSON_WIDTH), PERSON_WIDTH, 320, 1920)) // 2 * 2
         if isinstance(person, dict)
         else None
     )
-    ratio = max(round((fps or 1.0) * every), 1)
-    # У входа лица проверяются до двух раз в секунду, превью остаётся редким.
+    ratio = max(round((fps or 1.0) * min(every, live_step)), 1)
+    # У входа лица проверяются до двух раз в секунду; при чтении отдельного потока декоратор держит обычную частоту кадра.
     faces = params.get("face") if params else None
     if faces is None and isinstance(person, dict):
         faces = person.get("face")
-    latest_fps = min(fps, 2.0) if fps and isinstance(faces, dict) else LATEST_FPS
+    face_own = isinstance(faces, dict) and isinstance(faces.get("stream"), str) and faces.get("stream") != decoder and faces.get("stream") in camera.streams
+    latest_fps = min(fps, 2.0) if (fps and isinstance(faces, dict) and not face_own) else LATEST_FPS
     p_jpeg = has_pillow() if person_width is not None else False
     big_fps = (fps / ratio) if (fps is not None and person_width is not None) else 0.0
     out.append(

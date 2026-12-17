@@ -403,3 +403,84 @@ def test_кадры_повторы_не_вешают_таймауты_движе
         assert any(ev == "person" and data.get("person") == "stop" for ev, data in emitted)
 
     asyncio.run(scenario())
+
+
+def test_удержание_рамки_переживает_единичный_пропуск_и_ожидает_крупный_кадр(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from mega_home.core import person as ps
+    from mega_home.core.video_pipeline import CameraPipeline
+
+    t_mono = [100.0]
+    monkeypatch.setattr("mega_home.core.video_pipeline.time.monotonic", lambda: t_mono[0])
+    params = {"person": {"classes": {"person": [0]}, "boxHoldSec": 1.6, "boxTtlSec": 7.0}}
+    plan = SimpleNamespace(id="room", streams={}, detect=SimpleNamespace(params=params), record=None)
+    pipe = CameraPipeline(SimpleNamespace(publish=Mock()), plan, tmp_path)
+    pipe.person_boxes([(10.0, 10.0, 80.0, 90.0)])
+    seq1 = pipe.live_seq
+    t_mono[0] = 100.6
+    # Единичный пустой кадр: рамка удерживается, seq не дёргается.
+    pipe.person_boxes([])
+    assert len(pipe.live_detect()["personBoxes"]) == 1 and pipe.live_seq == seq1
+    # Через 2.0 с (> boxHoldSec=1.6) без нового подтверждения рамка снимается.
+    t_mono[0] = 102.0
+    pipe.person_boxes([])
+    assert pipe.live_detect()["personBoxes"] == [] and pipe.live_seq == seq1 + 1
+
+    # Ранний приход крупного кадра (на 20 мс раньше due) не выбрасывается, а проверяется на следующем тике.
+    calls: list = []
+    monkeypatch.setattr(mo, "_detect_objects", lambda *a, **_kw: (calls.append(a[2]), {}, None, [], 0.001)[1:])
+
+    async def scenario() -> None:
+        watch = ps.PersonWatch(every=1.0, threshold=0.5, frames=1, hold=30.0)
+        run = mo.MotionLoop(np, {"fps": 5, "frames": 1, "person": {"every": 1.0}}, emit=lambda *_a: None, person=(watch, object(), mo.PersonTune()))
+        for _ in range(60):
+            await run.frame(_frame())
+        for i in range(5):
+            await run.frame(_frame(spot_x=10 + i * 2))
+        calls.clear()
+        now = asyncio.get_running_loop().time()
+        watch.checked = run._last_detect = now + 0.5  # ещё рано на момент прихода big
+        run.big.append(((run.index + 1) // run.ratio, b"early-frame"))
+        await run.frame(_frame(spot_x=22))
+        assert calls == [] and run._pending_motion is not None
+        watch.checked = run._last_detect = -1e9
+        await run.frame(_frame(spot_x=24))
+        assert calls == [b"early-frame"] and run._pending_motion is None
+
+    asyncio.run(scenario())
+
+
+def test_длинный_опрос_live_detect_просыпается_мгновенно_при_смене_рамок(tmp_path) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from mega_home.core import recorder_events_api
+    from mega_home.core.video_pipeline import CameraPipeline
+
+    plan = SimpleNamespace(id="cam1", streams={}, detect=SimpleNamespace(params={"person": {"classes": {"person": [0]}}}), record=None)
+    pipe = CameraPipeline(SimpleNamespace(publish=Mock()), plan, tmp_path)
+
+    class _Rec:
+        pipelines = {"cam1": pipe}
+
+        def sink(self, _cam):
+            return None
+
+    async def scenario() -> None:
+        app = web.Application()
+        recorder_events_api.add_routes(app, _Rec())
+        async with TestClient(TestServer(app)) as cli:
+            first = await (await cli.get("/live-detect?camera=cam1")).json()
+            seq = first["seq"]
+
+            async def push_box() -> None:
+                await asyncio.sleep(0.05)
+                pipe.person_boxes([(10.0, 10.0, 80.0, 90.0)])
+
+            asyncio.create_task(push_box())
+            second = await (await cli.get(f"/live-detect?camera=cam1&after={seq}&wait=2.5")).json()
+            assert second["seq"] > seq and len(second["personBoxes"]) == 1
+
+    asyncio.run(scenario())

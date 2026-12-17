@@ -79,6 +79,16 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
         pipeline = recorder.pipelines.get(camera)
         if pipeline is None:
             return web.json_response({"error": "такой камеры нет"}, status=404)
+        after_raw = request.query.get("after")
+        wait_raw = request.query.get("wait")
+        try:
+            after = int(after_raw) if after_raw is not None else None
+            wait = min(max(float(wait_raw or 0.0), 0.0), 3.0)
+        except ValueError:
+            after, wait = None, 0.0
+        if after is not None and wait > 0.0 and after == pipeline.live_seq:
+            pipeline.touch_live_watch()
+            await pipeline.wait_live(after, wait)
         return web.json_response(pipeline.live_detect(watch=True), headers={"Cache-Control": "no-store"})
 
     app.router.add_get("/events", events)

@@ -471,3 +471,114 @@ def test_параметры_детекции_лиц_управляются_да�
     }, 1.0, 1.0)
     pipe.faces.close()
     assert [it["w"] for it in sightings.list()] == [72]
+
+
+def test_мелкие_лица_дают_рамку_без_эмбеддинга_а_поворот_головы_держит_имя(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from mega_home.core import video_pipeline
+
+    loaded: list[Path] = []
+    pts = np.array([[10.0, 10.0]] * 5, dtype=np.float32)
+    monkeypatch.setattr(face, "load_graph", lambda _np, path: loaded.append(path))
+    monkeypatch.setattr(
+        face, "detect",
+        lambda _np, _det, _rgb, **_kw: [
+            (0.75, (10.0, 10.0, 32.0, 34.0), pts),  # 22x24: >= minBoxPx=20, < minFacePx=28 -> boxOnly
+            (0.45, (100.0, 40.0, 140.0, 88.0), pts),  # 40x48: >= keepThreshold=0.42, < detectThreshold=0.55 -> keepBoxes
+        ],
+    )
+    tune = face.tune_of({"detectThreshold": 0.55, "keepThreshold": 0.42, "minFacePx": 28, "minBoxPx": 20})
+    buf = io.BytesIO()
+    Image.new("RGB", (320, 240), (100, 100, 100)).save(buf, "JPEG")
+    res = face.recognize_jpeg(np, buf.getvalue(), (), tune=tune)
+    assert loaded == [face.DET_MODEL]  # MobileFaceNet не грузился
+    assert res["faces"] == []
+    assert len(res["boxOnly"]) == 1 and len(res["keepBoxes"]) == 1
+
+    # Удержание рамки (boxHoldSec) и плавающего бейджа имени при повороте головы в профиль.
+    t_mono = [100.0]
+    monkeypatch.setattr(video_pipeline.time, "monotonic", lambda: t_mono[0])
+    plan = SimpleNamespace(
+        id="onvif-room", streams={}, record=None,
+        detect=SimpleNamespace(stream="sub", params={"face": {"threshold": 0.35, "boxHoldSec": 1.8, "tailSec": 6.0}}),
+    )
+    rec_ns = SimpleNamespace(sightings=face.FaceSightings(), publish=lambda *_a, **_kw: None)
+    pipe = video_pipeline.CameraPipeline(rec_ns, plan, Path("/tmp"))
+    pipe.faces._observe(np, {
+        "detMs": 10, "recMs": 20,
+        "faces": [{"match": {"id": "p1", "name": "Кирилл", "score": 0.7}, "face": {"w": 40, "h": 48, "box": [0.4, 0.2, 0.1, 0.15]}, "vector": [1.0, 0.0], "crop": b"a"}],
+    }, 10.0, 10.0)
+    assert pipe.live_detect()["faces"][0]["box"] == [0.4, 0.2, 0.1, 0.15]
+
+    # На следующем кадре через 0.5 с профиль временно не совпал, но рядом нашлась удержанная/мелкая рамка — имя и рамка остаются.
+    t_mono[0] = 100.5
+    pipe.faces._observe(np, {"detMs": 8, "recMs": 0, "faces": [], "keepBoxes": [[0.41, 0.21, 0.1, 0.15]]}, 10.5, 10.5)
+    live = pipe.live_detect()
+    assert len(live["faceBoxes"]) == 1 and live["faces"][0]["box"] == [0.41, 0.21, 0.1, 0.15]
+
+    # Через 2.0 с (> boxHoldSec=1.8) пустых кадров без лиц рамка снимается.
+    t_mono[0] = 102.5
+    pipe.faces._observe(np, {"detMs": 8, "recMs": 0, "faces": []}, 12.5, 12.5)
+    assert pipe.live_detect()["faceBoxes"] == []
+
+
+def test_автономные_лица_читают_основной_поток_по_живому_просмотру_и_гасят_читатель(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from fake_host import FakeHost
+    from mega_home.core import live_boxes, video_pipeline, video_spec
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (90, 90, 90)).save(buf, "JPEG")
+    fake_jpg = buf.getvalue()
+
+    events_reader: list[str] = []
+
+    class FakeReader:
+        def __init__(self, _env, cam_id, stream_name, _inp, *, fps=2.0, max_w=1920):
+            events_reader.append(f"init:{cam_id}:{stream_name}:{max_w}")
+            self._alive = False
+
+        async def start(self) -> None:
+            self._alive = True
+            events_reader.append("start")
+
+        def jpeg(self):
+            return (fake_jpg, time.time()) if self._alive else None
+
+        async def stop(self) -> None:
+            self._alive = False
+            events_reader.append("stop")
+
+    import time
+    monkeypatch.setattr("mega_home.core.face_watch.FaceStreamReader", FakeReader)
+    monkeypatch.setattr(face, "recognize_jpeg", lambda *_a, **_kw: {"faces": [], "boxOnly": [], "keepBoxes": [], "spent": 0.01})
+
+    sec = video_spec.video_section({
+        "video": {
+            "storage": str(tmp_path),
+            "cameras": [{
+                "id": "onvif-onlyface",
+                "streams": {
+                    "main": {"name": "cam_main", "source": "rtsp://10.0.0.2/main"},
+                    "sub": {"name": "cam_sub", "source": "rtsp://10.0.0.2/sub"},
+                },
+                "detect": {"stream": "sub", "face": {"stream": "main", "sourceMaxW": 1920, "tailSec": 0.2, "idleStepSec": 0.2}},
+            }],
+        },
+    })
+    assert sec is not None
+    rec_ns = SimpleNamespace(env=FakeHost(tmp_path), face_sem=asyncio.Semaphore(1), faces=(), sightings=face.FaceSightings(), publish=lambda *_a, **_kw: None)
+    pipe = video_pipeline.CameraPipeline(rec_ns, sec.cameras[0], tmp_path)
+    assert pipe.faces.uses_own_stream()
+
+    async def scenario() -> None:
+        pipe.live_detect(watch=True)
+        assert pipe.faces.task is not None
+        await asyncio.sleep(0.05)
+        pipe._live_until = 0.0
+        pipe.faces._live_until = 0.0
+        await asyncio.wait_for(pipe.faces.task, timeout=2.0)
+
+    asyncio.run(scenario())
+    assert events_reader == ["init:onvif-onlyface:cam_main:1920", "start", "stop"]
+    assert pipe.faces.task is None

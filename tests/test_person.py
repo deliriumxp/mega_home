@@ -465,3 +465,22 @@ def test_рамки_нескольких_людей_без_дублей_не_м�
     # Уже присутствующий класс (`keep_labels`) удерживается по всему кадру без пересечения с движением.
     found_keep, _ = person.detect_objects(np, model, frame, motion_boxes=[(0, 0, 32, 32)], keep_labels=frozenset({"person"}))
     assert "person" in found_keep and found_keep["person"][0] == orig["person"][0]
+
+
+def test_гистерезис_удерживает_рамку_человека_без_ложного_события(monkeypatch) -> None:
+    head = np.zeros((85, 6, 10), dtype=np.float32)
+    # Уверенность 0.35 < threshold=0.5, но >= keep_threshold=0.28.
+    head[0, 2, 2], head[4, 2, 2], head[5, 2, 2] = 0.0, 0.5, 0.7
+    # Второй неподвижный объект 0.35 на другом краю кадра без предыдущей рамки — не должен появляться.
+    head[0, 2, 8], head[4, 2, 8], head[5, 2, 8] = 0.0, 0.5, 0.7
+    monkeypatch.setattr(person.nn, "run_graph", lambda *_: [head])
+    model = {"graph": {"strides": (32,)}, "width": 320, "height": 192}
+    frame = np.zeros((192, 320, 3), dtype=np.uint8)
+    prev = ((48.0, 48.0, 80.0, 80.0),)
+    people: list = []
+    found, _ = person.detect_objects(
+        np, model, frame, threshold=0.5, people=people, people_all=True,
+        keep_threshold=0.28, prev_people=prev,
+    )
+    assert found == {}  # Событие не поднимается
+    assert people == [(48.0, 48.0, 80.0, 80.0)]  # Удержана только совпавшая рамка

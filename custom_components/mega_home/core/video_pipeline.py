@@ -31,6 +31,7 @@ from .const import LOGGER
 from .face_watch import FaceWatch
 from .go2rtc_embed import API_PORT
 from .latest_frame import LatestFrame, pump
+from .live_boxes import BoxTracker
 from .proc_runner import ProcessRunner, Refused
 from .recorder_preview import PreviewSink
 from .recorder_sink import RAM_DIR, RecordSink
@@ -86,9 +87,14 @@ class CameraPipeline:
         options = plan.detect.params.get("person") if plan.detect else None
         opts = options if isinstance(options, dict) else {}
         self._people_enabled = isinstance(options, dict) and "person" in dict(motion._parse_classes(opts.get("classes")))
-        self._person_active, self._active_objects, self._person_boxes = False, set(), []
-        self._boxes_until, self._live_until = 0.0, 0.0
-        self._box_ttl_s, self._live_watch_s = motion._number(opts, "boxTtlSec", 5.0, 1.0, 30.0), motion._number(opts, "liveWatchSec", 3.0, 1.0, 15.0)
+        self._person_active, self._active_objects = False, set()
+        self._person_tracker = BoxTracker()
+        self._live_until = 0.0
+        self._box_ttl_s = motion._number(opts, "boxTtlSec", 5.0, 1.0, 30.0)
+        self._box_hold_s = motion._number(opts, "boxHoldSec", 0.0, 0.0, 10.0)
+        self._live_watch_s = motion._number(opts, "liveWatchSec", 3.0, 1.0, 15.0)
+        self._live_seq = 1
+        self._live_wakeup: asyncio.Event | None = None
 
     def latest(self) -> tuple[bytes, float] | None:
         return self.frame.jpeg()
@@ -111,6 +117,7 @@ class CameraPipeline:
                 self._person_active = True
             else:
                 self._active_objects.add(event)
+            self.note_live_change()
             if self.record is not None:
                 score = data.get("score")
                 self.record.events.label(event, file[1] if file else None, time.time(), float(score) if isinstance(score, (int, float)) else None)
@@ -118,9 +125,10 @@ class CameraPipeline:
             if event == "person":
                 self._person_active = False
                 if time.monotonic() >= self._live_until:
-                    self._person_boxes = []
+                    self._person_tracker.clear()
             else:
                 self._active_objects.discard(event)
+            self.note_live_change()
             if self.record is not None:
                 ago = max(0.0, float(data.get("ago") or 0.0))
                 self.record.events.unlabel(event, time.time() - ago)
@@ -137,21 +145,49 @@ class CameraPipeline:
         if self.record is not None:
             self.record.events.note_score("person", value)
 
+    @property
+    def live_seq(self) -> int:
+        return self._live_seq
+
+    def note_live_change(self) -> None:
+        self._live_seq += 1
+        ev, self._live_wakeup = self._live_wakeup, None
+        if ev is not None:
+            ev.set()
+
+    def touch_live_watch(self) -> None:
+        self._live_until = time.monotonic() + self._live_watch_s
+        self.faces.watch(self._live_until)
+
+    async def wait_live(self, after: int, timeout: float) -> None:
+        if after != self._live_seq or timeout <= 0.0:
+            return
+        ev = self._live_wakeup
+        if ev is None:
+            ev = asyncio.Event()
+            self._live_wakeup = ev
+        try:
+            await asyncio.wait_for(ev.wait(), min(timeout, 3.0))
+        except asyncio.TimeoutError:
+            return
+
     def person_boxes(self, boxes: list[tuple[float, float, float, float]]) -> None:
-        # Удержание датчика длится десятки секунд. У координат на видео свой срок из конфига.
-        self._boxes_until = time.monotonic() + self._box_ttl_s
-        self._person_boxes = [
+        # Удержание датчика длится десятки секунд. У координат на видео свой срок и удержание пропусков.
+        norm = [
             [round(x / motion.WIDTH, 4), round(y / motion.HEIGHT, 4),
              round((r - x) / motion.WIDTH, 4), round((b - y) / motion.HEIGHT, 4)]
             for x, y, r, b in boxes if r > x and b > y
         ]
+        if self._person_tracker.update(norm, time.monotonic(), self._box_hold_s, self._box_ttl_s):
+            self.note_live_change()
 
     def live_detect(self, *, watch: bool = False) -> dict[str, Any]:
-        now = time.monotonic()
         if watch:
-            self._live_until = now + self._live_watch_s
-        boxes = self._person_boxes if now < self._boxes_until else []
+            self.touch_live_watch()
+        now = time.monotonic()
+        boxes = self._person_tracker.current(now)
         return {
+            "seq": self._live_seq,
             "person": self._person_active,
             "personBox": boxes[0] if self._person_active and boxes else None,
             **({"personBoxes": boxes} if self._people_enabled else {}),
@@ -388,6 +424,8 @@ class CameraPipeline:
         if run is not None:
             self.faces.close()
             run.close()
+            self._person_tracker.clear()
+            self.note_live_change()
             self.rec.running(self.plan.id, SOURCE, False)
         for item in self._consumers.pop(key, []):
             (item.close if hasattr(item, "is_closing") else item.cancel)()

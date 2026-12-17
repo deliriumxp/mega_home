@@ -35,15 +35,20 @@ MAX_FACES_PER_FRAME = 5
 _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "threshold": ("threshold", 0.35, 0.15, 0.9, False),
     "detect_threshold": ("detectThreshold", DETECT_SCORE_THR, 0.1, 0.99, False),
+    "keep_threshold": ("keepThreshold", 0.99, 0.1, 0.99, False),
     "min_face_px": ("minFacePx", MIN_FACE_PX, 16, 512, True),
+    "min_box_px": ("minBoxPx", 0, 0, 256, True),
     "min_sighting_px": ("minSightingPx", MIN_SIGHTING_PX, 16, 512, True),
     "detect_max_w": ("detectMaxW", 320, 160, 1280, True),
+    "source_max_w": ("sourceMaxW", 1920, 320, 3840, True),
     "max_faces": ("maxFaces", MAX_FACES_PER_FRAME, 1, 16, True),
     "crop_size": ("cropSize", 160, 64, 320, True),
     "tail_s": ("tailSec", 2.0, 0.5, 30.0, False),
+    "box_hold_s": ("boxHoldSec", 0.0, 0.0, 10.0, False),
     "burst_s": ("burstSec", 2.0, 0.0, 10.0, False),
     "burst_step_s": ("burstStepSec", 0.5, 0.1, 5.0, False),
     "step_s": ("stepSec", 1.0, 0.2, 10.0, False),
+    "idle_step_s": ("idleStepSec", 1.5, 0.2, 10.0, False),
     "same_score": ("sameScore", 0.55, 0.2, 0.95, False),
 }
 # Параметры детекции и очереди лиц из конфига менеджера (единая таблица имён, умолчаний и границ).
@@ -285,21 +290,30 @@ def prepare_profiles(profiles: tuple[dict[str, Any], ...]) -> tuple[dict[str, An
     return tuple({**p, "vectors": tuple(np.asarray(v, dtype=np.float32) for v in p["vectors"])} for p in profiles)
 
 
+def _norm_box(fbox: tuple[float, float, float, float], full_w: int, full_h: int) -> list[float]:
+    nx = round(min(max(fbox[0] / max(full_w, 1), 0.0), 1.0), 4)
+    ny = round(min(max(fbox[1] / max(full_h, 1), 0.0), 1.0), 4)
+    nw = round(min(max((fbox[2] - fbox[0]) / max(full_w, 1), 0.0), 1.0), 4)
+    nh = round(min(max((fbox[3] - fbox[1]) / max(full_h, 1), 0.0), 1.0), 4)
+    return [nx, ny, nw, nh]
+
+
 def recognize_jpeg(np: Any, raw: bytes, profiles: tuple[dict[str, Any], ...], threshold: float = 0.35, mask: Any = None, tune: Any = None) -> dict[str, Any]:
     """Найти до `tune.max_faces` лиц на кадре и сравнить каждое с эталонами дома (в исполнителе)."""
     began = time.thread_time()
     cfg = tune if tune is not None else FaceTune(threshold=threshold)
     if not DET_MODEL.is_file() or not REC_MODEL.is_file():
-        return {"match": None, "face": None, "faces": [], "detMs": 0.0, "recMs": 0.0, "spent": 0.0}
+        return {"match": None, "face": None, "faces": [], "boxOnly": [], "keepBoxes": [], "detMs": 0.0, "recMs": 0.0, "spent": 0.0}
     try:
         rgb = _open_rgb(raw)
         full_w, full_h = rgb.size
         excluded = _exclude(rgb, mask)
     except (OSError, ValueError):
-        return {"match": None, "face": None, "faces": [], "detMs": 0.0, "recMs": 0.0, "spent": time.thread_time() - began}
+        return {"match": None, "face": None, "faces": [], "boxOnly": [], "keepBoxes": [], "detMs": 0.0, "recMs": 0.0, "spent": time.thread_time() - began}
     det = load_graph(np, DET_MODEL)
+    det_floor = min(cfg.detect_threshold, cfg.keep_threshold)
     t0 = time.perf_counter()
-    faces = detect(np, det, rgb, score_thr=cfg.detect_threshold, max_w=cfg.detect_max_w)
+    faces = detect(np, det, rgb, score_thr=det_floor, max_w=cfg.detect_max_w)
     if excluded is not None:
         # Частично видимое лицо на границе исключаем по центру рамки.
         def allowed(box: tuple[float, float, float, float]) -> bool:
@@ -310,7 +324,7 @@ def recognize_jpeg(np: Any, raw: bytes, profiles: tuple[dict[str, Any], ...], th
         faces = [item for item in faces if allowed(item[1])]
     det_ms = (time.perf_counter() - t0) * 1000
     if not faces:
-        return {"match": None, "face": None, "faces": [], "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began}
+        return {"match": None, "face": None, "faces": [], "boxOnly": [], "keepBoxes": [], "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began}
     faces.sort(key=lambda item: -((item[1][2] - item[1][0]) * (item[1][3] - item[1][1])))
     largest_box = faces[0][1]
     largest_info = {
@@ -318,12 +332,28 @@ def recognize_jpeg(np: Any, raw: bytes, profiles: tuple[dict[str, Any], ...], th
         "h": int(round(largest_box[3] - largest_box[1])),
         "score": round(faces[0][0], 3),
     }
-    eligible = [
-        item for item in faces
-        if int(round(item[1][2] - item[1][0])) >= cfg.min_face_px and int(round(item[1][3] - item[1][1])) >= cfg.min_face_px
-    ][:cfg.max_faces]
+    eligible: list[tuple[float, tuple[float, float, float, float], Any]] = []
+    box_only: list[list[float]] = []
+    keep_boxes: list[list[float]] = []
+    has_small_box = 0 < cfg.min_box_px < cfg.min_face_px
+    box_floor = cfg.min_box_px if has_small_box else cfg.min_face_px
+    for item in faces:
+        fscore, fbox, _pts = item
+        fw, fh = int(round(fbox[2] - fbox[0])), int(round(fbox[3] - fbox[1]))
+        if fscore >= cfg.detect_threshold and fw >= cfg.min_face_px and fh >= cfg.min_face_px and len(eligible) < cfg.max_faces:
+            eligible.append(item)
+        elif min(fw, fh) >= box_floor:
+            norm = _norm_box(fbox, full_w, full_h)
+            if fscore >= cfg.detect_threshold:
+                if has_small_box:
+                    box_only.append(norm)
+            elif cfg.keep_threshold < cfg.detect_threshold and fscore >= cfg.keep_threshold:
+                keep_boxes.append(norm)
     if not eligible:
-        return {"match": None, "face": largest_info, "faces": [], "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began}
+        return {
+            "match": None, "face": largest_info, "faces": [], "boxOnly": box_only, "keepBoxes": keep_boxes,
+            "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began,
+        }
 
     rec = load_graph(np, REC_MODEL)
     t1 = time.perf_counter()
@@ -346,13 +376,9 @@ def recognize_jpeg(np: Any, raw: bytes, profiles: tuple[dict[str, Any], ...], th
             if best_profile is not None and best_sim >= cfg.threshold
             else None
         )
-        nx = round(min(max(fbox[0] / max(full_w, 1), 0.0), 1.0), 4)
-        ny = round(min(max(fbox[1] / max(full_h, 1), 0.0), 1.0), 4)
-        nw = round(min(max((fbox[2] - fbox[0]) / max(full_w, 1), 0.0), 1.0), 4)
-        nh = round(min(max((fbox[3] - fbox[1]) / max(full_h, 1), 0.0), 1.0), 4)
         items.append({
             "match": match,
-            "face": {"w": fw, "h": fh, "score": round(fscore, 3), "box": [nx, ny, nw, nh]},
+            "face": {"w": fw, "h": fh, "score": round(fscore, 3), "box": _norm_box(fbox, full_w, full_h)},
             "bestScore": round(best_sim, 3) if best_profile is not None else 0.0,
             "vector": [round(float(v), 4) for v in vec],
             "crop": crop,
@@ -383,6 +409,8 @@ def recognize_jpeg(np: Any, raw: bytes, profiles: tuple[dict[str, Any], ...], th
         "vector": primary["vector"],
         "crop": primary["crop"],
         "faces": items,
+        "boxOnly": box_only,
+        "keepBoxes": keep_boxes,
         "detMs": round(det_ms, 1),
         "recMs": round(rec_ms, 1),
         "spent": time.thread_time() - began,

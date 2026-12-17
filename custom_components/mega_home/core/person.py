@@ -176,6 +176,16 @@ def _overlaps_motion(
     return False
 
 
+def _box_iou(a: Box, b: Box) -> float:
+    ox = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    oy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ox * oy
+    if inter <= 0.0:
+        return 0.0
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0.0 else 0.0
+
+
 def _distinct_people(candidates: list[tuple[float, Box]]) -> list[Box]:
     """Убираем повторные рамки одного человека от разных ячеек и масштабов только для показа."""
     kept: list[Box] = []
@@ -204,6 +214,8 @@ def detect_objects(
     scale_from: tuple[int, int] | None = None,
     people_all: bool = False,
     keep_labels: frozenset[str] = frozenset(),
+    keep_threshold: float | None = None,
+    prev_people: tuple[Box, ...] = (),
 ) -> tuple[dict[str, tuple[float, tuple[float, float, float, float]]], Any]:
     """Найти объекты запрошенных групп классов за один проход YOLOX-nano.
 
@@ -228,7 +240,8 @@ def detect_objects(
         ]
 
     frame_area = max(float(w_px * h_px), 1.0)
-    score_floor = max(float(threshold), 0.0)
+    use_keep = people is not None and bool(prev_people) and keep_threshold is not None and keep_threshold < threshold
+    score_floor = max(float(keep_threshold if use_keep else threshold), 0.0)
     best: dict[str, tuple[float, tuple[float, float, float, float]]] = {}
 
     candidates: list[tuple[float, Box]] = []
@@ -252,7 +265,10 @@ def detect_objects(
             collect = people is not None and label == "person"
             for idx in order:
                 sc = float(cand_scores[idx])
-                if not collect and sc <= cur_best:
+                above_thr = sc >= threshold
+                if not collect and (not above_thr or sc <= cur_best):
+                    break
+                if not above_thr and not use_keep:
                     break
                 gy, gx = int(ys[idx]), int(xs[idx])
                 cx = (gx + float(head[0, gy, gx])) * stride
@@ -271,8 +287,13 @@ def detect_objects(
                     box = (x0 * scale_from[0] / w_px, y0 * scale_from[1] / h_px, x1 * scale_from[0] / w_px, y1 * scale_from[1] / h_px)
                 else:
                     box = (x0, y0, x1, y1)
-                if collect and people_all:
-                    candidates.append((sc, box))
+                if collect:
+                    if above_thr and people_all:
+                        candidates.append((sc, box))
+                    elif not above_thr and any(_box_iou(box, pb) >= 0.2 for pb in prev_people):
+                        candidates.append((sc, box))
+                if not above_thr:
+                    continue
                 if motion_px is not None and label not in keep_labels and not _overlaps_motion((x0, y0, x1, y1), motion_px):
                     continue
                 if sc > cur_best:
