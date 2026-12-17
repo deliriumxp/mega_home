@@ -649,11 +649,10 @@ def test_размер_ядра_не_растёт_прикладной_логик
     (`core/sip_bridge.py`, `core/sip_calls.py`: цикл схождения конфига, перезапуск при падении Asterisk,
     атомарная запись, ответ телефону до ответа панели, снятие зависших вызовов, параметры из конфига) и
     пакетный BLAS в `core/nn.py`. Замер — 16 174; планка — +41.
-    ⚠ 16 215 → 16 680 (0.7.18), п. 2 закрытого списка — процессы конвейера камеры: временный читатель
-    основного потока для автономного распознавания лиц (`live_boxes.FaceStreamReader`), трекер удержания
-    и гистерезиса рамок (`live_boxes.BoxTracker`, `person.py`, `face.py`, `motion.py`) и длинное ожидание
-    ревизии `/live-detect` (`video_pipeline.py`, `recorder_events_api.py`). Деление `motion.py` (вынос
-    пиксельного детектора в `motion_detector.py`). Замер — 16 640; планка — +40.
+    ⚠ 16 215 → 16 560 (0.7.18–0.7.19), п. 2 закрытого списка — процессы конвейера камеры: трекер удержания
+    и гистерезиса рамок (`live_boxes.BoxTracker`, `person.py`, `face.py`, `motion.py`), длинное ожидание
+    ревизии `/live-detect` (`video_pipeline.py`, `recorder_events_api.py`) и деление `motion.py` (вынос
+    пиксельного детектора в `motion_detector.py`), без отдельного читателя основного потока. Замер — 16 520; планка — +40.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 16680
+    assert total <= 16560

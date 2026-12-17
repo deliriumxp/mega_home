@@ -97,12 +97,11 @@ def reader_plan(camera: CameraPlan, cache: Path, record_on: bool, preview_root: 
         else None
     )
     ratio = max(round((fps or 1.0) * min(every, live_step)), 1)
-    # У входа лица проверяются до двух раз в секунду; при чтении отдельного потока декоратор держит обычную частоту кадра.
+    # У входа лица проверяются до двух раз в секунду по полному кадру декодера детекции.
     faces = params.get("face") if params else None
     if faces is None and isinstance(person, dict):
         faces = person.get("face")
-    face_own = isinstance(faces, dict) and isinstance(faces.get("stream"), str) and faces.get("stream") != decoder and faces.get("stream") in camera.streams
-    latest_fps = min(fps, 2.0) if (fps and isinstance(faces, dict) and not face_own) else LATEST_FPS
+    latest_fps = min(fps, 2.0) if (fps and isinstance(faces, dict)) else LATEST_FPS
     p_jpeg = has_pillow() if person_width is not None else False
     big_fps = (fps / ratio) if (fps is not None and person_width is not None) else 0.0
     out.append(

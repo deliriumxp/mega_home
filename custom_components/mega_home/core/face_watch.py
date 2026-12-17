@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import face, host_load, nn
 from .const import LOGGER
-from .live_boxes import BoxTracker, FaceStreamReader, box_iou, center_dist, keep_named_boxes
+from .live_boxes import BoxTracker, box_iou, center_dist, keep_named_boxes
 
 if TYPE_CHECKING:
     from .video_pipeline import CameraPipeline
@@ -30,10 +30,6 @@ class FaceWatch:
         self.threshold = self.tune.threshold if self.tune is not None else None
         # Зоны исключения движения не режут лица: дальний фон уже отсечён, а головы у прохода его перекрывают.
         self.mask = cfg.get("mask") if cfg is not None else None
-        streams = getattr(pipe.plan, "streams", None) or {}
-        detect_stream = getattr(pipe.plan.detect, "stream", None) if pipe.plan.detect else None
-        want = cfg.get("stream") if cfg is not None and isinstance(cfg.get("stream"), str) else ""
-        self._stream = streams.get(want) if (want and want != detect_stream and want in streams) else None
         self.task: asyncio.Task[None] | None = None
         self.until = 0.0
         self._live_until = 0.0
@@ -69,9 +65,6 @@ class FaceWatch:
             return
         self._wake(now)
 
-    def uses_own_stream(self) -> bool:
-        return self._stream is not None
-
     def _notify_live(self) -> None:
         notify = getattr(self.pipe, "note_live_change", None)
         if notify is not None:
@@ -104,40 +97,22 @@ class FaceWatch:
     async def _run(self, start: float, tune: face.FaceTune) -> None:
         loop = asyncio.get_running_loop()
         rec = self.pipe.rec
-        reader: FaceStreamReader | None = None
         try:
             np = await rec.env.run(nn.import_numpy)
-            if self._stream is not None and hasattr(rec.env, "run"):
-                fps = min(2.5, round(1.0 / max(min(tune.burst_step_s, tune.step_s), 0.4), 2))
-                reader = FaceStreamReader(
-                    rec.env, self.pipe.plan.id, self._stream.name, self._stream.input,
-                    fps=fps, max_w=tune.source_max_w,
-                )
-                await reader.start()
-            last_key: tuple[int, float] = (-1, 0.0)
+            last_stamp = 0.0
             had_face = False
             while loop.time() < self.until or time.monotonic() < self._live_until:
-                shot: tuple[bytes, float] | None = None
-                src_tag = 0
                 async with rec.face_sem:
                     began = loop.time()
                     watching = time.monotonic() < self._live_until
                     if began >= self.until and not watching:
                         break
-                    if reader is not None:
-                        rshot = reader.jpeg()
-                        if rshot is not None:
-                            shot, src_tag = rshot, 1
-                        elif not getattr(reader, "alive", lambda: True)() or began - start >= 0.6:
-                            shot, src_tag = self.pipe.latest(), 0
-                    else:
-                        shot, src_tag = self.pipe.latest(), 0
-                    if shot and (src_tag, shot[1]) != last_key and time.time() - shot[1] < max(tune.tail_s, 5.0):
-                        raw, stamp = shot
-                        last_key = (src_tag, stamp)
+                    shot = self.pipe.latest()
+                    if shot and shot[1] != last_stamp and time.time() - shot[1] < max(tune.tail_s, 5.0):
+                        raw, last_stamp = shot
                         result = await rec.env.run(face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune)
                         host_load.spent(f"face:{self.pipe.plan.id}", float(result.get("spent") or 0.0))
-                        had_face = self._observe(np, result, stamp, began)
+                        had_face = self._observe(np, result, last_stamp, began)
                         if had_face:
                             cap = began + tune.tail_s if watching else min(began + tune.tail_s, self._motion_at + max(tune.tail_s * 3.0, 18.0))
                             self.until = max(self.until, cap)
@@ -148,9 +123,7 @@ class FaceWatch:
                         left_any = True
                 if left_any:
                     self._notify_live()
-                if shot is None and reader is not None:
-                    step = min(tune.burst_step_s, 0.15)
-                elif watching and not had_face and began - self._motion_at >= tune.tail_s:
+                if watching and not had_face and began - self._motion_at >= tune.tail_s:
                     step = tune.idle_step_s
                 else:
                     step = tune.burst_step_s if began - start < tune.burst_s else tune.step_s
@@ -159,8 +132,6 @@ class FaceWatch:
         except Exception as err:  # noqa: BLE001
             LOGGER.warning("Камера %s: ошибка распознавания лиц: %s", self.pipe.plan.id, err)
         finally:
-            if reader is not None:
-                await reader.stop()
             if self.task is asyncio.current_task():
                 self.task = None
                 self.close()

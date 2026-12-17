@@ -522,36 +522,22 @@ def test_мелкие_лица_дают_рамку_без_эмбеддинга_�
     assert pipe.live_detect()["faceBoxes"] == []
 
 
-def test_автономные_лица_читают_основной_поток_по_живому_просмотру_и_гасят_читатель(tmp_path: Path, monkeypatch) -> None:
+def test_автономные_лица_работают_по_второму_потоку_при_живом_просмотре_без_людей(tmp_path: Path, monkeypatch) -> None:
     from types import SimpleNamespace
     from fake_host import FakeHost
-    from mega_home.core import live_boxes, video_pipeline, video_spec
+    from mega_home.core import video_pipeline, video_spec
 
     buf = io.BytesIO()
     Image.new("RGB", (64, 64), (90, 90, 90)).save(buf, "JPEG")
     fake_jpg = buf.getvalue()
 
-    events_reader: list[str] = []
+    seen: list[tuple[bytes, int]] = []
 
-    class FakeReader:
-        def __init__(self, _env, cam_id, stream_name, _inp, *, fps=2.0, max_w=1920):
-            events_reader.append(f"init:{cam_id}:{stream_name}:{max_w}")
-            self._alive = False
+    def fake_rec(_np, raw, _faces, _thr, _mask, tune=None):
+        seen.append((raw, getattr(tune, "detect_max_w", 0)))
+        return {"match": None, "face": {"w": 24, "h": 28, "score": 0.8}, "faces": [], "boxOnly": [[0.2, 0.3, 0.1, 0.15]], "keepBoxes": [], "spent": 0.01}
 
-        async def start(self) -> None:
-            self._alive = True
-            events_reader.append("start")
-
-        def jpeg(self):
-            return (fake_jpg, time.time()) if self._alive else None
-
-        async def stop(self) -> None:
-            self._alive = False
-            events_reader.append("stop")
-
-    import time
-    monkeypatch.setattr("mega_home.core.face_watch.FaceStreamReader", FakeReader)
-    monkeypatch.setattr(face, "recognize_jpeg", lambda *_a, **_kw: {"faces": [], "boxOnly": [], "keepBoxes": [], "spent": 0.01})
+    monkeypatch.setattr(face, "recognize_jpeg", fake_rec)
 
     sec = video_spec.video_section({
         "video": {
@@ -562,23 +548,24 @@ def test_автономные_лица_читают_основной_поток_
                     "main": {"name": "cam_main", "source": "rtsp://10.0.0.2/main"},
                     "sub": {"name": "cam_sub", "source": "rtsp://10.0.0.2/sub"},
                 },
-                "detect": {"stream": "sub", "face": {"stream": "main", "sourceMaxW": 1920, "tailSec": 0.2, "idleStepSec": 0.2}},
+                "detect": {"stream": "sub", "face": {"detectMaxW": 640, "tailSec": 0.5, "burstSec": 0.2, "burstStepSec": 0.1, "stepSec": 0.2, "idleStepSec": 0.2}},
             }],
         },
     })
     assert sec is not None
     rec_ns = SimpleNamespace(env=FakeHost(tmp_path), face_sem=asyncio.Semaphore(1), faces=(), sightings=face.FaceSightings(), publish=lambda *_a, **_kw: None)
     pipe = video_pipeline.CameraPipeline(rec_ns, sec.cameras[0], tmp_path)
-    assert pipe.faces.uses_own_stream()
+    pipe.frame.put(fake_jpg)
 
     async def scenario() -> None:
         pipe.live_detect(watch=True)
         assert pipe.faces.task is not None
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.15)
+        assert seen == [(fake_jpg, 640)]
+        assert pipe.live_detect()["faceBoxes"] == [[0.2, 0.3, 0.1, 0.15]]
         pipe._live_until = 0.0
         pipe.faces._live_until = 0.0
-        await asyncio.wait_for(pipe.faces.task, timeout=2.0)
+        await asyncio.wait_for(pipe.faces.task, timeout=3.0)
 
     asyncio.run(scenario())
-    assert events_reader == ["init:onvif-onlyface:cam_main:1920", "start", "stop"]
     assert pipe.faces.task is None

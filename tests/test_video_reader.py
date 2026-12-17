@@ -178,7 +178,7 @@ def test_лица_без_людей_читают_свежий_кадр_без_у
     assert "fps=2,scale=640" in graph and "[pv_in]fps=0.5," in graph
 
 
-def test_один_mjpeg_кодировщик_с_liveStepSec_и_экономия_кадра_при_отдельном_потоке_лиц() -> None:
+def test_один_mjpeg_кодировщик_с_liveStepSec_и_лица_на_втором_потоке() -> None:
     # 1) person с liveStepSec=0.5 при fps=5 даёт ratio=2 (2.5 кадр/с) -> share_latest=True даже с лицами.
     cam_both = _camera({"main": MAIN, "sub": SUB}, RECORD, {"stream": "sub", "person": {"every": 1, "liveStepSec": 0.5}, "face": {}})
     _, spec_both = reader_plan(cam_both, CACHE, record_on=True, preview_root=PREVIEW_ROOT)
@@ -186,10 +186,10 @@ def test_один_mjpeg_кодировщик_с_liveStepSec_и_экономия_
     argv_both = reader_command("ffmpeg", "", spec_both, PreviewTune(), ReaderFds(5, 9))
     assert "pipe:9" not in argv_both and "pipe:5" in argv_both
 
-    # 2) Автономные лица с stream='main' оставляют субпотоку редкий последний кадр 0.5 fps.
-    cam_face = _camera({"main": MAIN, "sub": SUB}, RECORD, {"stream": "sub", "face": {"stream": "main"}})
+    # 2) Автономные лица без детекции людей получают до 2 кадр/с второго потока без запуска второго декодера.
+    cam_face = _camera({"main": MAIN, "sub": SUB}, RECORD, {"stream": "sub", "face": {"detectMaxW": 640}})
     _, spec_face = reader_plan(cam_face, CACHE, record_on=True)
-    assert spec_face.person_width is None and spec_face.latest_fps == 0.5
+    assert spec_face.person_width is None and spec_face.latest_fps == 2.0
 
 
 def test_номера_кадров_ffmpeg_совпадают_при_разных_частотах(tmp_path: Path) -> None:

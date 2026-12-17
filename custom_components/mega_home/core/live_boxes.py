@@ -1,17 +1,9 @@
-"""Удержание живых рамок детекции (`BoxTracker`) и временный читатель потока высокого разрешения для лиц."""
+"""Удержание живых рамок детекции (`BoxTracker`) и привязка подписей лиц."""
 
 from __future__ import annotations
 
-import asyncio
 import math
 from typing import Any
-
-from . import host_load
-from .const import LOGGER
-from .go2rtc_embed import RTSP_PORT
-from .host import Host
-from .latest_frame import LatestFrame, pump
-from .recorder_spec import cached_which
 
 
 def box_iou(a: list[float], b: list[float]) -> float:
@@ -115,96 +107,3 @@ def keep_named_boxes(
             used.add(best_idx)
             out[pid] = free[best_idx]
     return out
-
-
-class FaceStreamReader:
-    """Временный читатель потока высокого разрешения для лиц на локальном go2rtc."""
-
-    def __init__(
-        self,
-        env: Host,
-        camera_id: str,
-        stream_name: str,
-        stream_input: tuple[str, ...] = (),
-        fps: float = 2.0,
-        max_w: int = 1920,
-    ) -> None:
-        self.env = env
-        self.camera_id = camera_id
-        self.stream_name = stream_name
-        self.stream_input = stream_input
-        self.fps = min(max(float(fps), 0.5), 3.0)
-        self.max_w = max(int(max_w), 320)
-        self.frame = LatestFrame()
-        self._proc: asyncio.subprocess.Process | None = None
-        self._pump: asyncio.Task[None] | None = None
-        self._stderr: asyncio.Task[None] | None = None
-        self._load_key = f"face:{camera_id}"
-
-    async def start(self) -> None:
-        if self._proc is not None and self._proc.returncode is None:
-            return
-        await self.stop()
-        binary = await cached_which(self.env, "ffmpeg")
-        if not binary:
-            return
-        nice = await cached_which(self.env, "nice")
-        vf = f"fps={self.fps:g},scale='min({self.max_w},iw)':-2:flags=fast_bilinear"
-        argv = [
-            *([nice, "-n", "10"] if nice else []),
-            binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-rtsp_transport", "tcp",
-            "-threads", "1", "-skip_loop_filter", "all", "-skip_frame", "noref", "-flags2", "+fast",
-            *self.stream_input, "-i", f"rtsp://127.0.0.1:{RTSP_PORT}/{self.stream_name}",
-            "-an", "-vf", vf, "-threads:v", "1", "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "4", "pipe:1",
-        ]
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-        except OSError as err:
-            LOGGER.debug("Читатель лиц %s не запустился: %s", self.camera_id, err)
-            return
-        self._proc = proc
-        host_load.track(self._load_key, proc.pid)
-        assert proc.stdout is not None
-        self._pump = asyncio.ensure_future(pump(proc.stdout, self.frame, lambda: None))
-        if proc.stderr is not None:
-            self._stderr = asyncio.ensure_future(self._drain(proc.stderr))
-
-    async def _drain(self, stderr: asyncio.StreamReader) -> None:
-        try:
-            while await stderr.read(4096):
-                pass
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001
-            pass
-
-    def alive(self) -> bool:
-        return self._proc is not None and self._proc.returncode is None
-
-    def jpeg(self) -> tuple[bytes, float] | None:
-        if self._proc is not None and self._proc.returncode is not None:
-            return None
-        return self.frame.jpeg()
-
-    async def stop(self) -> None:
-        for task in (self._pump, self._stderr):
-            if task is not None:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-        self._pump = None
-        self._stderr = None
-        proc, self._proc = self._proc, None
-        if proc is not None:
-            pid = proc.pid
-            if proc.returncode is None:
-                proc.kill()
-                try:
-                    await asyncio.wait_for(proc.wait(), 3)
-                except asyncio.TimeoutError:
-                    pass
-            host_load.untrack(self._load_key, pid)

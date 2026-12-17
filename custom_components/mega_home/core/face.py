@@ -40,7 +40,6 @@ _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "min_box_px": ("minBoxPx", 0, 0, 256, True),
     "min_sighting_px": ("minSightingPx", MIN_SIGHTING_PX, 16, 512, True),
     "detect_max_w": ("detectMaxW", 320, 160, 1280, True),
-    "source_max_w": ("sourceMaxW", 1920, 320, 3840, True),
     "max_faces": ("maxFaces", MAX_FACES_PER_FRAME, 1, 16, True),
     "crop_size": ("cropSize", 160, 64, 320, True),
     "tail_s": ("tailSec", 2.0, 0.5, 30.0, False),
