@@ -179,7 +179,14 @@ class BundleStore:
                 if written > MAX_TOTAL_BYTES:
                     raise ValueError(f"bundle exceeds {MAX_TOTAL_BYTES} bytes")
 
-            await asyncio.gather(*(fetch_one(item) for item in files))
+            tasks = [asyncio.create_task(fetch_one(item)) for item in files]
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
         except (ManagerError, OSError, ValueError) as err:
             # ⚠ Half a bundle is a white screen for the resident, so a failed
             # download never becomes the active version: the staging directory
@@ -211,16 +218,16 @@ class BundleStore:
         if not isinstance(path, str) or not isinstance(digest, str):
             raise ValueError("manifest entry without a path or a hash")
         target = _resolve_inside(staging, path)
-        for source in sources:
-            reused = await self._env.run(_reuse, source, path, digest, target)
-            if reused is not None:
-                return reused
         async with sem:
+            for source in sources:
+                reused = await self._env.run(_reuse, source, path, digest, target)
+                if reused is not None:
+                    return reused
             payload = await self._fetch_retry(path)
-        if hashlib.new(_DIGEST_ALGO, payload).hexdigest() != digest:
-            raise ValueError(f"checksum mismatch for {path}")
-        await self._env.run(_write, target, payload)
-        return len(payload)
+            if hashlib.new(_DIGEST_ALGO, payload).hexdigest() != digest:
+                raise ValueError(f"checksum mismatch for {path}")
+            await self._env.run(_write, target, payload)
+            return len(payload)
 
     async def _fetch_retry(self, path: str) -> bytes:
         for attempt in range(FILE_RETRIES + 1):

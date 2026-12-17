@@ -153,7 +153,11 @@ async def _self_update(
             # прежний код продолжает работать, перезапуска нет.
             await hass.async_add_executor_job(shutil.rmtree, staging, True)
             raise OpError(f"Обновление не скачано: {err}", HTTPStatus.BAD_GATEWAY) from err
-        await hass.async_add_executor_job(_swap, staging, package_dir, work / "prev")
+        try:
+            await hass.async_add_executor_job(_swap, staging, package_dir, work / "prev")
+        except OSError as err:
+            await hass.async_add_executor_job(shutil.rmtree, staging, True)
+            raise OpError(f"Не удалось заменить каталог интеграции: {err}", HTTPStatus.INTERNAL_SERVER_ERROR) from err
         on_disk = target
 
     restarting = installing or bool(on_disk and on_disk != INTEGRATION_VERSION)
@@ -207,22 +211,30 @@ async def _download(
 
     async def fetch_one(path: str, digest: str, dest: Path) -> None:
         nonlocal written
-        # Неизменившиеся файлы (включая веса нейросетей >4 МБ) копируем с диска без сети.
-        if current_dir is not None:
-            reused = await hass.async_add_executor_job(_reuse, current_dir, path, digest, dest)
-            if reused is not None:
-                written += reused
-                if written > MAX_TOTAL_BYTES:
-                    raise ValueError(f"пакет превышает {MAX_TOTAL_BYTES} байт")
-                return
         async with sem:
+            # Неизменившиеся файлы (включая веса нейросетей >4 МБ) копируем с диска без сети;
+            # семафор держит оба шага, чтобы не забивать общий пул потоков HA сотней задач сразу.
+            if current_dir is not None:
+                reused = await hass.async_add_executor_job(_reuse, current_dir, path, digest, dest)
+                if reused is not None:
+                    written += reused
+                    if written > MAX_TOTAL_BYTES:
+                        raise ValueError(f"пакет превышает {MAX_TOTAL_BYTES} байт")
+                    return
             payload = await _fetch_with_retry(client, path, digest)
-        written += len(payload)
-        if written > MAX_TOTAL_BYTES:
-            raise ValueError(f"пакет превышает {MAX_TOTAL_BYTES} байт")
-        await hass.async_add_executor_job(_write, dest, payload)
+            written += len(payload)
+            if written > MAX_TOTAL_BYTES:
+                raise ValueError(f"пакет превышает {MAX_TOTAL_BYTES} байт")
+            await hass.async_add_executor_job(_write, dest, payload)
 
-    await asyncio.gather(*(fetch_one(path, digest, dest) for path, digest, dest in entries))
+    tasks = [asyncio.create_task(fetch_one(path, digest, dest)) for path, digest, dest in entries]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
     staged = await hass.async_add_executor_job(_manifest_version, staging)
     if staged != target:
         raise ValueError(f"скачан manifest.json версии «{staged}», объявлена {target}")

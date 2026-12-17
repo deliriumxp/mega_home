@@ -293,3 +293,26 @@ def test_разовый_сбой_скачивания_файла_бандла_п
     bundle = store(tmp_path, FlakyClient({"index.html": b"<html>", "main-A.js": b"one"}))
     assert asyncio.run(bundle.async_sync()) is True
     assert (bundle.active_dir / "main-A.js").read_bytes() == b"one"
+
+
+def test_ошибка_файла_бандла_отменяет_соседние_загрузки_и_чистит_черновик(tmp_path: Path) -> None:
+    cancelled = False
+
+    class SlowSiblingClient(FakeClient):
+        async def async_app_file(self, path: str) -> bytes:
+            nonlocal cancelled
+            if path == "slow.js":
+                try:
+                    await asyncio.sleep(5)
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+            return await super().async_app_file(path)
+
+    client = SlowSiblingClient({"index.html": b"<html>", "bad.js": b"bad", "slow.js": b"slow"})
+    client.corrupt = "bad.js"
+    bundle = store(tmp_path, client)
+    assert asyncio.run(bundle.async_sync()) is False
+    assert cancelled is True
+    root = tmp_path / ".storage" / "mega_home_www"
+    assert not list(root.glob(".partial-*"))

@@ -447,3 +447,25 @@ def test_разовый_обрыв_скачивания_файла_повтор�
 
     answer = _run(_Hass(), FlakyClient("0.5.0", _new("0.5.0")), package, "0.5.0")
     assert answer["installing"] is True and (package / "core" / "new.py").read_text() == "new"
+
+
+def test_ошибка_одного_файла_отменяет_параллельные_загрузки_и_не_оставляет_черновик(tmp_path: Path) -> None:
+    package = _package(tmp_path, "0.4.9")
+    cancelled = False
+
+    class SlowSiblingClient(_Client):
+        async def async_integration_file(self, path: str) -> bytes:
+            nonlocal cancelled
+            if path == "core/slow.py":
+                try:
+                    await asyncio.sleep(5)
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+            return await super().async_integration_file(path)
+
+    files = {**_new("0.5.0"), "core/slow.py": b"slow = 1"}
+    with pytest.raises(OpError, match="контрольная сумма"):
+        _run(_Hass(), SlowSiblingClient("0.5.0", files, broken="core/new.py"), package, "0.5.0")
+    assert cancelled is True
+    assert not (package.parent.parent / ".mega_home_update" / "new").exists()
