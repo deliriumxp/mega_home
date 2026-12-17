@@ -10,12 +10,14 @@
 #include <immintrin.h>
 #endif
 
+typedef uint64_t u64_ua __attribute__((aligned(1), __may_alias__));
+
 __attribute__((visibility("hidden")))
 void *memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
     while (n >= 8) {
-        *(uint64_t *)d = *(const uint64_t *)s;
+        *(u64_ua *)d = *(const u64_ua *)s;
         d += 8;
         s += 8;
         n -= 8;
@@ -30,7 +32,7 @@ void *memset(void *dst, int c, size_t n) {
     uint8_t v = (uint8_t)c;
     uint64_t v8 = (uint64_t)v * 0x0101010101010101ULL;
     while (n >= 8) {
-        *(uint64_t *)d = v8;
+        *(u64_ua *)d = v8;
         d += 8;
         n -= 8;
     }
@@ -71,6 +73,11 @@ enum {
     ACT_SIGMOID = 3,
     ACT_PRELU = 4,
 };
+
+static inline float prelu_slope(const float *act_w, int32_t prelu_size, int32_t c) {
+    if (!act_w || prelu_size <= 0) return 0.0f;
+    return prelu_size > 1 ? (c < prelu_size ? act_w[c] : act_w[0]) : act_w[0];
+}
 
 static inline float apply_act_scalar(float v, int32_t act, float pw) {
     if (act == ACT_RELU) return v > 0.0f ? v : 0.0f;
@@ -249,7 +256,12 @@ typedef void (*sgemm32_fn)(
     float beta, float *C, int ldc);
 
 __attribute__((noinline))
-static void sgemm_fallback(int64_t M, int64_t N, int64_t K, const float *A, int64_t lda, const float *B, int64_t ldb, float *C, int64_t ldc) {
+static void sgemm_fallback(
+    int64_t M, int64_t N, int64_t K,
+    const float * restrict A, int64_t lda,
+    const float * restrict B, int64_t ldb,
+    float * restrict C, int64_t ldc
+) {
     if (N == 1) {
         for (int64_t m = 0; m < M; m++) {
             const float *ar = A + m * lda;
@@ -290,7 +302,7 @@ static void apply_bias_act_avx2(const float *src, float *dst, const float *bias,
         const float *s = src + (size_t)c * HW;
         float *d = dst + (size_t)c * HW;
         float b = bias ? bias[c] : 0.0f;
-        float pw = act_w ? (prelu_size > 1 ? act_w[c] : act_w[0]) : 0.0f;
+        float pw = prelu_slope(act_w, prelu_size, c);
         __m256 vb = _mm256_set1_ps(b);
         __m256 vpw = _mm256_set1_ps(pw);
         int32_t i = 0;
@@ -331,7 +343,7 @@ static void apply_bias_act_range(const float *src, float *dst, const float *bias
         const float *s = src + (size_t)c * HW;
         float *d = dst + (size_t)c * HW;
         float b = bias ? bias[c] : 0.0f;
-        float pw = act_w ? (prelu_size > 1 ? act_w[c] : act_w[0]) : 0.0f;
+        float pw = prelu_slope(act_w, prelu_size, c);
         int32_t i = 0;
 #ifdef __ARM_NEON
         float32x4_t vb = vdupq_n_f32(b), vpw = vdupq_n_f32(pw);
@@ -443,7 +455,7 @@ static void dw3x3_s1p1_avx2(const float * restrict inp, const float * restrict w
         const float *wc = w + (size_t)c * 9;
         float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3], w4 = wc[4], w5 = wc[5], w6 = wc[6], w7 = wc[7], w8 = wc[8];
         float b = bias ? bias[c] : 0.0f;
-        float pw = act_w ? (prelu_size > 1 ? act_w[c] : act_w[0]) : 0.0f;
+        float pw = prelu_slope(act_w, prelu_size, c);
         __m256 vw0 = _mm256_set1_ps(w0), vw1 = _mm256_set1_ps(w1), vw2 = _mm256_set1_ps(w2);
         __m256 vw3 = _mm256_set1_ps(w3), vw4 = _mm256_set1_ps(w4), vw5 = _mm256_set1_ps(w5);
         __m256 vw6 = _mm256_set1_ps(w6), vw7 = _mm256_set1_ps(w7), vw8 = _mm256_set1_ps(w8);
@@ -513,7 +525,7 @@ static void dw3x3_s1p1_fused(const float * restrict inp, const float * restrict 
         const float *wc = w + (size_t)c * 9;
         float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3], w4 = wc[4], w5 = wc[5], w6 = wc[6], w7 = wc[7], w8 = wc[8];
         float b = bias ? bias[c] : 0.0f;
-        float pw = act_w ? (prelu_size > 1 ? act_w[c] : act_w[0]) : 0.0f;
+        float pw = prelu_slope(act_w, prelu_size, c);
 #ifdef __ARM_NEON
         float32x4_t vw0 = vdupq_n_f32(w0), vw1 = vdupq_n_f32(w1), vw2 = vdupq_n_f32(w2);
         float32x4_t vw3 = vdupq_n_f32(w3), vw4 = vdupq_n_f32(w4), vw5 = vdupq_n_f32(w5);
@@ -596,7 +608,7 @@ static void dw3x3_s2p1_avx2(const float * restrict inp, const float * restrict w
         const float *wc = w + (size_t)c * 9;
         float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3], w4 = wc[4], w5 = wc[5], w6 = wc[6], w7 = wc[7], w8 = wc[8];
         float b = bias ? bias[c] : 0.0f;
-        float pw = act_w ? (prelu_size > 1 ? act_w[c] : act_w[0]) : 0.0f;
+        float pw = prelu_slope(act_w, prelu_size, c);
         __m256 vw0 = _mm256_set1_ps(w0), vw1 = _mm256_set1_ps(w1), vw2 = _mm256_set1_ps(w2);
         __m256 vw3 = _mm256_set1_ps(w3), vw4 = _mm256_set1_ps(w4), vw5 = _mm256_set1_ps(w5);
         __m256 vw6 = _mm256_set1_ps(w6), vw7 = _mm256_set1_ps(w7), vw8 = _mm256_set1_ps(w8);
@@ -669,7 +681,7 @@ static void dw3x3_s2p1_fused(const float * restrict inp, const float * restrict 
         const float *wc = w + (size_t)c * 9;
         float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3], w4 = wc[4], w5 = wc[5], w6 = wc[6], w7 = wc[7], w8 = wc[8];
         float b = bias ? bias[c] : 0.0f;
-        float pw = act_w ? (prelu_size > 1 ? act_w[c] : act_w[0]) : 0.0f;
+        float pw = prelu_slope(act_w, prelu_size, c);
 #ifdef __ARM_NEON
         float32x4_t vw0 = vdupq_n_f32(w0), vw1 = vdupq_n_f32(w1), vw2 = vdupq_n_f32(w2);
         float32x4_t vw3 = vdupq_n_f32(w3), vw4 = vdupq_n_f32(w4), vw5 = vdupq_n_f32(w5);
@@ -756,7 +768,7 @@ static void dw_gen_fused(const float * restrict inp, const float * restrict w, c
         float *oc = out + (size_t)c * OHW;
         const float *wc = w + (size_t)c * kh * kw;
         float b = bias ? bias[c] : 0.0f;
-        float pw = act_w ? (prelu_size > 1 ? act_w[c] : act_w[0]) : 0.0f;
+        float pw = prelu_slope(act_w, prelu_size, c);
         for (int32_t oy = 0; oy < oh; oy++) {
             for (int32_t ox = 0; ox < ow; ox++) {
                 float sum = b;
@@ -785,7 +797,7 @@ static void conv3x3_grp_s1p1_avx2(const float * restrict inp, const float * rest
             int32_t out_c = gi * cout_g + oc;
             float *dst_c = out + (size_t)out_c * HW;
             float b = bias ? bias[out_c] : 0.0f;
-            float pw = act_w ? (prelu_size > 1 ? act_w[out_c] : act_w[0]) : 0.0f;
+            float pw = prelu_slope(act_w, prelu_size, out_c);
             const float *wg = w + ((size_t)out_c * cin_g) * 9;
             for (int32_t i = 0; i < HW; i++) dst_c[i] = b;
             for (int32_t ic = 0; ic < cin_g; ic++) {
@@ -867,7 +879,7 @@ static void conv3x3_grp_s1p1_fused(const float * restrict inp, const float * res
             int32_t out_c = gi * cout_g + oc;
             float *dst_c = out + (size_t)out_c * HW;
             float b = bias ? bias[out_c] : 0.0f;
-            float pw = act_w ? (prelu_size > 1 ? act_w[out_c] : act_w[0]) : 0.0f;
+            float pw = prelu_slope(act_w, prelu_size, out_c);
             const float *wg = w + ((size_t)out_c * cin_g) * 9;
             for (int32_t i = 0; i < HW; i++) dst_c[i] = b;
             for (int32_t ic = 0; ic < cin_g; ic++) {
@@ -1072,7 +1084,7 @@ static void op_add_avx2(const float *a, const float *b, float *dst, const float 
     for (int32_t c = 0; c < C; c++) {
         const float *pa = a + (size_t)c * HW, *pb = b + (size_t)c * HW;
         float *pd = dst + (size_t)c * HW;
-        float pw = act_w ? (prelu_size > 1 ? act_w[c] : act_w[0]) : 0.0f;
+        float pw = prelu_slope(act_w, prelu_size, c);
         __m256 vpw = _mm256_set1_ps(pw);
         int32_t i = 0;
         for (; i + 8 <= HW; i += 8) {
@@ -1101,7 +1113,7 @@ static void op_add(const float *a, const float *b, float *dst, const float *act_
     for (int32_t c = 0; c < C; c++) {
         const float *pa = a + (size_t)c * HW, *pb = b + (size_t)c * HW;
         float *pd = dst + (size_t)c * HW;
-        float pw = act_w ? (prelu_size > 1 ? act_w[c] : act_w[0]) : 0.0f;
+        float pw = prelu_slope(act_w, prelu_size, c);
         int32_t i = 0;
 #ifdef __ARM_NEON
         float32x4_t vpw = vdupq_n_f32(pw);
@@ -1142,9 +1154,13 @@ int64_t megann_run_graph(
     int64_t *out_offsets,
     int32_t *out_shapes
 ) {
-    if (n_slots > MAX_SLOTS) return -1;
+    if (!ops || !out_tids || !out_slots || !x || !out_offsets || !out_shapes) return -1;
+    if (c0 <= 0 || h0 <= 0 || w0 <= 0 || n_ops <= 0 || n_ops >= MAX_TENSORS || n_outs <= 0 || n_slots <= 0 || n_slots > MAX_SLOTS) return -1;
     if (cpu_flags < 0) cpu_flags = megann_cpu_features();
     TensorShape tshape[MAX_TENSORS];
+    uint8_t defined[MAX_TENSORS];
+    memset(defined, 0, sizeof(defined));
+    defined[0] = 1;
     int64_t slot_floats[MAX_SLOTS];
     for (int32_t s = 0; s < n_slots; s++) slot_floats[s] = 0;
     tshape[0].c = c0;
@@ -1155,10 +1171,20 @@ int64_t megann_run_graph(
     for (int32_t i = 0; i < n_ops; i++) {
         const MegaOp *op = &ops[i];
         int32_t ot = op->out_tid;
-        if (ot >= MAX_TENSORS) return -2;
+        if (ot <= 0 || ot >= MAX_TENSORS || op->out_slot < 0 || op->out_slot >= n_slots) return -2;
+        if (op->n_in < 1 || op->n_in > 4) return -2;
+        for (int32_t k = 0; k < op->n_in; k++) {
+            int32_t it = op->in_tid[k];
+            if (it < 0 || it >= MAX_TENSORS || !defined[it]) return -2;
+        }
+        if (op->act == ACT_PRELU && (!op->act_w || op->prelu_size <= 0)) return -3;
         TensorShape in0 = tshape[op->in_tid[0]], out = in0;
         if (op->op == OP_CONV) {
             int32_t sh = in0.h + op->pt + op->pb, sw = in0.w + op->pl + op->pr;
+            if (!op->w || (op->has_bias && !op->b) || op->kh <= 0 || op->kw <= 0 || op->stride <= 0) return -3;
+            if (op->pt < 0 || op->pl < 0 || op->pb < 0 || op->pr < 0 || op->groups <= 0 || op->cout <= 0) return -3;
+            if ((op->cout % op->groups) != 0 || op->cin_g <= 0 || in0.c != op->groups * op->cin_g) return -3;
+            if (sh < op->kh || sw < op->kw) return -3;
             int32_t oh = (sh - op->kh) / op->stride + 1, ow = (sw - op->kw) / op->stride + 1;
             out.c = op->cout;
             out.h = oh;
@@ -1171,11 +1197,14 @@ int64_t megann_run_graph(
                 if (need > scratch_floats) scratch_floats = need;
             }
         } else if (op->op == OP_FOCUS) {
+            if (in0.h < 2 || in0.w < 2 || (in0.h & 1) || (in0.w & 1)) return -3;
             out.c = in0.c * 4;
             out.h = in0.h / 2;
             out.w = in0.w / 2;
         } else if (op->op == OP_MAXPOOL) {
             int32_t sh = in0.h + op->pt + op->pb, sw = in0.w + op->pl + op->pr;
+            if (op->kh <= 0 || op->stride <= 0 || op->pt < 0 || op->pl < 0 || op->pb < 0 || op->pr < 0) return -3;
+            if (sh < op->kh || sw < op->kh) return -3;
             out.c = in0.c;
             out.h = (sh - op->kh) / op->stride + 1;
             out.w = (sw - op->kw) / op->stride + 1;
@@ -1187,9 +1216,17 @@ int64_t megann_run_graph(
             out.c = in0.c;
             out.h = in0.h * 2;
             out.w = in0.w * 2;
+        } else if (op->op == OP_ADD) {
+            if (op->n_in != 2) return -3;
+            TensorShape in1 = tshape[op->in_tid[1]];
+            if (in1.c != in0.c || in1.h != in0.h || in1.w != in0.w) return -3;
         } else if (op->op == OP_CONCAT) {
             int32_t sum_c = 0;
-            for (int32_t k = 0; k < op->n_in; k++) sum_c += tshape[op->in_tid[k]].c;
+            for (int32_t k = 0; k < op->n_in; k++) {
+                TensorShape sk = tshape[op->in_tid[k]];
+                if (sk.h != in0.h || sk.w != in0.w) return -3;
+                sum_c += sk.c;
+            }
             out.c = sum_c;
             out.h = in0.h;
             out.w = in0.w;
@@ -1198,13 +1235,23 @@ int64_t megann_run_graph(
             out.h = 1;
             out.w = 1;
         } else if (op->op == OP_FC) {
+            if (!op->w || (op->has_bias && !op->b) || op->cout <= 0 || (int64_t)in0.c * in0.h * in0.w != op->cin_g) return -3;
             out.c = op->cout;
             out.h = 1;
             out.w = 1;
+        } else if (op->op != OP_ACT) {
+            return -3;
         }
+        if (out.c <= 0 || out.h <= 0 || out.w <= 0) return -3;
+        defined[ot] = 1;
         tshape[ot] = out;
         int64_t sz = (int64_t)out.c * out.h * out.w;
-        if (op->out_slot >= 0 && sz > slot_floats[op->out_slot]) slot_floats[op->out_slot] = sz;
+        if (sz > slot_floats[op->out_slot]) slot_floats[op->out_slot] = sz;
+    }
+
+    for (int32_t k = 0; k < n_outs; k++) {
+        int32_t tid = out_tids[k];
+        if (tid <= 0 || tid >= MAX_TENSORS || !defined[tid] || out_slots[k] < 0 || out_slots[k] >= n_slots) return -4;
     }
 
     int64_t slot_off[MAX_SLOTS];
@@ -1316,31 +1363,35 @@ void megann_prepare_letterbox_bgr(
     int32_t h_px,
     int32_t mw,
     int32_t mh,
+    int32_t nw,
+    int32_t nh,
     float pad_val,
     int32_t * restrict scratch_i,
     float * restrict scratch_f,
     float * restrict out_bgr
 ) {
-    float sw = (float)mw / (float)(w_px > 0 ? w_px : 1);
-    float sh = (float)mh / (float)(h_px > 0 ? h_px : 1);
-    float scale = sw < sh ? sw : sh;
-    int32_t nw = (int32_t)(w_px * scale + 0.5f), nh = (int32_t)(h_px * scale + 0.5f);
+    if (mw <= 0 || mh <= 0 || !out_bgr) return;
+    int32_t plane = mw * mh;
+    if (!rgb || w_px <= 0 || h_px <= 0) {
+        for (int32_t i = 0; i < 3 * plane; i++) out_bgr[i] = pad_val;
+        return;
+    }
     if (nw < 1) nw = 1;
     if (nw > mw) nw = mw;
     if (nh < 1) nh = 1;
     if (nh > mh) nh = mh;
-    int32_t pad_x = (mw - nw) / 2, pad_y = (mh - nh) / 2, plane = mw * mh;
+    int32_t pad_x = (mw - nw) / 2, pad_y = (mh - nh) / 2;
     float *out_b = out_bgr, *out_g = out_bgr + plane, *out_r = out_bgr + 2 * plane;
     if (nw != mw || nh != mh) for (int32_t i = 0; i < 3 * plane; i++) out_bgr[i] = pad_val;
 
     int32_t *x0_arr = scratch_i, *x1_arr = scratch_i + nw;
     float *fx_arr = scratch_f, *omx_arr = scratch_f + nw;
     for (int32_t ox = 0; ox < nw; ox++) {
-        float sx = ((float)ox + 0.5f) * (float)w_px / (float)nw - 0.5f;
-        if (sx < 0.0f) sx = 0.0f;
-        if (sx > (float)(w_px - 1)) sx = (float)(w_px - 1);
+        double sx = ((double)ox + 0.5) * (double)w_px / (double)nw - 0.5;
+        if (sx < 0.0) sx = 0.0;
+        if (sx > (double)(w_px - 1)) sx = (double)(w_px - 1);
         int32_t x0 = (int32_t)sx, x1 = x0 + 1 < w_px ? x0 + 1 : x0;
-        float fx = sx - (float)x0;
+        float fx = (float)(sx - (double)x0);
         x0_arr[ox] = x0 * 3;
         x1_arr[ox] = x1 * 3;
         fx_arr[ox] = fx;
@@ -1349,11 +1400,11 @@ void megann_prepare_letterbox_bgr(
 
     int32_t stride = w_px * 3;
     for (int32_t oy = 0; oy < nh; oy++) {
-        float sy = ((float)oy + 0.5f) * (float)h_px / (float)nh - 0.5f;
-        if (sy < 0.0f) sy = 0.0f;
-        if (sy > (float)(h_px - 1)) sy = (float)(h_px - 1);
+        double sy = ((double)oy + 0.5) * (double)h_px / (double)nh - 0.5;
+        if (sy < 0.0) sy = 0.0;
+        if (sy > (double)(h_px - 1)) sy = (double)(h_px - 1);
         int32_t y0 = (int32_t)sy, y1 = y0 + 1 < h_px ? y0 + 1 : y0;
-        float fy = sy - (float)y0, omy = 1.0f - fy;
+        float fy = (float)(sy - (double)y0), omy = 1.0f - fy;
         const uint8_t *row0 = rgb + (size_t)y0 * stride, *row1 = rgb + (size_t)y1 * stride;
         int32_t dst_row = (oy + pad_y) * mw + pad_x;
         float *db = out_b + dst_row, *dg = out_g + dst_row, *dr = out_r + dst_row;
@@ -1480,7 +1531,7 @@ float megann_motion_detect(
 ) {
     if (st->has_prev_raw) {
         int32_t same = 1;
-        const uint64_t *a = (const uint64_t *)raw, *b = (const uint64_t *)st->prev_raw;
+        const u64_ua *a = (const u64_ua *)raw, *b = (const u64_ua *)st->prev_raw;
         for (int32_t i = 0; i < M_N / 8; i++) if (a[i] != b[i]) { same = 0; break; }
         if (same) return -1.0f;
     }
@@ -1659,11 +1710,19 @@ float megann_motion_detect(
                 int32_t best = t;
                 for (int32_t j = t + 1; j < ncomp; j++) if (counts[j] > counts[best]) best = j;
                 if (best != t) {
-                    int32_t tmp = counts[t]; counts[t] = counts[best]; counts[best] = tmp;
-                    tmp = bx0[t]; bx0[t] = bx0[best]; bx0[best] = tmp;
-                    tmp = by0[t]; by0[t] = by0[best]; by0[best] = tmp;
-                    tmp = bx1[t]; bx1[t] = bx1[best]; bx1[best] = tmp;
-                    tmp = by1[t]; by1[t] = by1[best]; by1[best] = tmp;
+                    int32_t c_b = counts[best], x0_b = bx0[best], y0_b = by0[best], x1_b = bx1[best], y1_b = by1[best];
+                    for (int32_t k = best; k > t; k--) {
+                        counts[k] = counts[k - 1];
+                        bx0[k] = bx0[k - 1];
+                        by0[k] = by0[k - 1];
+                        bx1[k] = bx1[k - 1];
+                        by1[k] = by1[k - 1];
+                    }
+                    counts[t] = c_b;
+                    bx0[t] = x0_b;
+                    by0[t] = y0_b;
+                    bx1[t] = x1_b;
+                    by1[t] = y1_b;
                 }
                 out_boxes[t * 4 + 0] = bx0[t];
                 out_boxes[t * 4 + 1] = by0[t];

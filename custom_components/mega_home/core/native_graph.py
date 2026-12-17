@@ -11,8 +11,9 @@ _OP_CODES = {
     "conv": 1, "focus": 2, "maxpool": 3, "upsample2": 4,
     "add": 5, "concat": 6, "flatten": 7, "fc": 8, "act": 9,
 }
-_ACT_CODES = {"none": 0, "relu": 1, "silu": 2, "sigmoid": 3, "prelu": 4}
+_GRAPH_OPS = ("conv", "focus", "maxpool", "upsample2", "add", "concat", "flatten", "fc")
 _STANDALONE_ACTS = ("relu", "silu", "sigmoid", "prelu")
+_ACT_CODES = {"none": 0, "relu": 1, "silu": 2, "sigmoid": 3, "prelu": 4}
 
 
 class MegaOp(ctypes.Structure):
@@ -54,6 +55,27 @@ def _fuse_ops(orig_ops: list[dict[str, Any]], outputs: set[int]) -> list[dict[st
     return fused
 
 
+def _remap_tids(fused: list[dict[str, Any]], out_list: list[int]) -> list[int] | None:
+    tid_map: dict[int, int] = {0: 0}
+    for sidx, item in enumerate(fused):
+        op_name = item["op"]
+        if op_name not in _GRAPH_OPS and op_name not in _STANDALONE_ACTS:
+            return None
+        in_tids = item.get("in") or ()
+        if not in_tids or len(in_tids) > 4 or (op_name == "add" and len(in_tids) != 2):
+            return None
+        orig_out = item["out"]
+        if any(t not in tid_map for t in in_tids) or orig_out == 0 or orig_out in tid_map:
+            return None
+        new_out = sidx + 1
+        tid_map[orig_out] = new_out
+        item["in"] = [tid_map[t] for t in in_tids]
+        item["out"] = new_out
+    if any(t == 0 or t not in tid_map for t in out_list):
+        return None
+    return [tid_map[t] for t in out_list]
+
+
 def _bind_vec(np: Any, raw: Any, keep_refs: list[Any]) -> tuple[int, int]:
     vec = np.ascontiguousarray(raw.reshape(-1), dtype=np.float32)
     keep_refs.append(vec)
@@ -61,16 +83,16 @@ def _bind_vec(np: Any, raw: Any, keep_refs: list[Any]) -> tuple[int, int]:
 
 
 def _pack_conv(np: Any, cop: MegaOp, item: dict[str, Any], keep_refs: list[Any]) -> None:
-    cop.stride, cop.groups = int(item["s"]), int(item["g"])
+    cop.stride = int(item["s"])
     cop.pt, cop.pl, cop.pb, cop.pr = [int(v) for v in item["p"]]
     if "w1" in item:
         w = np.ascontiguousarray(item["w1"], dtype=np.float32)
-        cop.kh = cop.kw = 1
+        cop.groups, cop.kh, cop.kw = 1, 1, 1
         cop.cout, cop.cin_g = w.shape[0], w.shape[1]
     elif "w2" in item:
         w = np.ascontiguousarray(item["w2"], dtype=np.float32)
         kh, kw = item["k"]
-        cop.kh, cop.kw = int(kh), int(kw)
+        cop.groups, cop.kh, cop.kw = 1, int(kh), int(kw)
         cop.cout, cop.cin_g = w.shape[0], w.shape[1] // (int(kh) * int(kw))
     elif "dw" in item:
         dw = item["dw"]
@@ -80,7 +102,7 @@ def _pack_conv(np: Any, cop: MegaOp, item: dict[str, Any], keep_refs: list[Any])
         else:
             kh, kw = dw.shape[1], dw.shape[2]
             w = np.ascontiguousarray(dw.reshape(dw.shape[0], 1, kh * kw), dtype=np.float32)
-        cop.kh, cop.kw = int(kh), int(kw)
+        cop.groups, cop.kh, cop.kw = int(w.shape[0]), int(kh), int(kw)
         cop.cout, cop.cin_g = w.shape[0], 1
     else:
         w = np.ascontiguousarray(item["gw"], dtype=np.float32)
@@ -121,10 +143,14 @@ def _pack_op(np: Any, cop: MegaOp, op_name: str, item: dict[str, Any], keep_refs
 
 
 def build_plan(np: Any, graph: dict[str, Any]) -> dict[str, Any] | None:
-    outputs = set(graph["outputs"])
-    fused = _fuse_ops(graph["ops"], outputs)
-    if len(fused) > 512:
+    raw_outs = list(graph.get("outputs") or ())
+    fused = _fuse_ops(graph["ops"], set(raw_outs))
+    if not fused or len(fused) >= 512 or not raw_outs:
         return None
+    out_list = _remap_tids(fused, raw_outs)
+    if out_list is None:
+        return None
+    outputs = set(out_list)
     last_use: dict[int, int] = {}
     for sidx, item in enumerate(fused):
         for tid in item["in"]:
@@ -140,13 +166,7 @@ def build_plan(np: Any, graph: dict[str, Any]) -> dict[str, Any] | None:
     c_ops = (MegaOp * len(fused))()
 
     for sidx, item in enumerate(fused):
-        op_name = item["op"]
-        if op_name not in _OP_CODES and op_name not in _ACT_CODES:
-            return None
-        in_tids = item["in"]
-        if len(in_tids) > 4:
-            return None
-        out_tid = item["out"]
+        op_name, in_tids, out_tid = item["op"], item["in"], item["out"]
         if op_name in ("flatten", "fc"):
             is_1d[out_tid] = True
         elif op_name in ("conv", "focus", "maxpool", "upsample2", "concat"):
@@ -175,7 +195,6 @@ def build_plan(np: Any, graph: dict[str, Any]) -> dict[str, Any] | None:
 
     if next_slot > 64:
         return None
-    out_list = list(graph["outputs"])
     n_outs = len(out_list)
     return {
         "c_ops": c_ops,

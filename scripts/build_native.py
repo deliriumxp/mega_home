@@ -18,6 +18,7 @@ CFLAGS = (
     "-ffast-math",
     "-ffreestanding",
     "-fno-builtin",
+    "-fno-strict-aliasing",
     "-fno-tree-loop-distribute-patterns",
     "-fno-asynchronous-unwind-tables",
     "-fno-unwind-tables",
@@ -28,6 +29,8 @@ CFLAGS = (
     "-Wl,-s",
     "-Wall",
     "-Wextra",
+    "-Wcast-align=strict",
+    "-Wshadow",
     "-Werror",
 )
 
@@ -53,9 +56,9 @@ def inspect_elf64(path: Path) -> tuple[int, list[str], list[str]]:
     needed: list[str] = []
     undef: list[str] = []
     for _, sh_type, sh_offset, sh_size, sh_link, sh_entsize in sections:
-        str_off, str_sz = sections[sh_link][2], sections[sh_link][3]
-        strtab = data[str_off : str_off + str_sz]
         if sh_type == 6:  # SHT_DYNAMIC
+            str_off, str_sz = sections[sh_link][2], sections[sh_link][3]
+            strtab = data[str_off : str_off + str_sz]
             step = sh_entsize or 16
             for pos in range(sh_offset, sh_offset + sh_size, step):
                 d_tag, d_val = struct.unpack_from("<qQ", data, pos)
@@ -65,6 +68,8 @@ def inspect_elf64(path: Path) -> tuple[int, list[str], list[str]]:
                     end = strtab.find(b"\x00", d_val)
                     needed.append(strtab[d_val : None if end < 0 else end].decode("utf-8", "replace"))
         elif sh_type == 11:  # SHT_DYNSYM
+            str_off, str_sz = sections[sh_link][2], sections[sh_link][3]
+            strtab = data[str_off : str_off + str_sz]
             step = sh_entsize or 24
             for pos in range(sh_offset, sh_offset + sh_size, step):
                 st_name, _, _, st_shndx, _, _ = struct.unpack_from("<IBBHQQ", data, pos)

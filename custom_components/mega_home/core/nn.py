@@ -167,7 +167,7 @@ def _read_graph(np: Any, path: Path) -> dict[str, Any]:
 def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
     """Прямой проход NCHW-графа на чистом numpy + BLAS SGEMM (или через нативный SIMD-движок)."""
     native_plan = graph.get("_native")
-    if native_plan is not None:
+    if native_plan is not None and getattr(x, "ndim", 0) == 3:
         from . import native_nn  # noqa: PLC0415
 
         return native_nn.run_graph(np, native_plan, x)

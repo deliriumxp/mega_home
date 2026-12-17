@@ -161,7 +161,7 @@ def _prepare_input(np: Any, src: Any, w_px: int, h_px: int, is_pil: bool, mw: in
             and src.shape[2] == 3
             and (eng := native_nn.get_engine()) is not None
         ):
-            return eng.prepare_letterbox(np, src, mw, mh), scale, pad_x, pad_y
+            return eng.prepare_letterbox(np, src, mw, mh, nw, nh), scale, pad_x, pad_y
         resized = _resize_np(np, src, nw, nh)
         if nw == mw and nh == mh:
             rgb = resized
