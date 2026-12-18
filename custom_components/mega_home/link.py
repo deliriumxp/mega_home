@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from json import loads
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
-from homeassistant.core import HomeAssistant
-
 from .core import ops
 from .core.ops_base import dumps
-from .core.const import CONF_MANAGER_URL, CONF_TOKEN, CONF_VERIFY_SSL, LOGGER
+from .core.const import CONF_MANAGER_URL, CONF_TOKEN, CONF_VERIFY_SSL, INTEGRATION_VERSION, LOGGER
 from .core.relink import Relink
-from .coordinator import MegaHomeConfigEntry, MegaHomeCoordinator
+
+if TYPE_CHECKING:
+    from homeassistant.core import HomeAssistant
+
+    from .coordinator import MegaHomeConfigEntry, MegaHomeCoordinator
 
 WS_PATH = "/inbound/home"
 # Our own keepalive on top of the server's ping: a NAT that silently drops an
@@ -25,37 +29,18 @@ CONNECT_TIMEOUT = 15.0
 EVENT_QUEUE_MAX = 500
 
 
-class ManagerLink:
-    """Holds one outgoing WebSocket to the manager and refreshes on its nudge.
+class BaseLink:
+    """Общий исходящий WebSocket-канал «дом → менеджер» для обоих адаптеров (HA и standalone).
 
-    ⚠ The socket is OUTGOING — the object dials the cloud, exactly like the
-    MegaDriver link does. That is the whole reason this works on a normal home
-    connection: no public IP, no port forwarding, no hole in the perimeter. The
-    manager pushing *into* the house would need reachability, which is a
-    different (later) problem.
-
-    Two kinds of traffic ride it:
-
-    * the manager's nudge ("the config moved", "a new bundle is out"). The
-      config itself is still fetched over the same HTTPS endpoint the poll uses,
-      so exactly one code path updates the cache — and the poll stays as the
-      safety net for when this link is down;
-    * requests from a resident who is AWAY from home. Their phone talks to the
-      manager, the manager forwards the question here, and this house answers it
-      (remote-access.md in the manager repo). ⚠ The answer is produced by the
-      same `ops` module the local HTTP views use — the resident must get the
-      same data and the same refusal wording wherever they are.
+    ⚠ Сокет ИСХОДЯЩИЙ — звонит объект, а не менеджер. Отдельные адаптеры
+    переопределяют только параметры подключения, запуск фоновой задачи и факты
+    среды (`_ha`, `_host`, `_door`), тогда как транспорт и диспетчеризация
+    операций (`ops.run`) живут здесь в одном месте.
     """
 
-    def __init__(
-        self,
-        hass: HomeAssistant,
-        entry: MegaHomeConfigEntry,
-        coordinator: MegaHomeCoordinator,
-    ) -> None:
-        self._hass = hass
-        self._entry = entry
+    def __init__(self, coordinator: Any, *, package_dir: Path | None = None) -> None:
         self._coordinator = coordinator
+        self._package_dir = package_dir
         self._connected = False
         self._task: asyncio.Task[None] | None = None
         # Фоновая работа канала: ответы на запросы жильца и скачивание бандла по
@@ -71,8 +56,12 @@ class ManagerLink:
         self._watch: Any = None
         # Качалка кадров `event` в сокет; живёт ровно одно подключение (`_attach_events`).
         self._event_pump: asyncio.Task[None] | None = None
-        # Тип установки HA не меняется за жизнь процесса — спрашиваем один раз.
-        self._installation_type: str | None = None
+
+    def _connection_params(self) -> tuple[str, str, bool]:
+        raise NotImplementedError
+
+    def _spawn_task(self, coro: Any) -> asyncio.Task[None]:
+        raise NotImplementedError
 
     @property
     def connected(self) -> bool:
@@ -80,10 +69,10 @@ class ManagerLink:
         return self._connected
 
     def start(self) -> None:
-        """Run the link for as long as the config entry is loaded."""
-        self._task = self._entry.async_create_background_task(
-            self._hass, self._run(), "mega_home_link", eager_start=False
-        )
+        """Run the link for as long as the adapter is loaded."""
+        if getattr(self, "_task", None) is not None:
+            return
+        self._task = self._spawn_task(self._run())
 
     async def async_stop(self) -> None:
         """Stop the link and WAIT for it: its `finally` closes the device sessions.
@@ -91,17 +80,21 @@ class ManagerLink:
         ⚠ Одна отмена без ожидания оставляла уборку (`Streams.close_all`,
         `LinkWatch.stop`) на потом — поверх уже поднятой новой записи.
         """
-        tasks = [task for task in (self._task, *self._answers) if task is not None]
+        event_pump = getattr(self, "_event_pump", None)
+        tasks = [task for task in (self._task, event_pump, *self._answers) if task is not None]
         self._task = None
+        self._event_pump = None
         self._answers.clear()
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _run(self) -> None:
-        session = self._coordinator.env.session(self._entry.data.get(CONF_VERIFY_SSL, True))
-        url = _ws_url(self._entry.data[CONF_MANAGER_URL])
-        headers = {"Authorization": f"Bearer {self._entry.data[CONF_TOKEN]}"}
+        manager_url, token, verify_ssl = self._connection_params()
+        session = self._coordinator.env.session(verify_ssl)
+        url = _ws_url(manager_url)
+        headers = {"Authorization": f"Bearer {token}"}
         # Пауза повтора: растущая при обрыве, частая при плановом перезапуске менеджера (`core/relink.py`).
         relink = Relink()
         while True:
@@ -354,10 +347,16 @@ class ManagerLink:
         операцию» решается только его ОТВЕТОМ.
         """
         bundle = self._coordinator.bundle
-        return {
+        pkg_dir = getattr(self, "_package_dir", None)
+        disk_ver = (
+            await self._coordinator.env.run(_disk_version)
+            if pkg_dir is None
+            else await self._coordinator.env.run(_disk_version, pkg_dir)
+        )
+        frame: dict[str, Any] = {
             "t": "hello",
             "version": _integration_version(),
-            "disk_version": await self._coordinator.env.run(_disk_version),
+            "disk_version": disk_ver,
             # ⚠ Какой интерфейс дом РАЗДАЁТ прямо сейчас, и почему не новее.
             # Без этих двух полей вопрос «почему у жильца старые кнопки»
             # разбирался по скриншотам: у менеджера были канал и версия, а что
@@ -376,16 +375,16 @@ class ManagerLink:
             # Порт и https веб-сервера HA: по ним менеджер строит адрес входа (`ha_token.py`).
             "ha": self._ha(),
         }
+        door = self._door()
+        if door is not None:
+            frame["door"] = door
+        return frame
 
     def _ha(self) -> dict[str, Any] | None:
-        """Веб-сервер HA для hello; любая ошибка — `None`, канал важнее подсказки."""
-        from .ha_token import web_facts
+        return None
 
-        try:
-            return web_facts(self._hass)
-        except Exception as err:  # noqa: BLE001 - канал важнее подсказки
-            LOGGER.debug("Web server facts are unavailable: %s", err)
-            return None
+    def _door(self) -> dict[str, Any] | None:
+        return None
 
     async def _net(self) -> dict[str, Any] | None:
         """Сеть дома для hello; любая ошибка — `None`, канал важнее подсказки."""
@@ -398,22 +397,7 @@ class ManagerLink:
             return None
 
     async def _host(self) -> dict[str, Any] | None:
-        """Факты о хосте для hello; любая ошибка — `None`, канал важнее подсказки."""
-        from .host_system import facts
-
-        try:
-            if self._installation_type is None:
-                # Тип установки знает только HA: «Home Assistant OS», «Home Assistant
-                # Supervised», «Home Assistant Container», «Home Assistant Core»
-                # (`helpers/system_info.py` ядра — страницы документации нет).
-                from homeassistant.helpers.system_info import async_get_system_info
-
-                info = await async_get_system_info(self._hass)
-                self._installation_type = str(info.get("installation_type") or "")
-            return await facts(self._coordinator.env.run, self._installation_type or None)
-        except Exception as err:  # noqa: BLE001 - канал важнее подсказки
-            LOGGER.debug("Host facts are unavailable: %s", err)
-            return None
+        return None
 
     async def _handle(self, payload: dict[str, Any], socket: Any = None) -> None:
         kind = payload.get("t")
@@ -487,6 +471,62 @@ class ManagerLink:
         await self._coordinator.async_request_refresh()
 
 
+class ManagerLink(BaseLink):
+    """Адаптер живого канала для Home Assistant (`config_entry`, `hass.auth`, `system_info`)."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: MegaHomeConfigEntry,
+        coordinator: MegaHomeCoordinator,
+    ) -> None:
+        super().__init__(coordinator)
+        self._hass = hass
+        self._entry = entry
+        # Тип установки HA не меняется за жизнь процесса — спрашиваем один раз.
+        self._installation_type: str | None = None
+
+    def _connection_params(self) -> tuple[str, str, bool]:
+        return (
+            self._entry.data[CONF_MANAGER_URL],
+            self._entry.data[CONF_TOKEN],
+            self._entry.data.get(CONF_VERIFY_SSL, True),
+        )
+
+    def _spawn_task(self, coro: Any) -> asyncio.Task[None]:
+        return self._entry.async_create_background_task(
+            self._hass, coro, "mega_home_link", eager_start=False
+        )
+
+    def _ha(self) -> dict[str, Any] | None:
+        """Веб-сервер HA для hello; любая ошибка — `None`, канал важнее подсказки."""
+        from .ha_token import web_facts
+
+        try:
+            return web_facts(self._hass)
+        except Exception as err:  # noqa: BLE001 - канал важнее подсказки
+            LOGGER.debug("Web server facts are unavailable: %s", err)
+            return None
+
+    async def _host(self) -> dict[str, Any] | None:
+        """Факты о хосте для hello; любая ошибка — `None`, канал важнее подсказки."""
+        from .host_system import facts
+
+        try:
+            if getattr(self, "_installation_type", None) is None:
+                # Тип установки знает только HA: «Home Assistant OS», «Home Assistant
+                # Supervised», «Home Assistant Container», «Home Assistant Core»
+                # (`helpers/system_info.py` ядра — страницы документации нет).
+                from homeassistant.helpers.system_info import async_get_system_info
+
+                info = await async_get_system_info(self._hass)
+                self._installation_type = str(info.get("installation_type") or "")
+            return await facts(self._coordinator.env.run, self._installation_type or None)
+        except Exception as err:  # noqa: BLE001 - канал важнее подсказки
+            LOGGER.debug("Host facts are unavailable: %s", err)
+            return None
+
+
 def _ws_url(manager_url: str) -> str:
     base = manager_url.rstrip("/")
     if base.startswith("https://"):
@@ -505,23 +545,19 @@ def _integration_version() -> str:
     исполняемым кодом и уезжает вместе с ним; что лежит на диске, дом сообщает
     отдельным полем (`_disk_version`). Подробности — `const.py`.
     """
-    from .core.const import INTEGRATION_VERSION
-
     return INTEGRATION_VERSION
 
 
-def _disk_version() -> str:
-    """Версия из `manifest.json` РЯДОМ с этим файлом — то, что положил HACS.
+def _disk_version(package_dir: Path | None = None) -> str:
+    """Версия из `manifest.json` РЯДОМ с этим файлом — то, что положил HACS или установщик.
 
     ⚠ Блокирующее чтение файла, поэтому зовётся только из executor'а и только
     на подключение канала. Ошибку глотаем: неизвестная версия на диске — это
     минус одна подсказка инсталлятору, а не повод не поднять канал.
     """
-    from json import loads
-    from pathlib import Path
-
+    manifest_dir = package_dir if package_dir is not None else Path(__file__).parent
     try:
-        manifest = loads((Path(__file__).parent / "manifest.json").read_text("utf-8"))
+        manifest = loads((manifest_dir / "manifest.json").read_text("utf-8"))
         version = manifest.get("version")
         return version if isinstance(version, str) else ""
     except Exception:  # noqa: BLE001 - канал важнее подсказки
