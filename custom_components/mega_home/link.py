@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
+from . import wb_local
 from .core import ops
 from .core.ops_base import dumps
 from .core.const import CONF_MANAGER_URL, CONF_TOKEN, CONF_VERIFY_SSL, INTEGRATION_VERSION, LOGGER
@@ -374,11 +375,20 @@ class BaseLink:
             "net": await self._net(),
             # Порт и https веб-сервера HA: по ним менеджер строит адрес входа (`ha_token.py`).
             "ha": self._ha(),
+            # Локальный брокер Wiren Board (`wb_local.py`), если он отвечает на этом же хосте.
+            "wb": await self._wb(),
         }
         door = self._door()
         if door is not None:
             frame["door"] = door
         return frame
+
+    async def _wb(self) -> dict[str, Any] | None:
+        try:
+            return await wb_local.detect()
+        except Exception as err:  # noqa: BLE001 - канал важнее подсказки
+            LOGGER.debug("WB detection failed: %s", err)
+            return None
 
     def _ha(self) -> dict[str, Any] | None:
         return None

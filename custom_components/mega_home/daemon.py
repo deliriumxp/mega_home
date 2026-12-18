@@ -117,7 +117,7 @@ def _import_all_runtime_modules() -> None:
     """Импортировать модули службы без HA, чтобы `--check` ловил отложенные импорты на контроллере."""
     import importlib
 
-    modules = ["mega_home.link", "mega_home.host_system", "mega_home.setup_key"]
+    modules = ["mega_home.link", "mega_home.host_system", "mega_home.setup_key", "mega_home.wb_local"]
     for sub in ("core", "standalone"):
         modules.append(f"mega_home.{sub}")
         for path in sorted((PACKAGE_DIR / sub).glob("*.py")):

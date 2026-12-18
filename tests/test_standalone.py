@@ -409,6 +409,7 @@ def test_совместимость_с_python_3_9_и_debian_bullseye() -> None:
         PACKAGE / "link.py",
         PACKAGE / "host_system.py",
         PACKAGE / "setup_key.py",
+        PACKAGE / "wb_local.py",
         *sorted(STANDALONE_DIR.glob("*.py")),
         *sorted((PACKAGE / "core").glob("*.py")),
         PACKAGE / "providers" / "music_flow_feed.py",

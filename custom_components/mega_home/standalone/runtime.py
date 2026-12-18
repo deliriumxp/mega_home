@@ -11,6 +11,7 @@ from typing import Any
 
 from aiohttp import web
 
+from .. import wb_local
 from ..core.agent import AgentRunner
 from ..core.alerts import ALERT_TTL_S, Alerts, alert_keys
 from ..core.api import ManagerClient, ManagerError
@@ -54,7 +55,7 @@ from ..core.wake import WakeOnRequest
 from ..host_system import switch_unit
 from .http import build_app
 from .link import StandaloneLink
-from .source import EmptySource
+from .source import StandaloneSource
 from .update import PACKAGE_DIR, async_self_update
 
 DEFAULT_PORT = 8190
@@ -87,7 +88,7 @@ class StandaloneCoordinator:
         self._restart = restart
 
         self.managed: ManagedEntities | None = None
-        self.source = EmptySource(lambda: self.managed)
+        self.source = StandaloneSource(lambda: self.managed, self.env)
         self.routes: list[str] = []
         self.streams: set[Any] = set()
         self.data: dict[str, Any] | None = None
@@ -292,6 +293,7 @@ class StandaloneCoordinator:
         for stoppable in (self.changes, self.alerts, self.wake, self.event_sensors):
             if stoppable is not None:
                 stoppable.stop()
+        await self.source.async_stop()
         if self.event_sources is not None:
             await self.event_sources.stop()
         for part in (self.alerts, self.changes, self.device_events, self.dev_log, self.reduce_cache):
@@ -306,6 +308,7 @@ class StandaloneCoordinator:
             await self._runner.cleanup()
             self._runner = None
         await self.env.close()
+        wb_local.unregister()
 
     async def async_request_refresh(self) -> bool:
         async with self._refresh_lock:
@@ -356,7 +359,7 @@ class StandaloneCoordinator:
             self.env.spawn(self.wake.track(self.data), "mega_home_wake")
 
     def apply_config(self, config: dict[str, Any] | None) -> None:
-        for part in (self.event_files, self.event_sensors, self.managed, self.dev_log, self.local_keys):
+        for part in (self.event_files, self.event_sensors, self.managed, self.source, self.dev_log, self.local_keys):
             if config and part is not None:
                 part.apply(config)
 

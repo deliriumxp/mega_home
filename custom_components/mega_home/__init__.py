@@ -37,6 +37,7 @@ from .music_services import async_register_music_services
 from .core import go2rtc_embed, services
 from .core.agent import AgentRunner
 from .core.observe import Observer
+from . import wb_local
 from .link import ManagerLink
 from .ha_update import async_self_update, async_watch_update_entity
 from .ha_api import NAME as HA_SERVICE, HaApi
@@ -461,5 +462,6 @@ async def _async_stop_processes(coordinator: MegaHomeCoordinator) -> None:
     if getattr(coordinator, "recorder", None) is not None:
         await coordinator.recorder.async_stop()
     await go2rtc_embed.async_stop()
+    wb_local.unregister()
     if getattr(coordinator, "host_load", None) is not None:
         await coordinator.host_load.async_stop()
