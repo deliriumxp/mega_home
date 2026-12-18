@@ -161,3 +161,136 @@ def test_обрыв_сокета_на_ответе_не_роняет_канал(
     instance = link(lambda op, payload: {})
     # Исключения быть не должно: канал переподключится сам.
     assert answer(instance, {"t": "req", "id": "r1", "op": "states"}, _DeadSocket()) == []
+
+
+def test_канал_работает_с_сокетом_без_контекстного_менеджера_как_в_aiohttp_3_7():
+    """⚠ В aiohttp 3.7 (Debian Bullseye / Wiren Board) у ClientWebSocketResponse нет __aenter__/__aexit__.
+
+    Раньше `async with ws as socket:` сразу падал после успешного рукопожатия: hello не уходил,
+    сокет оставался висеть до таймаута пинга на сервере, а пауза повтора росла до 60 с.
+    """
+    import aiohttp
+    from mega_home.link import BaseLink
+
+    class _Aiohttp37Socket:
+        close_code = 1000
+
+        def __init__(self, frames: list[aiohttp.WSMessage]) -> None:
+            self._frames = iter(frames)
+            self.sent: list[dict] = []
+            self.closed_calls = 0
+
+        async def send_json(self, payload: dict, dumps=None) -> None:  # noqa: ANN001
+            self.sent.append(payload)
+
+        async def close(self) -> None:
+            self.closed_calls += 1
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> aiohttp.WSMessage:
+            try:
+                return next(self._frames)
+            except StopIteration as err:
+                raise StopAsyncIteration from err
+
+    assert not hasattr(_Aiohttp37Socket, "__aenter__")
+    ws = _Aiohttp37Socket([
+        aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, '{"t":"event-ack","id":"e1"}', None),
+        aiohttp.WSMessage(aiohttp.WSMsgType.CLOSED, None, None),
+    ])
+
+    class _Session:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def ws_connect(self, url: str, *, headers: dict, heartbeat: int):
+            self.calls += 1
+            if self.calls == 1:
+                return ws
+            raise asyncio.CancelledError
+
+    class _Env:
+        def __init__(self, session: _Session) -> None:
+            self._session = session
+
+        def session(self, verify_ssl: bool = True) -> _Session:
+            return self._session
+
+    class _Coord:
+        bundle = None
+
+        def __init__(self, session: _Session) -> None:
+            self.env = _Env(session)
+
+    class _TestLink(BaseLink):
+        def _connection_params(self) -> tuple[str, str, bool]:
+            return ("https://manager.test", "secret", True)
+
+        async def _hello(self) -> dict:
+            return {"t": "hello", "version": "0.7.26"}
+
+    session = _Session()
+    instance = _TestLink(_Coord(session))
+
+    async def run() -> None:
+        orig_sleep = asyncio.sleep
+
+        async def fast_sleep(_delay: float) -> None:
+            await orig_sleep(0)
+
+        asyncio.sleep = fast_sleep  # type: ignore[assignment]
+        try:
+            await instance._run()
+        except asyncio.CancelledError:
+            pass
+        finally:
+            asyncio.sleep = orig_sleep  # type: ignore[assignment]
+
+    asyncio.run(run())
+    assert ws.sent == [{"t": "hello", "version": "0.7.26"}]
+    assert ws.closed_calls == 1
+
+
+def test_неожиданная_ошибка_канала_пишется_в_warning_один_раз(caplog):
+    """Несетевое исключение в цикле канала не должно прятаться в DEBUG и не должно засорять журнал."""
+    import logging
+    from mega_home.link import BaseLink
+
+    class _Session:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def ws_connect(self, url: str, *, headers: dict, heartbeat: int):
+            self.calls += 1
+            if self.calls <= 2:
+                raise AttributeError("broken client")
+            raise asyncio.CancelledError
+
+    class _Coord:
+        bundle = None
+
+        def __init__(self, session: _Session) -> None:
+            self.env = type("_Env", (), {"session": lambda _self, verify_ssl=True: session})()
+
+    class _TestLink(BaseLink):
+        def _connection_params(self) -> tuple[str, str, bool]:
+            return ("https://manager.test", "secret", True)
+
+    instance = _TestLink(_Coord(_Session()))
+
+    async def run() -> None:
+        orig_sleep = asyncio.sleep
+        asyncio.sleep = lambda _delay: orig_sleep(0)  # type: ignore[assignment]
+        try:
+            await instance._run()
+        except asyncio.CancelledError:
+            pass
+        finally:
+            asyncio.sleep = orig_sleep  # type: ignore[assignment]
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(run())
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING and "AttributeError: broken client" in r.message]
+    assert len(warnings) == 1

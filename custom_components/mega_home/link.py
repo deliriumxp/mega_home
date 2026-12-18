@@ -98,14 +98,21 @@ class BaseLink:
         headers = {"Authorization": f"Bearer {token}"}
         # Пауза повтора: растущая при обрыве, частая при плановом перезапуске менеджера (`core/relink.py`).
         relink = Relink()
+        # Несетевой сбой при повторе пишется в журнал один раз на текст ошибки — иначе дефект
+        # (как несовместимость библиотеки на контроллере) прятался бы в DEBUG бесконечно.
+        last_unexpected: str | None = None
         while True:
             try:
-                ws = await asyncio.wait_for(
+                # ⚠ Без `async with ws`: в aiohttp 3.7 (Debian Bullseye / Wiren Board) у
+                # `ClientWebSocketResponse` нет `__aenter__`/`__aexit__` (появились в 3.10+).
+                # Открытый сокет сразу падал на входе и оставался висеть до таймаута пинга.
+                socket = await asyncio.wait_for(
                     session.ws_connect(url, headers=headers, heartbeat=HEARTBEAT),
                     timeout=CONNECT_TIMEOUT,
                 )
-                async with ws as socket:
+                try:
                     self._connected = True
+                    last_unexpected = None
                     relink.connected()
                     LOGGER.info("Manager link is up")
                     await socket.send_json(await self._hello())
@@ -134,6 +141,8 @@ class BaseLink:
                         ):
                             break
                     relink.closed(socket.close_code)
+                finally:
+                    await socket.close()
             except asyncio.CancelledError:
                 raise
             except aiohttp.WSServerHandshakeError as err:
@@ -142,13 +151,18 @@ class BaseLink:
                     LOGGER.info("Manager link is down: %s", err)
                 else:
                     LOGGER.debug("Manager link retry failed: %s", err)
-            except Exception as err:  # noqa: BLE001 - a link must never die
+            except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as err:
                 # One line per state change, not per attempt: an object that is
                 # offline for good would otherwise fill the log for years.
                 if self._connected:
                     LOGGER.info("Manager link is down: %s", err)
                 else:
                     LOGGER.debug("Manager link retry failed: %s", err)
+            except Exception as err:  # noqa: BLE001 - a link must never die
+                detail = f"{type(err).__name__}: {err}"
+                if self._connected or detail != last_unexpected:
+                    LOGGER.warning("Manager link unexpected error: %s", detail)
+                    last_unexpected = detail
             finally:
                 if self._connected:
                     LOGGER.info("Manager link closed")
