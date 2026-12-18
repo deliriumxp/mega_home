@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -395,6 +396,7 @@ def _py39_compat_offences(path: Path) -> list[str]:
                 or (base == "enum" and attr == "StrEnum")
                 or (base == "itertools" and attr in {"pairwise", "batched"})
                 or (base == "hashlib" and attr == "file_digest")
+                or (base == "web" and attr == "AppKey")
             ):
                 found.append(f"L{node.lineno}: {base}.{attr}")
     return found
@@ -413,3 +415,27 @@ def test_совместимость_с_python_3_9_и_debian_bullseye() -> None:
     ]
     offences = {p.relative_to(PACKAGE).as_posix(): found for p in compat_files if (found := _py39_compat_offences(p))}
     assert offences == {}
+
+
+def test_работа_без_appkey_и_resampling_как_на_bullseye(monkeypatch: Any, tmp_path: Path) -> None:
+    """Эмуляция Debian Bullseye: отсутствие `web.AppKey` (aiohttp 3.7) и `Image.Resampling`/`Transform` (Pillow 8.1)."""
+    from PIL import Image
+    from mega_home.core import imaging, recorder_api, recorder_probe
+
+    monkeypatch.delattr(web, "AppKey", raising=False)
+    monkeypatch.delattr(Image, "Resampling", raising=False)
+    monkeypatch.delattr(Image, "Transform", raising=False)
+    try:
+        importlib.reload(recorder_probe)
+        importlib.reload(recorder_api)
+        assert recorder_probe._RECORDER == "probe_recorder"  # noqa: SLF001
+        assert recorder_api._RECORDER == "recorder"  # noqa: SLF001
+
+        src = tmp_path / "src.jpg"
+        Image.new("RGB", (64, 48), (10, 20, 30)).save(src, "JPEG")
+        rendered = imaging.render(src, imaging.Look(side=32, blur=2, gray=True, dim=10))
+        assert rendered
+    finally:
+        monkeypatch.undo()
+        importlib.reload(recorder_probe)
+        importlib.reload(recorder_api)

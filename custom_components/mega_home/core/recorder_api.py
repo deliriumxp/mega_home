@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 # Куски с зазором меньше этого — один участок шкалы (стык кусков ffmpeg — доли секунды).
 JOIN_GAP_S = 1.5
-_RECORDER: web.AppKey[Any] = web.AppKey("recorder")
+_RECORDER: Any = (getattr(web, "AppKey", None) or str)("recorder")
 # ⚠ Две разных очереди: просмотр не стоит за кадрами под пальцем.
 _FRAMES = asyncio.Semaphore(2)
 _PROBES = asyncio.Semaphore(2)

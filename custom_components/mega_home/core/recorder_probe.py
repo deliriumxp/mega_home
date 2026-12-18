@@ -43,7 +43,7 @@ MAX_S = 15.0
 _ONE = asyncio.Lock()
 _NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MAX_INPUT = 32
-_RECORDER: web.AppKey[Any] = web.AppKey("probe_recorder")
+_RECORDER: Any = (getattr(web, "AppKey", None) or str)("probe_recorder")
 # Кадр и отрывок звука пробы — во временном каталоге (не на хранилище записи), живут `KEEP_S`.
 PROBE_DIR = Path(tempfile.gettempdir()) / "mega_home_probe"
 KEEP_S = 600.0
