@@ -27,12 +27,9 @@ async def command(
     tile = find(coordinator.data.get("tiles", []), payload.get("id"))
     if tile is None:
         raise OpError("Устройство не найдено", HTTPStatus.NOT_FOUND)
+    standalone = getattr(getattr(coordinator, "source", None), "mqtt", None) is not None
     if not tile.get("entityId"):
-        # Same wording as the manager: the element is in the project but was
-        # never pushed to Home Assistant, so there is nothing to command.
-        raise OpError(
-            "Элемент ещё не отправлен в Home Assistant — управлять им пока нечем"
-        )
+        raise OpError("Элемент ещё не добавлен в службу дома — управлять им пока нечем" if standalone else "Элемент ещё не отправлен в Home Assistant — управлять им пока нечем")
 
     name = payload.get("command")
     spec = command_spec(tile, name)
@@ -96,8 +93,10 @@ async def scenario(
     item = find(coordinator.data.get("scenarios", []), payload.get("id"))
     if item is None:
         raise OpError("Сценарий не найден", HTTPStatus.NOT_FOUND)
+    standalone = getattr(getattr(coordinator, "source", None), "mqtt", None) is not None
     if not item.get("entityId"):
-        raise OpError("Сценарий не создан в Home Assistant", HTTPStatus.NOT_FOUND)
+        msg = "Сценарий недоступен без Home Assistant" if standalone else "Сценарий не создан в Home Assistant"
+        raise OpError(msg, HTTPStatus.NOT_FOUND)
     await call(
         coordinator.source,
         "script",
@@ -122,18 +121,17 @@ async def call(
     Without this the resident would get a bare 500 for a house that is simply
     not set up yet.
     """
+    standalone = getattr(source, "mqtt", None) is not None
     try:
         # Источник ждёт выполнения службы: отказ приходит ответом на команду.
         result = await source.call(domain, service, data, response, by)
     except CommandUnknown as err:
         LOGGER.warning("Service %s.%s is not available", domain, service)
-        raise OpError(
-            "Home Assistant не умеет выполнять эту команду на этом объекте",
-            HTTPStatus.NOT_FOUND,
-        ) from err
+        msg = (str(err).strip() or "Устройство не поддерживает эту команду") if standalone else "Home Assistant не умеет выполнять эту команду на этом объекте"
+        raise OpError(msg, HTTPStatus.NOT_FOUND) from err
     except CommandRejected as err:
         LOGGER.warning("Service %s.%s rejected the payload: %s", domain, service, err)
-        raise OpError("Home Assistant отклонил команду", cause=str(err) or None) from err
+        raise OpError("Служба дома отклонила команду" if standalone else "Home Assistant отклонил команду", cause=str(err) or None) from err
     return {"accepted": True, "response": result}
 
 def command_spec(tile: dict[str, Any], name: Any) -> dict[str, Any] | None:

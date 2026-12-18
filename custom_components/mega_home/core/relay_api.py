@@ -205,7 +205,8 @@ async def dispatch(
         found = await coordinator.env.run(files.find, str(query.get("id") or "")) if files else None
         if found is None:
             raise ops.OpError("Вложения нет", HTTPStatus.NOT_FOUND)
-        return (HTTPStatus.OK, found[1], found[0], "private, max-age=604800")
+        cache = "private, max-age=604800" if query.get("v") else "private, no-cache"
+        return (HTTPStatus.OK, found[1], found[0], cache)
     if path == "api/dev-log" and method == "POST":
         # Лог разработки от приложения ВНУТРИ дома (`dev_log.py`): сессии
         # менеджера на странице дома нет, запись уходит каналом дома.

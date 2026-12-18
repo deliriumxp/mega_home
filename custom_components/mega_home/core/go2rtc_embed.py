@@ -264,7 +264,7 @@ async def async_stop(watcher: bool = False) -> None:
             proc.terminate()
             try:
                 await asyncio.wait_for(proc.wait(), timeout=5)
-            except TimeoutError:
+            except (asyncio.TimeoutError, TimeoutError):  # noqa: UP041 - 3.9/3.10 keep these distinct
                 proc.kill()
                 await proc.wait()
         except ProcessLookupError:

@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from hashlib import sha1
 from pathlib import Path
@@ -51,6 +52,15 @@ class EventFiles:
         self._camera = camera
         self._rules: list[dict[str, Any]] = []
         self._next_prune = 0.0
+        self._seq: dict[str, int] = {}
+        self._locks: dict[tuple[int, str], list[Any]] = {}
+
+    def _next_seq(self, event_id: str) -> int:
+        seq = self._seq.get(event_id, 0) + 1
+        self._seq[event_id] = seq
+        if len(self._seq) > MAX_FILES * 2:
+            self._seq.pop(next(iter(self._seq)), None)
+        return seq
 
     def apply(self, config: dict[str, Any] | None) -> None:
         rules = (config or {}).get("attachments")
@@ -76,7 +86,10 @@ class EventFiles:
         """
         if file is not None:
             if file[1] and len(file[1]) <= MAX_BYTES:
-                self._env.spawn(self._keep(frame, *file), "mega_home event file")
+                self._env.spawn(
+                    self._keep(frame, *file, seq=self._next_seq(str(frame["id"]))),
+                    "mega_home event file",
+                )
             return
         for rule in self._rules:
             on = rule["on"]
@@ -119,13 +132,27 @@ class EventFiles:
             if len(body) > MAX_BYTES:
                 LOGGER.warning("Вложение к событию %s больше %d байт — не сохраняем", frame.get("event"), MAX_BYTES)
                 return
-            await self._keep(frame, str(rule.get("type") or content_type), body)
+            seq = self._next_seq(str(frame["id"]))
+            await self._keep(frame, str(rule.get("type") or content_type), body, seq=seq)
             return
 
-    async def _keep(self, frame: dict[str, Any], kind: str, body: bytes) -> None:
-        await self._env.run(self._save, frame["id"], kind, body)
-        if self._journal is not None:
-            self._journal.mark(frame.get("access"), frame["id"], {"type": kind, "bytes": len(body)})
+    async def _keep(self, frame: dict[str, Any], kind: str, body: bytes, *, seq: int | None = None) -> None:
+        event_id = str(frame["id"])
+        rev = self._next_seq(event_id) if seq is None else seq
+        lock_key = (id(asyncio.get_running_loop()), event_id)
+        slot = self._locks.setdefault(lock_key, [asyncio.Lock(), 0])
+        slot[1] += 1
+        try:
+            async with slot[0]:
+                if rev < self._seq.get(event_id, 0):
+                    return
+                await self._env.run(self._save, event_id, kind, body)
+                if self._journal is not None and rev == self._seq.get(event_id, 0):
+                    self._journal.mark(frame.get("access"), frame["id"], {"type": kind, "bytes": len(body)})
+        finally:
+            slot[1] -= 1
+            if slot[1] == 0:
+                self._locks.pop(lock_key, None)
 
     def find(self, event_id: str) -> tuple[Path, str] | None:
         """Файл вложения и его тип; `None` — вложения нет. Блокирует — в executor."""

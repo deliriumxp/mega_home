@@ -110,7 +110,10 @@ class CameraPipeline:
 
     def emit(self, event: str, data: dict[str, Any], file: tuple[str, bytes] | None) -> None:
         # `local` — запись по движению и лента внутри дома видят событие без менеджера.
-        frame = self.rec.publish(self.plan.id, SOURCE, event, data, local=True, file=file)
+        # Камеры с собственным архивом хранят снимки и лица там (`RecordSink`); общую полку
+        # вложений (`EventFiles`, потолок 300 файлов) оставляем для вызовов домофона и детекции без архива.
+        hub_file = None if isinstance(self.record, RecordSink) else file
+        frame = self.rec.publish(self.plan.id, SOURCE, event, data, local=True, file=hub_file)
         # Объект в окне движения (`person`, `animal`, `vehicle`…) — ярлык метки события и его снимок.
         state = data.get(event) if event not in ("motion", "face") else None
         if state == "start":

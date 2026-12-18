@@ -201,7 +201,7 @@ class StateStream:
                     name, payload = await asyncio.wait_for(
                         self.queue.get(), PING_SECONDS
                     )
-                except TimeoutError:
+                except (asyncio.TimeoutError, TimeoutError):  # noqa: UP041 - 3.9/3.10 keep these distinct
                     await self._ping(response)
                     continue
                 if name == "end":

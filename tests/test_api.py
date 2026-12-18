@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import aiohttp
 import pytest
@@ -49,6 +50,22 @@ def _run(scenario):  # noqa: ANN001, ANN202
 
 def test_таймаут_это_manager_error() -> None:
     async def scenario(client: ManagerClient) -> None:
+        with pytest.raises(ManagerError):
+            await client._request("GET", "/slow", timeout=0.1)  # noqa: SLF001
+
+    _run(scenario)
+
+
+def test_asyncio_timeout_error_оборачивается_в_manager_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario(client: ManagerClient) -> None:
+        class _RaisingCtx:
+            async def __aenter__(self) -> Any:
+                raise asyncio.TimeoutError()
+
+            async def __aexit__(self, *_args: Any) -> None:
+                return None
+
+        monkeypatch.setattr(client._session, "request", lambda *_a, **_kw: _RaisingCtx())  # noqa: SLF001
         with pytest.raises(ManagerError):
             await client._request("GET", "/slow", timeout=0.1)  # noqa: SLF001
 

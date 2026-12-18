@@ -25,6 +25,8 @@ CONFIG: dict[str, Any] = {
 
 
 class _Coordinator:
+    bundle = None
+
     def __init__(self) -> None:
         self.data = dict(CONFIG)
         self.listener: Any = None
@@ -127,3 +129,38 @@ def test_пульс_именованным_событием_которое_ви�
     asyncio.run(stream._ping(_Response()))
 
     assert written == [b"event: ping\ndata: {}\n\n"]
+
+
+def test_поток_шлёт_пульс_при_asyncio_timeout_error_как_в_python_3_9(monkeypatch: Any) -> None:
+    """В Python 3.9 `asyncio.TimeoutError` не наследует `TimeoutError` — голый `except TimeoutError` рвал стрим каждые 25 с."""
+    written: list[bytes] = []
+
+    class _Request:
+        pass
+
+    class _Response:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        async def prepare(self, _req: Any) -> None:
+            return None
+
+        async def write(self, data: bytes) -> None:
+            written.append(data)
+
+    calls = 0
+
+    async def fake_wait_for(coro: Any, _timeout: float) -> Any:
+        nonlocal calls
+        coro.close()
+        calls += 1
+        if calls == 1:
+            raise asyncio.TimeoutError()
+        return ("end", None)
+
+    monkeypatch.setattr("mega_home.core.events.web.StreamResponse", _Response)
+    monkeypatch.setattr("mega_home.core.events.asyncio.wait_for", fake_wait_for)
+
+    stream = StateStream(_Coordinator())
+    asyncio.run(stream.run(_Request()))
+    assert b"event: ping\ndata: {}\n\n" in written

@@ -282,7 +282,7 @@ class SipBridge:
                 proc.terminate()
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=10)
-                except TimeoutError:
+                except (asyncio.TimeoutError, TimeoutError):  # noqa: UP041 - 3.9/3.10 keep these distinct
                     proc.kill()
                     await proc.wait()
         elif ready and adopted:
@@ -382,7 +382,7 @@ async def _run(argv: list[str], timeout: float) -> tuple[int, str]:
         return -1, str(err)
     try:
         output, _ = await asyncio.wait_for(proc.communicate(), timeout)
-    except TimeoutError:
+    except (asyncio.TimeoutError, TimeoutError):  # noqa: UP041 - 3.9/3.10 keep these distinct
         proc.kill()
         await proc.wait()
         return -1, f"не уложилось в {timeout:.0f} с"

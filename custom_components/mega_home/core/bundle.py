@@ -233,7 +233,7 @@ class BundleStore:
         for attempt in range(FILE_RETRIES + 1):
             try:
                 return await self._client.async_app_file(path)
-            except (ManagerError, TimeoutError, OSError):
+            except (ManagerError, asyncio.TimeoutError, TimeoutError, OSError):  # noqa: UP041 - 3.9/3.10 keep these distinct
                 if attempt >= FILE_RETRIES:
                     raise
                 await asyncio.sleep(FILE_RETRY_DELAY * (attempt + 1))

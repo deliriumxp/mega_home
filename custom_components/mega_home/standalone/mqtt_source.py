@@ -117,6 +117,23 @@ class _BrokerRunner:
         if self._task is None:
             self._task = self.env.spawn(self._run(), f"wb_mqtt_{self.host}_{self.port}")
 
+    def update_topics(self, topics: tuple[str, ...]) -> None:
+        """Обновить подписку живого подключения без разрыва связи с брокером."""
+        if topics == self.topics:
+            return
+        added = [topic for topic in topics if topic not in self.topics]
+        self.topics = topics
+        self.signature = (self.host, self.port, self.username, self.password, topics)
+        client = self._client
+        if added and self.connected and client is not None and not client.closed.is_set():
+            self.env.spawn(self._subscribe_added(client, added), f"wb_mqtt_sub_{self.host}_{self.port}")
+
+    async def _subscribe_added(self, client: MqttClient, topics: list[str]) -> None:
+        try:
+            await client.subscribe(topics)
+        except (MqttError, OSError) as err:
+            LOGGER.debug("MQTT subscribe update %s:%s failed: %s", self.host, self.port, err)
+
     async def stop(self) -> None:
         task, self._task = self._task, None
         client, self._client = self._client, None
@@ -156,6 +173,9 @@ class _BrokerRunner:
                     on_message=self._handle_message,
                 )
                 self._client = client
+                # Сбрасываем кэш прошлых retained-топиков, чтобы очищенные за время офлайна
+                # значения (например, `/meta/error`) не переживали переподключение.
+                self.raw.clear()
                 try:
                     await client.connect()
                     await client.subscribe(list(self.topics))
@@ -261,9 +281,11 @@ class MqttStateSource:
         for bid in list(self._brokers):
             runner = self._brokers[bid]
             spec_sig = desired_specs.get(bid)
-            if spec_sig is None or runner.signature != spec_sig:
+            if spec_sig is None or runner.signature[:4] != spec_sig[:4]:
                 del self._brokers[bid]
                 self._env.spawn(runner.stop(), f"wb_mqtt_stop_{bid}")
+            elif runner.topics != spec_sig[4]:
+                runner.update_topics(spec_sig[4])
 
         for bid, (norm_host, port, user, password, topics) in desired_specs.items():
             if bid not in self._brokers:
@@ -361,6 +383,14 @@ class MqttStateSource:
                 if key not in mapping:
                     raise CommandRejected(f"Значение {key} не поддерживается")
                 return str(mapping[key])
+            is_numeric = step.get("number") is True or any(k in step for k in ("scale", "min", "max", "round"))
+            if not is_numeric:
+                text = "" if raw_arg is None else str(raw_arg).strip()
+                if not text:
+                    if step.get("required"):
+                        raise CommandRejected(f"Не указано значение {arg_name}")
+                    return None
+                return text
             num = _parse_num(raw_arg)
             if num is None:
                 raise CommandRejected(f"Ожидается число для {arg_name}")
@@ -372,7 +402,7 @@ class MqttStateSource:
             round_opt = step.get("round")
             if round_opt is True:
                 return str(int(round(val)))
-            if isinstance(round_opt, int):
+            if isinstance(round_opt, int) and not isinstance(round_opt, bool):
                 return _format_num(round(val, round_opt), round_opt)
             return _format_num(val, None)
         if step.get("restorePositive"):
@@ -444,6 +474,8 @@ class MqttStateSource:
                 self._last_positive[entity_id] = raw[rem_topic]
 
         value = self._state_value(st_rule, raw)
+        if entity_id.startswith("light.") and value != "on":
+            attrs.pop("brightness", None)
         return PlainState(value, attrs, stamp)
 
     def _state_value(self, st_rule: dict[str, Any], raw: dict[str, str]) -> str:
@@ -517,7 +549,7 @@ class MqttStateSource:
                 round_opt = rule.get("round")
                 if round_opt is True:
                     attrs[name] = int(round(num))
-                elif isinstance(round_opt, int):
+                elif isinstance(round_opt, int) and not isinstance(round_opt, bool):
                     attrs[name] = int(round(num)) if round_opt <= 0 else round(num, round_opt)
                 else:
                     attrs[name] = int(num) if num.is_integer() else num

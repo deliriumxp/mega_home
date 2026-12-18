@@ -338,8 +338,9 @@ def _time(value: Any, time_format: str) -> float | None:
     if time_format == "iso":
         if not isinstance(value, str):
             return None
+        text = value.strip()
         try:
-            parsed = datetime.fromisoformat(value)
+            parsed = datetime.fromisoformat(f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text)
         except ValueError:
             return None
         return parsed.timestamp() * 1000 if parsed.tzinfo is not None else None

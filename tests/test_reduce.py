@@ -225,3 +225,17 @@ def test_reduce_только_у_http_и_не_у_ресурса() -> None:
         asyncio.run(connect.perform({**REQ, "kind": "tcp", "port": 1}))
     with pytest.raises(OpError):
         asyncio.run(connect.resource(REQ))
+
+
+def test_reduce_разбирает_iso_метку_с_суффиксом_z() -> None:
+    answer = _call(json.dumps([{"at": "2026-12-18T12:00:00Z", "v": 11}]).encode(), {
+        **REQ,
+        "reduce": {
+            "time": {"path": "at", "format": "iso"},
+            "from": 1797595200000,
+            "to": 1797595200000 + 2 * STEP,
+            "step": STEP,
+            "series": {"x": {"path": "v", "fold": "end"}},
+        },
+    })
+    assert answer["reduced"]["groups"][""]["x"] == [11, 11]

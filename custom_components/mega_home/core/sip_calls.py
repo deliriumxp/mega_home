@@ -254,7 +254,7 @@ class DoorCalls:
                     return {}
                 data = await resp.json()
                 return data if isinstance(data, dict) else None
-        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, ValueError) as err:  # noqa: UP041 - 3.9/3.10 keep these distinct
             LOGGER.debug("SIP-мост: %s %s не выполнен: %s", method, path, err)
             return None
 

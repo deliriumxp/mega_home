@@ -210,6 +210,12 @@ def test_своя_детекция_открывает_окно_записи_бе
     assert pipeline.record.windows[-1][:2] == [1000.0, None]
     pipeline.emit("motion", {"state": "start", "share": 0.1}, None)
     assert published[-1] == ("onvif-aa", "motion", "motion", {"state": "start", "share": 0.1}, True, None)
+    # Камера с собственной записью не засоряет общую полку `EventFiles` дубликатами кадров.
+    labels: list[tuple[str, bytes | None]] = []
+    pipeline.record.events.label = lambda ev, pic, _at, _score=None: labels.append((ev, pic))  # type: ignore[method-assign]
+    pipeline.emit("person", {"person": "start", "score": 0.8}, ("image/jpeg", b"rec-crop"))
+    assert published[-1][-1] is None
+    assert labels == [("person", b"rec-crop")]
 
 
 def test_детекция_без_записи_обновляет_вложение_на_лучший_кадр(tmp_path: Path) -> None:

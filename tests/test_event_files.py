@@ -218,3 +218,42 @@ def test_кадр_камеры_без_источника_камер_не_рон�
 
     asyncio.run(go())
     assert files.find("a1") is None
+
+
+def test_позднее_обновление_не_затирается_ранним_сохранением_и_cache_header(tmp_path) -> None:
+    """Ревью 0.7.27: гонка `ThreadPoolExecutor` (`start` vs `object_best`) сериализована, а без `?v=` нет 7-дневного кэша."""
+    files = ef.EventFiles(PlainHost(tmp_path), _Journal())
+    frame = {"id": "ev-race", "access": "cam1", "source": "motion", "event": "person"}
+
+    orig_run = files._env.run
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def gated_run(fn: Any, *args: Any) -> Any:
+        if fn == files._save and args[-1] == b"old-start":  # noqa: SLF001
+            first_started.set()
+            await release_first.wait()
+        return await orig_run(fn, *args)
+
+    async def go() -> None:
+        files._env.run = gated_run  # type: ignore[method-assign]
+        files.on_event(frame, ("image/jpeg", b"old-start"))
+        await first_started.wait()
+        files.on_event(frame, ("image/jpeg", b"new-best"))
+        release_first.set()
+        await asyncio.gather(*files._env._tasks)  # noqa: SLF001
+
+    asyncio.run(go())
+    found = files.find("ev-race")
+    assert found is not None and found[0].read_bytes() == b"new-best"
+    assert files._journal.marks == [("cam1", "ev-race", {"type": "image/jpeg", "bytes": 8})]  # noqa: SLF001
+
+    class _Coord:
+        data = {"tiles": []}
+        env = FakeHost(tmp_path)
+        event_files = files
+
+    no_ver = asyncio.run(relay_api.handle(_Coord(), {"method": "GET", "path": "/api/event-file?id=ev-race"}))
+    with_ver = asyncio.run(relay_api.handle(_Coord(), {"method": "GET", "path": "/api/event-file?id=ev-race&v=8"}))
+    assert no_ver["cacheControl"] == "private, no-cache"
+    assert with_ver["cacheControl"] == "private, max-age=604800"

@@ -362,6 +362,17 @@ def _py39_compat_offences(path: Path) -> list[str]:
             continue
         if (match_cls and isinstance(node, match_cls)) or (alias_cls and isinstance(node, alias_cls)) or (trystar_cls and isinstance(node, trystar_cls)):
             found.append(f"L{node.lineno}: Python 3.10+ syntax {type(node).__name__}")
+        elif isinstance(node, ast.ExceptHandler) and node.type is not None:
+            caught: list[str] = []
+            for sub in ast.walk(node.type):
+                if isinstance(sub, ast.Name):
+                    caught.append(sub.id)
+                elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name):
+                    caught.append(f"{sub.value.id}.{sub.attr}")
+            if "TimeoutError" in caught and "asyncio.TimeoutError" not in caught:
+                found.append(f"L{node.lineno}: TimeoutError without asyncio.TimeoutError (Python 3.9)")
+        elif path.name == "link.py" and isinstance(node, ast.AsyncWith):
+            found.append(f"L{node.lineno}: async with on aiohttp WS breaks aiohttp 3.7")
         elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr) and id(node) not in ann_ids:
             if _is_runtime_type_operand(node.left) or _is_runtime_type_operand(node.right):
                 found.append(f"L{node.lineno}: runtime PEP 604 union `|`")

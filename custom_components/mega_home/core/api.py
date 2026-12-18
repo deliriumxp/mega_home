@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from urllib.parse import quote
@@ -180,7 +181,7 @@ class ManagerClient:
                 # the content type is not trusted.
                 body = await response.read() if raw else await response.json(content_type=None)
                 return response.status, body
-        except (aiohttp.ClientError, TimeoutError) as err:
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as err:  # noqa: UP041 - 3.9/3.10 keep these distinct
             raise ManagerError(str(err) or "manager did not answer in time") from err
         except ValueError as err:
             raise ManagerError("manager answered with non-JSON content") from err

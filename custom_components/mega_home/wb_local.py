@@ -34,13 +34,16 @@ def _serial_from_hostname() -> str | None:
     return None
 
 
-def _is_wb_host() -> bool:
+def is_wb_host() -> bool:
     try:
         if WB_RELEASE.is_file():
             return True
     except OSError:
         pass
     return socket.gethostname().lower().startswith("wirenboard")
+
+
+_is_wb_host = is_wb_host
 
 
 async def detect(port: int = DEFAULT_PORT, host: str = "127.0.0.1") -> dict[str, Any] | None:
@@ -76,12 +79,16 @@ async def detect(port: int = DEFAULT_PORT, host: str = "127.0.0.1") -> dict[str,
                     pass
     except MqttError as err:
         msg = str(err)
-        if any(marker in msg for marker in _AUTH_ERRORS) and _is_wb_host():
+        if any(marker in msg for marker in _AUTH_ERRORS) and is_wb_host():
             services.register(SERVICE_NAME, port, bundle_guard=_manager_only)
             return {"host": SERVICE_NAME, "port": port, "auth_required": True, "serial": _serial_from_hostname()}
+        if is_wb_host() and port == DEFAULT_PORT:
+            services.register(SERVICE_NAME, port, bundle_guard=_manager_only)
         LOGGER.debug("Local WB MQTT unavailable: %s", err)
         return None
     except OSError as err:
+        if is_wb_host() and port == DEFAULT_PORT:
+            services.register(SERVICE_NAME, port, bundle_guard=_manager_only)
         LOGGER.debug("Local WB MQTT unavailable: %s", err)
         return None
     finally:

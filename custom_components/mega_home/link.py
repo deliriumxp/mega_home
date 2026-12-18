@@ -57,6 +57,8 @@ class BaseLink:
         self._watch: Any = None
         # Качалка кадров `event` в сокет; живёт ровно одно подключение (`_attach_events`).
         self._event_pump: asyncio.Task[None] | None = None
+        self._wb_facts: dict[str, Any] | None = None
+        self._wb_retry: asyncio.Task[None] | None = None
 
     def _connection_params(self) -> tuple[str, str, bool]:
         raise NotImplementedError
@@ -82,9 +84,11 @@ class BaseLink:
         `LinkWatch.stop`) на потом — поверх уже поднятой новой записи.
         """
         event_pump = getattr(self, "_event_pump", None)
-        tasks = [task for task in (self._task, event_pump, *self._answers) if task is not None]
+        wb_retry = getattr(self, "_wb_retry", None)
+        tasks = [task for task in (self._task, event_pump, wb_retry, *self._answers) if task is not None]
         self._task = None
         self._event_pump = None
+        self._wb_retry = None
         self._answers.clear()
         for task in tasks:
             task.cancel()
@@ -115,7 +119,13 @@ class BaseLink:
                     last_unexpected = None
                     relink.connected()
                     LOGGER.info("Manager link is up")
-                    await socket.send_json(await self._hello())
+                    hello_frame = await self._hello()
+                    await socket.send_json(hello_frame)
+                    if hello_frame.get("wb") is None and wb_local.is_wb_host():
+                        wb_retry = getattr(self, "_wb_retry", None)
+                        if wb_retry is not None and not wb_retry.done():
+                            wb_retry.cancel()
+                        self._wb_retry = asyncio.ensure_future(self._retry_wb_hello(socket))
                     # Сессии инженера живут ровно столько, сколько это
                     # подключение: оборвался канал — TCP-соединения закрыты, и
                     # менеджер откроет заново (`stream.py`).
@@ -168,6 +178,10 @@ class BaseLink:
                     LOGGER.info("Manager link closed")
                 self._connected = False
                 self._detach_events()
+                wb_retry = getattr(self, "_wb_retry", None)
+                self._wb_retry = None
+                if wb_retry is not None and not wb_retry.done():
+                    wb_retry.cancel()
                 # Сущности менеджера без канала недоступны: управлять ими некому
                 # (`managed_entities.offline`); снимок придёт после подключения.
                 managed = getattr(self._coordinator, "managed", None)
@@ -399,10 +413,28 @@ class BaseLink:
 
     async def _wb(self) -> dict[str, Any] | None:
         try:
-            return await wb_local.detect()
+            facts = await wb_local.detect()
         except Exception as err:  # noqa: BLE001 - канал важнее подсказки
             LOGGER.debug("WB detection failed: %s", err)
-            return None
+            facts = None
+        if facts is not None:
+            self._wb_facts = facts
+            return facts
+        return getattr(self, "_wb_facts", None)
+
+    async def _retry_wb_hello(self, socket: Any) -> None:
+        """На контроллере Wiren Board дождаться старта mosquitto и переслать hello с фактами брокера."""
+        for delay in (2.0, 4.0, 8.0, 15.0, 30.0):
+            await asyncio.sleep(delay)
+            if not self._connected or socket.closed:
+                return
+            facts = await self._wb()
+            if facts is not None:
+                try:
+                    await socket.send_json(await self._hello())
+                except Exception as err:  # noqa: BLE001 - канал переподключится сам
+                    LOGGER.debug("Could not refresh hello with WB facts: %s", err)
+                return
 
     def _ha(self) -> dict[str, Any] | None:
         return None

@@ -147,3 +147,9 @@ def test_склейка_соседних_json_массивов_в_минутно
     fresh.add(frame(now - 1, [{"n": 4}]))
     after = fresh.list("dev1", 10, None)
     assert len(after) == 2 and after[0]["at"] == now - 1 and json.loads(after[0]["data"]["text"]) == [{"n": 4}]
+
+    # Два соседних пустых опроса `[]` + `[]` по-прежнему схлопываются в одну запись.
+    quiet = DeviceEventStore(FakeHost())
+    quiet.add(frame(now - 20, []))
+    quiet.add(frame(now - 10, []))
+    assert len(quiet.list("dev1", 10, None)) == 1

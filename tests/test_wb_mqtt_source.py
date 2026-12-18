@@ -332,3 +332,123 @@ def test_standalone_mqtt_source_читает_состояния_ошибки_и_
             await broker.stop()
 
     asyncio.run(scenario())
+
+
+def test_mqtt_source_строки_выключенный_диммер_переподписка_и_сброс_ошибки(tmp_path: Path, monkeypatch: Any) -> None:
+    """Ревью 0.7.27: строковые аргументы (`hvac_mode`), скрытая яркость у off-света, сброс retained при
+    переподключении и обновление топиков без мигания `unavailable`."""
+    from mega_home.standalone import mqtt_source
+
+    monkeypatch.setattr(mqtt_source.Relink, "next", lambda _self: 0.02)
+
+    async def scenario() -> None:
+        broker = _FakeBroker({
+            "/devices/wb-mr6c_88/controls/K1": b"1",
+            "/devices/wb-mdm3_176/controls/K1": b"0",
+            "/devices/wb-mdm3_176/controls/Channel 1": b"80",
+            "/devices/ac_1/controls/mode": b"heat",
+            "/devices/ac_1/controls/temp": b"22.4",
+            "/devices/ac_1/controls/temp/meta/error": b"r",
+        })
+        await broker.start()
+        host = PlainHost(tmp_path)
+        source = StandaloneSource(None, host)
+        events: list[tuple[str, str]] = []
+        try:
+            config = {
+                "house": {
+                    "mqtt": {
+                        "brokers": [
+                            {
+                                "id": "local",
+                                "host": "127.0.0.1",
+                                "port": broker.port,
+                                "entities": [
+                                    {
+                                        "entityId": "switch.wb_k1",
+                                        "state": {"topic": "/devices/wb-mr6c_88/controls/K1", "map": {"1": "on", "0": "off"}},
+                                        "commands": {"turn_on": [{"topic": "/devices/wb-mr6c_88/controls/K1/on", "payload": "1"}]},
+                                    },
+                                    {
+                                        "entityId": "light.wb_dim1",
+                                        "state": {"topic": "/devices/wb-mdm3_176/controls/K1", "map": {"1": "on", "0": "off"}},
+                                        "attributes": {
+                                            "brightness": {"topic": "/devices/wb-mdm3_176/controls/Channel 1", "scale": 2.55, "round": True},
+                                        },
+                                        "commands": {"turn_off": [{"topic": "/devices/wb-mdm3_176/controls/K1/on", "payload": "0"}]},
+                                    },
+                                    {
+                                        "entityId": "climate.ac1",
+                                        "availability": {"errorTopics": ["/devices/ac_1/controls/temp/meta/error"]},
+                                        "state": {"topic": "/devices/ac_1/controls/mode"},
+                                        "attributes": {
+                                            "temperature": {"topic": "/devices/ac_1/controls/temp", "number": True, "round": False},
+                                        },
+                                        "commands": {
+                                            "set_hvac_mode": [{"topic": "/devices/ac_1/controls/mode/on", "arg": "hvac_mode", "required": True}],
+                                        },
+                                    },
+                                ],
+                            }
+                        ]
+                    }
+                }
+            }
+            source.subscribe(["switch.wb_k1"], lambda eid, st: events.append((eid, st.state if st else "")))
+            source.apply(config)
+            await _wait_until(lambda: source.get("switch.wb_k1") and source.get("switch.wb_k1").state == "on")
+
+            # 1. Выключенный парный диммер не отдаёт `brightness` в атрибутах.
+            dim_off = source.get("light.wb_dim1")
+            assert dim_off.state == "off" and "brightness" not in dim_off.attributes
+
+            # 2. Включаем — brightness появляется.
+            await broker.push("/devices/wb-mdm3_176/controls/K1", b"1")
+            await _wait_until(lambda: source.get("light.wb_dim1").state == "on")
+            assert source.get("light.wb_dim1").attributes["brightness"] == 204
+
+            # 3. `climate.ac1` в ошибке, очищаем retained на брокере и перезапускаем клиента — ошибка уходит.
+            assert source.get("climate.ac1").state == "unavailable"
+            assert source.get("climate.ac1").attributes["temperature"] == 22.4
+            del broker.retained["/devices/ac_1/controls/temp/meta/error"]
+            for w in list(broker.writers):
+                w.close()
+            await _wait_until(lambda: source.get("climate.ac1").state == "heat")
+
+            # 4. Строковый аргумент без `map` (`set_hvac_mode: "cool"`) принимается, пустой — отклоняется.
+            await source.call("climate", "set_hvac_mode", {"entity_id": "climate.ac1", "hvac_mode": "cool"})
+            assert broker.published[-1] == ("/devices/ac_1/controls/mode/on", b"cool", False)
+            with pytest.raises(ops_commands.OpError) as bad_cmd:
+                await ops_commands.call(source, "climate", "set_hvac_mode", {"entity_id": "climate.ac1", "hvac_mode": ""})
+            assert "Home Assistant" not in bad_cmd.value.message
+
+            # 5. Добавление новой сущности в конфиг не роняет существующие сущности в `unavailable`.
+            events.clear()
+            broker.retained["/devices/wb-mr6c_88/controls/K2"] = b"1"
+            config2 = {
+                "house": {
+                    "mqtt": {
+                        "brokers": [
+                            {
+                                **config["house"]["mqtt"]["brokers"][0],
+                                "entities": [
+                                    *config["house"]["mqtt"]["brokers"][0]["entities"],
+                                    {
+                                        "entityId": "switch.wb_k2",
+                                        "state": {"topic": "/devices/wb-mr6c_88/controls/K2", "map": {"1": "on", "0": "off"}},
+                                    },
+                                ],
+                            }
+                        ]
+                    }
+                }
+            }
+            source.apply(config2)
+            await _wait_until(lambda: source.get("switch.wb_k2") and source.get("switch.wb_k2").state == "on")
+            assert ("switch.wb_k1", "unavailable") not in events
+        finally:
+            await source.async_stop()
+            await host.close()
+            await broker.stop()
+
+    asyncio.run(scenario())
