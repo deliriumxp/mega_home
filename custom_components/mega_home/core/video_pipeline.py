@@ -88,6 +88,7 @@ class CameraPipeline:
         opts = options if isinstance(options, dict) else {}
         self._people_enabled = isinstance(options, dict) and "person" in dict(motion._parse_classes(opts.get("classes")))
         self._person_active, self._active_objects = False, set()
+        self._active_frames: dict[str, dict[str, Any]] = {}
         self._person_tracker = BoxTracker()
         self._live_until = 0.0
         self._box_ttl_s = motion._number(opts, "boxTtlSec", 5.0, 1.0, 30.0)
@@ -109,7 +110,7 @@ class CameraPipeline:
 
     def emit(self, event: str, data: dict[str, Any], file: tuple[str, bytes] | None) -> None:
         # `local` — запись по движению и лента внутри дома видят событие без менеджера.
-        self.rec.publish(self.plan.id, SOURCE, event, data, local=True, file=file)
+        frame = self.rec.publish(self.plan.id, SOURCE, event, data, local=True, file=file)
         # Объект в окне движения (`person`, `animal`, `vehicle`…) — ярлык метки события и его снимок.
         state = data.get(event) if event not in ("motion", "face") else None
         if state == "start":
@@ -117,6 +118,8 @@ class CameraPipeline:
                 self._person_active = True
             else:
                 self._active_objects.add(event)
+            if self.record is None and isinstance(frame, dict):
+                self._active_frames[event] = frame
             self.note_live_change()
             if self.record is not None:
                 score = data.get("score")
@@ -128,6 +131,7 @@ class CameraPipeline:
                     self._person_tracker.clear()
             else:
                 self._active_objects.discard(event)
+            self._active_frames.pop(event, None)
             self.note_live_change()
             if self.record is not None:
                 ago = max(0.0, float(data.get("ago") or 0.0))
@@ -136,6 +140,10 @@ class CameraPipeline:
     def object_best(self, label: str, value: float, picture: bytes | None) -> None:
         if self.record is not None:
             self.record.events.update_best(label, picture, value)
+        elif picture and label in self._active_frames:
+            update = getattr(self.rec, "update_file", None)
+            if update is not None:
+                update(self._active_frames[label], ("image/jpeg", picture))
 
     def person_shot(self, picture: bytes) -> None:
         if self.record is not None:
@@ -424,6 +432,7 @@ class CameraPipeline:
         if run is not None:
             self.faces.close()
             run.close()
+            self._active_frames.clear()
             self._person_tracker.clear()
             self.note_live_change()
             self.rec.running(self.plan.id, SOURCE, False)

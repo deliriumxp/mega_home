@@ -42,6 +42,7 @@ class Mark:
     meta: dict[str, Any] = field(default_factory=dict)
     person: str | None = None
     picture: bytes | None = None
+    picture_owner: str | None = None
     has_frame: bool = False
     # Лёг ли кусок записи в окно; записано ли в файл то, что знаем сейчас.
     recorded: bool = False
@@ -69,12 +70,14 @@ class Mark:
         return out
 
 
-# Приоритет ярлыков для кадра события: человек не перекрывается машиной или животным в том же окне.
-_LABEL_PRIORITY = {"person": 3, "animal": 2, "vehicle": 1}
+# Приоритет ярлыков для кадра события: распознанное лицо > человек > животное > транспорт.
+_LABEL_PRIORITY = {"face": 4, "person": 3, "animal": 2, "vehicle": 1}
 
 
 def _can_own_picture(mark: Mark, name: str) -> bool:
     rank = _LABEL_PRIORITY.get(name, 0)
+    if _LABEL_PRIORITY.get(mark.picture_owner or "", 0) > rank:
+        return False
     return all(_LABEL_PRIORITY.get(other, 0) <= rank for other in mark.labels)
 
 
@@ -121,6 +124,7 @@ class EventMarks:
             return
         if picture and _can_own_picture(mark, name) and (added or scored or not had_score):
             mark.picture = picture
+            mark.picture_owner = name
             mark.has_frame = True
         mark.dirty = True
 
@@ -160,6 +164,7 @@ class EventMarks:
         if mark is None or name not in mark.labels or not picture or not _can_own_picture(mark, name):
             return
         mark.picture = picture
+        mark.picture_owner = name
         mark.has_frame = True
         mark.dirty = True
 
@@ -173,23 +178,50 @@ class EventMarks:
         pictured = bool(picture) and (scored or not had_score) and _can_own_picture(mark, name)
         if pictured:
             mark.picture = picture
+            mark.picture_owner = name
             mark.has_frame = True
         if scored or pictured:
             mark.dirty = True
 
-    def identify(self, name: str, at: float) -> None:
-        """Подписать окно кадра, даже если за время распознавания открылось следующее."""
-        mark = next((m for m in reversed(self.marks) if m.start <= at and (m.stop is None or at <= m.stop)), None)
+    def _find_mark(self, at: float) -> Mark | None:
+        exact = next((m for m in reversed(self.marks) if m.start <= at and (m.stop is None or at <= m.stop)), None)
+        if exact is not None:
+            return exact
+        # Кадр распознавания лица может опережать открытие окна движения на доли секунды (детектор ждёт 2 кадра).
+        return next((m for m in reversed(self.marks) if m.start - 2.0 <= at and (m.stop is None or at <= m.stop)), None)
+
+    def identify(self, name: str, at: float, picture: bytes | None = None, score: float | None = None) -> None:
+        """Подписать окно кадра, зафиксировать момент и снимок распознанного лица (приоритетнее детекции объекта)."""
+        mark = self._find_mark(at)
         if not name or mark is None:
             return
-        # Ярлык нужен фильтру архива. Событие датчика людей и его интервалы не создаём.
+        changed = False
         if "person" not in mark.labels:
             mark.labels.append("person")
+            changed = True
         existing = [part.strip() for part in (mark.person or "").split(",") if part.strip()]
         if name not in existing:
             existing.append(name)
             mark.person = ", ".join(existing)
+            changed = True
+        at_ms = int(max(at, mark.start) * 1000)
+        pairs = mark.spans.setdefault("face", [])
+        if not pairs or (pairs[-1][1] is not None and at_ms > pairs[-1][1]):
+            stop_ms = None if mark.stop is None else max(int(mark.stop * 1000), at_ms)
+            pairs.append([at_ms, stop_ms])
+            changed = True
+        scored = self._raise_score(mark, "face", score)
+        if picture and (mark.picture_owner != "face" or scored):
+            mark.picture = picture
+            mark.picture_owner = "face"
+            mark.has_frame = True
+            changed = True
+        if changed or scored:
             mark.dirty = True
+
+    def unidentify(self, at: float) -> None:
+        """Закрыть открытый интервал распознанного лица на метке окна."""
+        self.unlabel("face", at)
 
     def recorded(self, start: float, stop: float, pre_s: float, post_s: float) -> None:
         """Кусок записи `[start, stop]` лёг в хранилище: метки, чьё окно с запасом он задевает, — записанные."""

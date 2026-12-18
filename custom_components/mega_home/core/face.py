@@ -49,6 +49,7 @@ _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "step_s": ("stepSec", 1.0, 0.2, 10.0, False),
     "idle_step_s": ("idleStepSec", 1.5, 0.2, 10.0, False),
     "same_score": ("sameScore", 0.55, 0.2, 0.95, False),
+    "shot_width": ("shotWidth", 480, 160, 1280, True),
 }
 # Параметры детекции и очереди лиц из конфига менеджера (единая таблица имён, умолчаний и границ).
 FaceTune: Any = make_dataclass("FaceTune", [(a, int if s[4] else float, s[1]) for a, s in _TUNE_SPEC.items()], frozen=True)
@@ -197,6 +198,32 @@ def _crop_face_jpeg(rgb: Any, fbox: tuple[float, float, float, float], size: int
     crop = rgb.crop((l, t, r, b)).resize((size, size), getattr(Image, "Resampling", Image).BILINEAR)
     buf = io.BytesIO()
     crop.save(buf, format="JPEG", quality=82)
+    return buf.getvalue()
+
+
+def _event_shot_jpeg(rgb: Any, fbox: tuple[float, float, float, float], width: int = 480, quality: int = 80) -> bytes:
+    """Кадр 16:9 вокруг распознанного лица (голова и плечи) → JPEG для события записи."""
+    from PIL import Image  # noqa: PLC0415
+
+    w_px, h_px = rgb.size
+    x0, y0, x1, y1 = fbox
+    bw, bh = max(x1 - x0, 1.0), max(y1 - y0, 1.0)
+    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    aspect = 16 / 9
+    h = min(max(max(bw, bh) * 3.5, h_px * 0.45), float(h_px), w_px / aspect)
+    w = h * aspect
+    left = min(max(cx - w / 2.0, 0.0), w_px - w)
+    lo, hi = y1 + bh * 0.25 - h, y0 - bh * 0.35
+    top = min(max(cy + bh * 0.35 - h / 2.0, lo), hi) if lo <= hi else cy - h / 2.0
+    top = min(max(top, 0.0), h_px - h)
+    l, t, r, b = int(left), int(top), int(left + w), int(top + h)
+    if r - l < 8 or b - t < 8:
+        return b""
+    crop = rgb.crop((l, t, r, b))
+    if crop.width > width:
+        crop = crop.resize((width, round(width * crop.height / crop.width)), getattr(Image, "Resampling", Image).BILINEAR)
+    buf = io.BytesIO()
+    crop.save(buf, format="JPEG", quality=quality)
     return buf.getvalue()
 
 
@@ -399,6 +426,10 @@ def recognize_jpeg(np: Any, raw: bytes, profiles: tuple[dict[str, Any], ...], th
             best_by_pid[pid] = (sc, idx)
         else:
             item["match"] = None
+
+    for item, (_, fbox, _) in zip(items, eligible):
+        if item["match"] is not None:
+            item["shot"] = _event_shot_jpeg(rgb, fbox, width=cfg.shot_width)
 
     primary = next((it for it in items if it["match"] is not None), items[0])
     return {

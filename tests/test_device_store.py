@@ -140,3 +140,10 @@ def test_склейка_соседних_json_массивов_в_минутно
     assert len(events) == 2
     assert json.loads(events[0]["data"]["text"]) == [{"n": 3}]
     assert json.loads(events[1]["data"]["text"]) == [{"n": 1}, {"n": 2}]
+
+    # Пустой ответ `[]` не склеивается с пришедшим позже непустым: иначе метка `at` пачки отстаёт на десятки секунд.
+    fresh = DeviceEventStore(FakeHost())
+    fresh.add(frame(now - 30, []))
+    fresh.add(frame(now - 1, [{"n": 4}]))
+    after = fresh.list("dev1", 10, None)
+    assert len(after) == 2 and after[0]["at"] == now - 1 and json.loads(after[0]["data"]["text"]) == [{"n": 4}]

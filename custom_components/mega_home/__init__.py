@@ -355,6 +355,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MegaHomeConfigEntry) -> 
 
     coordinator.recorder = Recorder(
         coordinator.env, coordinator.events.subscribe, coordinator.events.publish, coordinator.events.running,
+        coordinator.event_files.on_event,
     )
     if coordinator.data:
         coordinator.recorder.apply(coordinator.data)

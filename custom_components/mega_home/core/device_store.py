@@ -159,6 +159,8 @@ def _coalesce_json_array(prev: dict[str, Any], entry: dict[str, Any]) -> bool:
         return False
     if not isinstance(left, list) or not isinstance(right, list):
         return False
+    if not left:
+        return False
     if not right:
         return True
     merged_data = {**prev_data, "text": json.dumps(left + right, separators=(",", ":"))}

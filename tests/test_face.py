@@ -124,6 +124,7 @@ def test_recognize_jpeg_вырезает_миниатюру_из_pil_image_и_в
 
     res = face.recognize_jpeg(np, buf.getvalue(), (), threshold=0.35)
     assert res["match"] is None
+    assert "shot" not in res["faces"][0]
     assert res["face"] == {"w": 80, "h": 90, "score": 0.92, "box": [0.3438, 0.2917, 0.25, 0.375]}
     assert len(res["vector"]) == 512
     assert isinstance(res["crop"], bytes) and res["crop"].startswith(b"\xff\xd8")
@@ -131,9 +132,14 @@ def test_recognize_jpeg_вырезает_миниатюру_из_pil_image_и_в
     assert crop_img.size == (160, 160)
 
     matched = face.recognize_jpeg(
-        np, buf.getvalue(), ({"id": "f_1", "name": "Иван", "vectors": [res["vector"]]},), threshold=0.35,
+        np, buf.getvalue(), ({"id": "f_1", "name": "Иван", "vectors": [res["vector"]]},),
+        tune=face.tune_of({"threshold": 0.35, "shotWidth": 240}),
     )
     assert matched["match"] is not None and matched["match"]["id"] == "f_1" and matched["match"]["score"] >= 0.99
+    shot = matched["faces"][0]["shot"]
+    assert isinstance(shot, bytes) and shot.startswith(b"\xff\xd8")
+    shot_img = Image.open(io.BytesIO(shot))
+    assert shot_img.width <= 240 and abs(shot_img.width / shot_img.height - 16 / 9) < 0.08
 
 
 def test_битый_вектор_в_video_faces_не_роняет_раздел_и_датчик_лица_сбрасывается_на_stop() -> None:
@@ -232,11 +238,15 @@ def test_конвейер_ведёт_независимые_датчики_не�
         ),
         face_sem=asyncio.Semaphore(1),
         sightings=sightings,
-        publish=lambda _cid, _src, ev, data, **_kw: published.append((ev, data)),
+        publish=lambda _cid, _src, ev, data, **kw: published.append((ev, data, kw.get("file"))),
     )
     plan = SimpleNamespace(id="onvif-door", streams={}, detect=SimpleNamespace(params={"face": {"threshold": 0.5}, "motionEvents": False}), record=None)
     pipe = video_pipeline.CameraPipeline(rec, plan, Path("/tmp"))
-    pipe.record = SimpleNamespace(events=SimpleNamespace(identify=lambda name, at: identified.append(name)))
+    unidentified: list[float] = []
+    pipe.record = SimpleNamespace(events=SimpleNamespace(
+        identify=lambda name, at, picture=None, score=None: identified.append((name, picture, score)),
+        unidentify=lambda at: unidentified.append(at),
+    ))
     pipe._loops = {}
 
     pipe.frame.put(b"fake")
@@ -253,7 +263,7 @@ def test_конвейер_ведёт_независимые_датчики_не�
             "detMs": 10.0, "recMs": 20.0, "spent": 0.03, "bestScore": 0.9,
             "face": {"w": 60, "h": 60, "score": 0.9},
             "faces": [
-                {"match": {"id": "p1", "name": "Иван", "score": 0.9}, "bestScore": 0.9, "face": {"w": 60, "h": 60, "score": 0.9}, "vector": v_ivan, "crop": b"i"},
+                {"match": {"id": "p1", "name": "Иван", "score": 0.9}, "bestScore": 0.9, "face": {"w": 60, "h": 60, "score": 0.9}, "vector": v_ivan, "crop": b"i", "shot": b"i-shot"},
                 {"match": None, "bestScore": 0.3, "face": {"w": 50, "h": 50, "score": 0.8}, "vector": v_maria_1, "crop": b"m1"},
                 {"match": None, "bestScore": 0.1, "face": {"w": 55, "h": 55, "score": 0.85}, "vector": v_stranger, "crop": b"s1"},
             ],
@@ -262,8 +272,8 @@ def test_конвейер_ведёт_независимые_датчики_не�
             "detMs": 12.0, "recMs": 25.0, "spent": 0.04, "bestScore": 0.92,
             "face": {"w": 64, "h": 64, "score": 0.92},
             "faces": [
-                {"match": {"id": "p1", "name": "Иван", "score": 0.9}, "bestScore": 0.9, "face": {"w": 60, "h": 60, "score": 0.9}, "vector": v_ivan, "crop": b"i"},
-                {"match": {"id": "p2", "name": "Мария", "score": 0.92}, "bestScore": 0.92, "face": {"w": 64, "h": 64, "score": 0.92}, "vector": v_maria_2, "crop": b"m2"},
+                {"match": {"id": "p1", "name": "Иван", "score": 0.9}, "bestScore": 0.9, "face": {"w": 60, "h": 60, "score": 0.9}, "vector": v_ivan, "crop": b"i", "shot": b"i-shot-2"},
+                {"match": {"id": "p2", "name": "Мария", "score": 0.92}, "bestScore": 0.92, "face": {"w": 64, "h": 64, "score": 0.92}, "vector": v_maria_2, "crop": b"m2", "shot": b"m-shot"},
                 {"match": None, "bestScore": 0.1, "face": {"w": 70, "h": 70, "score": 0.9}, "vector": v_stranger, "crop": b"s2"},
             ],
         },
@@ -305,9 +315,13 @@ def test_конвейер_ведёт_независимые_датчики_не�
 
     asyncio.run(scenario())
     assert times == [0, 0.5, 1, 1.5, 2, 3, 4, 5]
-    assert identified == ["Иван", "Иван", "Мария"]
-    starts = [d for ev, d in published if ev == "face" and d["face"] == "start"]
-    assert [(d["personId"], d["name"]) for d in starts] == [("p1", "Иван"), ("p2", "Иван, Мария")]
+    assert identified == [("Иван", b"i-shot", 0.9), ("Иван", b"i-shot-2", 0.9), ("Мария", b"m-shot", 0.92)]
+    assert len(unidentified) == 1
+    starts = [(d, f) for ev, d, f in published if ev == "face" and d["face"] == "start"]
+    assert [(d["personId"], d["name"], f) for d, f in starts] == [
+        ("p1", "Иван", ("image/jpeg", b"i-shot")),
+        ("p2", "Иван, Мария", ("image/jpeg", b"m-shot")),
+    ]
 
     # В sightings: Иван, Мария и ровно ОДИН незнакомец (лучший кроп 70×70); профиль Марии с попытки 1 не попал как незнакомец.
     items = sightings.list()
@@ -316,7 +330,7 @@ def test_конвейер_ведёт_независимые_датчики_не�
     assert len(unknown_items) == 1 and unknown_items[0]["w"] == 70
 
     pipe.faces.close()
-    stops = [d["personId"] for ev, d in published if ev == "face" and d["face"] == "stop"]
+    stops = [d["personId"] for ev, d, _f in published if ev == "face" and d["face"] == "stop"]
     assert stops == ["p1", "p2"]
     assert published[-2][1]["name"] == "Мария"
     assert published[-1][1]["empty"] is True

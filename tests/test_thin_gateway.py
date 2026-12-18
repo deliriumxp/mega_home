@@ -657,6 +657,10 @@ def test_размер_ядра_не_растёт_прикладной_логик
     и детектора движения (`core/native_nn.py`, `core/native_graph.py`, C-библиотеки `_megann_*.so` для
     x86_64 AVX2/SSE2 и aarch64 NEON, вызов из `nn.py`, `motion_detector.py`, `person.py`, ограниченный
     пул буферов и проверка границ графа). Замер — 16 935; планка — +40.
+    ⚠ 16 975 → 17 051 (0.7.25), п. 2 закрытого списка — кадр 16:9 и интервал `spans.face` распознанного лица
+    на метке записи (`face.py`, `face_watch.py`, `recorder_events.py`), обновление вложения лучшим кадром
+    объекта для камер без собственной записи (`video_pipeline.py`, `recorder.py`) и отказ склейки пустого
+    ответа со следующей пачкой (`device_store.py`). Замер — 17 011; планка — +40.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 16975
+    assert total <= 17051

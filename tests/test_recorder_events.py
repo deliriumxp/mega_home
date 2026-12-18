@@ -242,6 +242,7 @@ def test_интервалы_человека_внутри_окна_движен�
             [int((BASE + 10) * 1000), int((BASE + 28) * 1000)],
             [int((BASE + 70) * 1000), int((BASE + 95) * 1000)],
         ],
+        "face": [[int((BASE + 71) * 1000), int((BASE + 95) * 1000)]],
     }
 
 
@@ -331,3 +332,45 @@ def test_events_отбирает_по_именам_persons_до_лимита_и_
     assert [r.get("person") for r in only_kirill] == ["Кирилл, Анна"]
     assert len(anna_animal) == 2 and {"animal" in r["labels"] for r in anna_animal} == {True, False}
     assert nobody == []
+
+
+def test_распознанное_лицо_заменяет_кадр_пишет_интервал_и_не_перетирается_объектом(tmp_path: Path) -> None:
+    camera = _camera(tmp_path)
+    _motion(camera, True, BASE)
+    camera.events.recorded(BASE, BASE + 120, camera.spec.pre_s, camera.spec.post_s)
+    camera.events.label("person", b"person-far", BASE + 10, score=0.75)
+    camera.events.identify("Кирилл", BASE + 30, picture=b"face-1", score=0.52)
+    camera.events.update_best("person", b"person-back", 0.95)
+    camera.events.update_picture("person", b"person-2")
+    _flush(camera)
+    [row1] = recorder_events.read(camera.index.root, BASE - 60, BASE + 180)
+    pic_path = recorder_events.picture(camera.index.root, row1["id"])
+    assert pic_path is not None and pic_path.read_bytes() == b"face-1"
+    assert row1["spans"]["face"] == [[int((BASE + 30) * 1000), None]]
+    assert row1["scores"] == {"person": 0.95, "face": 0.52}
+
+    # Более уверенное совпадение обновляет кадр лица; менее уверенное не портит лучший кадр.
+    camera.events.identify("Кирилл", BASE + 32, picture=b"face-2", score=0.71)
+    camera.events.identify("Кирилл", BASE + 33, picture=b"face-3", score=0.45)
+    camera.events.unidentify(BASE + 34)
+    _flush(camera)
+    [row2] = recorder_events.read(camera.index.root, BASE - 60, BASE + 180)
+    assert pic_path.read_bytes() == b"face-2"
+    assert row2["spans"]["face"] == [[int((BASE + 30) * 1000), int((BASE + 34) * 1000)]]
+    assert row2["scores"]["face"] == 0.71
+    _motion(camera, False, BASE + 40)
+    _flush(camera)
+
+    # Кадр лица на доли секунды раньше открытия движения всё равно подписывает окно; закрытое окно не оставляет открытый span.
+    _motion(camera, True, BASE + 100)
+    camera.events.identify("Анна", BASE + 99.5, picture=b"anna-early", score=0.6)
+    _motion(camera, False, BASE + 105)
+    camera.events.identify("Анна", BASE + 102, picture=b"anna-late", score=0.8)
+    camera.events.recorded(BASE + 100, BASE + 110, camera.spec.pre_s, camera.spec.post_s)
+    _flush(camera)
+    rows = recorder_events.read(camera.index.root, BASE + 90, BASE + 120)
+    assert len(rows) == 1
+    assert rows[0]["person"] == "Анна"
+    assert rows[0]["spans"]["face"] == [[int((BASE + 100) * 1000), int((BASE + 105) * 1000)]]
+    anna_pic = recorder_events.picture(camera.index.root, rows[0]["id"])
+    assert anna_pic is not None and anna_pic.read_bytes() == b"anna-late"

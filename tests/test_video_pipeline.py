@@ -212,6 +212,21 @@ def test_своя_детекция_открывает_окно_записи_бе
     assert published[-1] == ("onvif-aa", "motion", "motion", {"state": "start", "share": 0.1}, True, None)
 
 
+def test_детекция_без_записи_обновляет_вложение_на_лучший_кадр(tmp_path: Path) -> None:
+    updated: list[tuple[dict, tuple[str, bytes]]] = []
+    recorder, _published = _recorder(tmp_path)
+    recorder.publish = lambda access, source, event, data, **_kw: {"id": "ev-1", "access": access, "source": source, "event": event, "data": data}
+    recorder.update_file = lambda frame, file: updated.append((frame, file))
+    pipeline = CameraPipeline(recorder, _plan(DETECT_ONLY), tmp_path / ".cache")
+    assert pipeline.record is None
+    pipeline.emit("person", {"person": "start", "score": 0.62}, ("image/jpeg", b"first"))
+    pipeline.object_best("person", 0.91, b"better")
+    pipeline.emit("person", {"person": "stop", "ago": 1.0}, None)
+    pipeline.object_best("person", 0.95, b"after-stop")
+    assert len(updated) == 1
+    assert updated[0][0]["id"] == "ev-1" and updated[0][1] == ("image/jpeg", b"better")
+
+
 def test_сила_движения_в_ряду_своей_камеры(tmp_path: Path) -> None:
     recorder, _published = _recorder(tmp_path)
     pipeline = CameraPipeline(recorder, _plan(CAMERA), tmp_path / ".cache")

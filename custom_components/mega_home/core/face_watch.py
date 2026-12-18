@@ -38,6 +38,7 @@ class FaceWatch:
         self.names: dict[str, str] = {}
         self.boxes: dict[str, list[float]] = {}
         self.seen: dict[str, float] = {}
+        self.seen_at: dict[str, float] = {}
         self.known: dict[str, Any] = {}
         self.unknown: list[dict[str, Any]] = []
 
@@ -73,7 +74,10 @@ class FaceWatch:
     def _leave(self, pid: str) -> None:
         self.names.pop(pid)
         self.seen.pop(pid, None)
+        last_at = self.seen_at.pop(pid, None)
         self.boxes.pop(pid, None)
+        if not self.names and self.pipe.record is not None:
+            self.pipe.record.events.unidentify(last_at if last_at is not None else time.time())
         remaining = {"name": ", ".join(self.names.values())} if self.names else {"empty": True}
         self.pipe.emit("face", {"face": "stop", "personId": pid, **remaining}, None)
 
@@ -187,15 +191,17 @@ class FaceWatch:
                 self._save(item)
             self.known[pid] = vec
             self.seen[pid] = now
+            self.seen_at[pid] = at
             if info.get("box"):
                 matched_named[pid] = info["box"]
+            shot = item.get("shot") or None
             if self.pipe.record is not None:
-                self.pipe.record.events.identify(name, at)
+                self.pipe.record.events.identify(name, at, picture=shot, score=float(match["score"]))
             if pid not in self.names:
                 self.names[pid] = name
                 self.pipe.emit("face", {
                     "face": "start", "personId": pid, "name": ", ".join(self.names.values()), "score": match["score"],
-                }, None)
+                }, ("image/jpeg", shot) if shot else None)
 
         for box in result.get("boxOnly") or ():
             visible_new.append(box)
