@@ -81,6 +81,8 @@ def load_config(path: Path) -> DaemonConfig:
 
 
 async def _run(config: DaemonConfig, *, check_only: bool = False) -> None:
+    if check_only:
+        _import_all_runtime_modules()
     coordinator = StandaloneCoordinator(
         config.storage_dir,
         config.manager_url,
@@ -109,6 +111,20 @@ async def _run(config: DaemonConfig, *, check_only: bool = False) -> None:
     finally:
         DAEMON_LOG.info("Остановка Mega Home")
         await coordinator.async_stop()
+
+
+def _import_all_runtime_modules() -> None:
+    """Импортировать модули службы без HA, чтобы `--check` ловил отложенные импорты на контроллере."""
+    import importlib
+
+    modules = ["mega_home.link", "mega_home.host_system", "mega_home.setup_key"]
+    for sub in ("core", "standalone"):
+        modules.append(f"mega_home.{sub}")
+        for path in sorted((PACKAGE_DIR / sub).glob("*.py")):
+            if path.stem != "__init__":
+                modules.append(f"mega_home.{sub}.{path.stem}")
+    for name in modules:
+        importlib.import_module(name)
 
 
 def main(argv: list[str] | None = None) -> int:

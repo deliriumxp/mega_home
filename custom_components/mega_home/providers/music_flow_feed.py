@@ -14,6 +14,7 @@ import contextlib
 import sys
 from array import array
 from collections.abc import Awaitable, Callable
+from typing import Optional
 
 from .music_fade import FRAME_BYTES
 from ..core.const import LOGGER
@@ -35,7 +36,7 @@ PREFETCH_WAIT_S = 2.0
 # Кусок тишины, пока новый элемент открывается.
 SILENCE_MS = 100
 
-Opened = tuple[FlowProcess, bytes] | None
+Opened = Optional[tuple[FlowProcess, bytes]]
 Opener = Callable[[MediaItem, float], Awaitable[Opened]]
 
 

@@ -138,12 +138,12 @@ def test_сквозная_работа_и_самообновление(tmp_path:
         (pkg_dir / "daemon.py").write_text("# stub\n", "utf-8")
 
         new_files = {
-            "manifest.json": json.dumps({"version": "0.7.23"}).encode("utf-8"),
+            "manifest.json": json.dumps({"version": "99.0.0"}).encode("utf-8"),
             "__init__.py": b"# updated\n",
             "daemon.py": b"# updated daemon\n",
         }
         integ_manifest = {
-            "version": "0.7.23",
+            "version": "99.0.0",
             "files": [
                 {"path": path, "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)}
                 for path, content in new_files.items()
@@ -277,11 +277,11 @@ def test_сквозная_работа_и_самообновление(tmp_path:
                     assert cfg_json["home"]["name"] == "Тестовый дом"
                     assert cfg_json["integration"]["version"] == INTEGRATION_VERSION
 
-            update_result = await coord.self_update("0.7.23")
+            update_result = await coord.self_update("99.0.0")
             assert update_result["installing"] is True
             assert update_result["restarting"] is True
-            assert update_result["onDisk"] == "0.7.23"
-            assert json.loads((pkg_dir / "manifest.json").read_text("utf-8"))["version"] == "0.7.23"
+            assert update_result["onDisk"] == "99.0.0"
+            assert json.loads((pkg_dir / "manifest.json").read_text("utf-8"))["version"] == "99.0.0"
             assert (pkg_dir / "daemon.py").read_bytes() == new_files["daemon.py"]
             await asyncio.wait_for(restarted.wait(), timeout=5.0)
         finally:
@@ -290,3 +290,126 @@ def test_сквозная_работа_и_самообновление(tmp_path:
             await runner.cleanup()
 
     asyncio.run(run())
+
+
+def _is_runtime_type_operand(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant) and node.value is None:
+        return True
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+        return node.value.id in {
+            "dict", "list", "tuple", "set", "frozenset", "type",
+            "Callable", "Awaitable", "Mapping", "Sequence",
+            "Iterable", "Iterator", "AsyncIterator", "Coroutine",
+        }
+    if isinstance(node, ast.Name) and re.match(r"^[A-Z][a-z]", node.id):
+        return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _is_runtime_type_operand(node.left) or _is_runtime_type_operand(node.right)
+    return False
+
+
+def _py39_compat_offences(path: Path) -> list[str]:
+    tree = ast.parse(path.read_text("utf-8"), filename=path.name)
+    has_future = any(
+        isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names)
+        for n in tree.body
+    )
+    ann_ids: set[int] = set()
+    tc_ids: set[int] = set()
+
+    def mark(node: ast.AST, target: set[int]) -> None:
+        for child in ast.walk(node):
+            target.add(id(child))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If):
+            t = node.test
+            if (isinstance(t, ast.Name) and t.id == "TYPE_CHECKING") or (
+                isinstance(t, ast.Attribute) and t.attr == "TYPE_CHECKING"
+            ):
+                for stmt in node.body:
+                    mark(stmt, tc_ids)
+        if has_future:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.returns:
+                    mark(node.returns, ann_ids)
+                for arg in (
+                    *node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs,
+                    *([node.args.vararg] if node.args.vararg else []),
+                    *([node.args.kwarg] if node.args.kwarg else []),
+                ):
+                    if arg.annotation:
+                        mark(arg.annotation, ann_ids)
+            elif isinstance(node, ast.AnnAssign) and node.annotation:
+                mark(node.annotation, ann_ids)
+
+    found: list[str] = []
+    if not has_future and any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.AnnAssign)) for n in ast.walk(tree)):
+        found.append("missing `from __future__ import annotations`")
+
+    match_cls = getattr(ast, "Match", ())
+    alias_cls = getattr(ast, "TypeAlias", ())
+    trystar_cls = getattr(ast, "TryStar", ())
+    py310_typing = {
+        "TypeAlias", "Self", "Never", "TypeGuard", "ParamSpec", "Required",
+        "NotRequired", "override", "assert_never", "LiteralString", "TypeVarTuple", "Unpack", "Concatenate",
+    }
+    pillow_91 = {"Resampling", "Transform", "Transpose", "Dither", "Palette", "Quantize"}
+
+    for node in ast.walk(tree):
+        if id(node) in tc_ids:
+            continue
+        if (match_cls and isinstance(node, match_cls)) or (alias_cls and isinstance(node, alias_cls)) or (trystar_cls and isinstance(node, trystar_cls)):
+            found.append(f"L{node.lineno}: Python 3.10+ syntax {type(node).__name__}")
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr) and id(node) not in ann_ids:
+            if _is_runtime_type_operand(node.left) or _is_runtime_type_operand(node.right):
+                found.append(f"L{node.lineno}: runtime PEP 604 union `|`")
+        elif isinstance(node, ast.Call):
+            fn = node.func.id if isinstance(node.func, ast.Name) else ""
+            kws = {kw.arg for kw in node.keywords if kw.arg}
+            if fn == "dataclass" and (kws & {"slots", "kw_only", "match_args", "weakref_slot"}):
+                found.append(f"L{node.lineno}: dataclass({sorted(kws & {'slots', 'kw_only', 'match_args', 'weakref_slot'})})")
+            if fn == "zip" and "strict" in kws:
+                found.append(f"L{node.lineno}: zip(strict=...)")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            names = {a.name for a in node.names}
+            if (
+                (mod == "typing" and (names & py310_typing))
+                or (mod == "datetime" and "UTC" in names)
+                or (mod == "enum" and "StrEnum" in names)
+                or (mod == "asyncio" and (names & {"timeout", "timeout_at", "TaskGroup", "Runner", "Barrier"}))
+                or (mod == "itertools" and (names & {"pairwise", "batched"}))
+                or mod == "tomllib"
+            ):
+                found.append(f"L{node.lineno}: Python 3.10+ import from {mod}")
+        elif isinstance(node, ast.Import):
+            if any(a.name == "tomllib" for a in node.names):
+                found.append(f"L{node.lineno}: import tomllib")
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            base, attr = node.value.id, node.attr
+            if (
+                (base == "Image" and attr in pillow_91)
+                or (base == "asyncio" and attr in {"timeout", "timeout_at", "TaskGroup", "Runner", "Barrier"})
+                or (base == "datetime" and attr == "UTC")
+                or (base == "enum" and attr == "StrEnum")
+                or (base == "itertools" and attr in {"pairwise", "batched"})
+                or (base == "hashlib" and attr == "file_digest")
+            ):
+                found.append(f"L{node.lineno}: {base}.{attr}")
+    return found
+
+
+def test_совместимость_с_python_3_9_и_debian_bullseye() -> None:
+    """Замок: код автономной службы и ядра совместим с Python 3.9 и Pillow 8.1 на Debian 11 Bullseye."""
+    compat_files = [
+        DAEMON,
+        PACKAGE / "link.py",
+        PACKAGE / "host_system.py",
+        PACKAGE / "setup_key.py",
+        *sorted(STANDALONE_DIR.glob("*.py")),
+        *sorted((PACKAGE / "core").glob("*.py")),
+        PACKAGE / "providers" / "music_flow_feed.py",
+    ]
+    offences = {p.relative_to(PACKAGE).as_posix(): found for p in compat_files if (found := _py39_compat_offences(p))}
+    assert offences == {}

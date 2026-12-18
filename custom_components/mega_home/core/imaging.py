@@ -124,7 +124,7 @@ def render(source: Path, look: Look) -> bytes:
         image.draft("RGB", size)
         picture = ImageOps.exif_transpose(image).convert("RGB")
     if picture.size != size:
-        picture = picture.resize(size, Image.Resampling.LANCZOS)
+        picture = picture.resize(size, getattr(Image, "Resampling", Image).LANCZOS)
     if look.blur:
         # Радиус задан в пикселях ИСХОДНИКА (так его понимал и прежний расчёт
         # в браузере), поэтому на уменьшенной картинке он уменьшается вместе с ней.

@@ -120,7 +120,7 @@ def shot(
         return None
     image = src.crop((left, top, right, bottom)) if is_pil else Image.fromarray(src[top:bottom, left:right].copy())
     if image.width > width:
-        image = image.resize((width, round(width * image.height / image.width)), Image.Resampling.BILINEAR)
+        image = image.resize((width, round(width * image.height / image.width)), getattr(Image, "Resampling", Image).BILINEAR)
     out = io.BytesIO()
     image.save(out, "JPEG", quality=quality)
     return out.getvalue()
@@ -147,7 +147,7 @@ def _prepare_input(np: Any, src: Any, w_px: int, h_px: int, is_pil: bool, mw: in
     if is_pil:
         from PIL import Image  # noqa: PLC0415
 
-        resized = src.resize((nw, nh), Image.Resampling.BILINEAR)
+        resized = src.resize((nw, nh), getattr(Image, "Resampling", Image).BILINEAR)
         if nw == mw and nh == mh:
             rgb = np.asarray(resized, dtype=np.float32)
         else:

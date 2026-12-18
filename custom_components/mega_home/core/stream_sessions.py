@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import struct
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Union
 
 import aiohttp
 
@@ -442,4 +442,4 @@ def describe(err: Exception) -> str:
 
 
 # Одна из сессий: байтовый поток, датаграммы, WebSocket или HTTP-ответ.
-Session = TcpSession | UdpSession | WsSession | HttpSession
+Session = Union[TcpSession, UdpSession, WsSession, HttpSession]

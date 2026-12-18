@@ -13,7 +13,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Optional
 from urllib.parse import parse_qsl, quote, unquote
 
 from . import reduce as reduce_mod
@@ -30,7 +30,7 @@ MAX_SLOTS_PER_KEY = 800
 _TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}|\d{10,})$")
 _SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "x-api-key"})
 
-SlotData = dict[str, list[Any]] | None
+SlotData = Optional[dict[str, list[Any]]]
 FetchOne = Callable[[dict[str, Any], reduce_mod.Plan], Awaitable[dict[str, Any]]]
 
 

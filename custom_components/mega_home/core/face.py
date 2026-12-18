@@ -82,7 +82,7 @@ def detect(np: Any, det_model: dict[str, Any], img_rgb: Any, score_thr: float = 
     orig_w, orig_h = img_rgb.size
     scale = min(1.0, max_w / max(orig_w, orig_h))
     w, h = max(int(round(orig_w * scale)), 1), max(int(round(orig_h * scale)), 1)
-    small = img_rgb.resize((w, h), Image.Resampling.BILINEAR) if scale < 1.0 else img_rgb
+    small = img_rgb.resize((w, h), getattr(Image, "Resampling", Image).BILINEAR) if scale < 1.0 else img_rgb
     pw, ph = (w + 31) // 32 * 32, (h + 31) // 32 * 32
     arr = np.zeros((3, ph, pw), dtype=np.float32)
     arr[:, :h, :w] = np.asarray(small, dtype=np.float32)[:, :, ::-1].transpose(2, 0, 1)
@@ -125,7 +125,7 @@ def align(np: Any, img_rgb: Any, pts: Any) -> Any:
         a_rows.append((dy, dx, 0.0, 1.0))
         b_rows.append(float(sy))
     a, b, tx, ty = np.linalg.lstsq(np.array(a_rows, np.float32), np.array(b_rows, np.float32), rcond=None)[0]
-    return img_rgb.transform((112, 112), Image.Transform.AFFINE, (float(a), float(-b), float(tx), float(b), float(a), float(ty)), resample=Image.Resampling.BILINEAR)
+    return img_rgb.transform((112, 112), getattr(Image, "Transform", Image).AFFINE, (float(a), float(-b), float(tx), float(b), float(a), float(ty)), resample=getattr(Image, "Resampling", Image).BILINEAR)
 
 
 def embed(np: Any, rec_model: dict[str, Any], aligned_rgb: Any) -> Any:
@@ -194,7 +194,7 @@ def _crop_face_jpeg(rgb: Any, fbox: tuple[float, float, float, float], size: int
     b = min(h, int(round(cy + half * 0.9)))
     if r - l < 8 or b - t < 8:
         return b""
-    crop = rgb.crop((l, t, r, b)).resize((size, size), Image.Resampling.BILINEAR)
+    crop = rgb.crop((l, t, r, b)).resize((size, size), getattr(Image, "Resampling", Image).BILINEAR)
     buf = io.BytesIO()
     crop.save(buf, format="JPEG", quality=82)
     return buf.getvalue()
