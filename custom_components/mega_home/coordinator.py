@@ -39,7 +39,8 @@ from .core.photos import PhotoStore, photo_keys, prune_dir
 from .core.topics import APP as TOPIC_APP, Topics
 from .core import go2rtc_embed
 
-type MegaHomeConfigEntry = ConfigEntry["MegaHomeCoordinator"]
+# Не PEP 695 (`type ... =`): `standalone/update.py` компилирует все `.py` пакета на Python 3.9 (Wiren Board).
+MegaHomeConfigEntry = ConfigEntry["MegaHomeCoordinator"]
 
 # Потолок одной иконки сценария: PNG `ICON_SIZE` весит единицы килобайт.
 MAX_ICON_BYTES = 256 * 1024

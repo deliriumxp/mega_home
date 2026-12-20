@@ -413,6 +413,18 @@ def _py39_compat_offences(path: Path) -> list[str]:
     return found
 
 
+def test_синтаксис_всего_пакета_совместим_с_python_3_9() -> None:
+    """Замок: `standalone/update.py` компилирует все `.py` пакета на Python 3.9 (Wiren Board)."""
+    errors: dict[str, str] = {}
+    for path in sorted(PACKAGE.rglob("*.py")):
+        rel = path.relative_to(PACKAGE).as_posix()
+        try:
+            ast.parse(path.read_text("utf-8"), filename=rel, feature_version=(3, 9))
+        except SyntaxError as err:
+            errors[rel] = f"L{err.lineno}: {err.msg}"
+    assert errors == {}
+
+
 def test_совместимость_с_python_3_9_и_debian_bullseye() -> None:
     """Замок: код автономной службы и ядра совместим с Python 3.9 и Pillow 8.1 на Debian 11 Bullseye."""
     compat_files = [
