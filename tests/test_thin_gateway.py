@@ -661,6 +661,10 @@ def test_размер_ядра_не_растёт_прикладной_логик
     на метке записи (`face.py`, `face_watch.py`, `recorder_events.py`), обновление вложения лучшим кадром
     объекта для камер без собственной записи (`video_pipeline.py`, `recorder.py`) и отказ склейки пустого
     ответа со следующей пачкой (`device_store.py`). Замер — 17 011; планка — +40.
+    ⚠ 17 051 → 17 508 (0.7.28), п. 2 и п. 4 закрытого списка — декларативный локальный MQTT 3.1.1-фасад поверх
+    `StateSource` (`core/mqtt_export.py`): немедленный retained-снимок метаданных и `/meta/error`, перевод
+    входящих команд в вызовы источника с гарантированным подтверждающим PUBLISH; смысла тем и профилей в доме
+    нет — проекция едет данными `house.mqttExport`. Замер — 17 468; планка — +40.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 17051
+    assert total <= 17508

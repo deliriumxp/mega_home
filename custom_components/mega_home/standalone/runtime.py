@@ -45,6 +45,7 @@ from ..core.imaging import LookStore
 from ..core.listeners import Listeners
 from ..core.local_keys import LocalKeys
 from ..core.managed_entities import ManagedEntities
+from ..core.mqtt_export import MqttExporter
 from ..core.observe import Observer
 from ..core.ops_camera import camera_frame
 from ..core.photos import PhotoStore, photo_keys, prune_dir
@@ -88,6 +89,7 @@ class StandaloneCoordinator:
         self._restart = restart
 
         self.managed: ManagedEntities | None = None
+        self.mqtt_export: MqttExporter | None = None
         self.source = StandaloneSource(lambda: self.managed, self.env)
         self.routes: list[str] = []
         self.streams: set[Any] = set()
@@ -195,6 +197,7 @@ class StandaloneCoordinator:
         self.events.watch_alive(self.event_sensors.on_alive)
 
         self.managed = ManagedEntities(self.client.async_managed_command)
+        self.mqtt_export = MqttExporter(self.env, self.source)
 
         def publish_alert(tile: str, data: dict[str, Any]) -> bool:
             if self.events is None:
@@ -294,6 +297,8 @@ class StandaloneCoordinator:
             if stoppable is not None:
                 stoppable.stop()
         await self.source.async_stop()
+        if self.mqtt_export is not None:
+            await self.mqtt_export.async_stop()
         if self.event_sources is not None:
             await self.event_sources.stop()
         for part in (self.alerts, self.changes, self.device_events, self.dev_log, self.reduce_cache):
@@ -359,7 +364,7 @@ class StandaloneCoordinator:
             self.env.spawn(self.wake.track(self.data), "mega_home_wake")
 
     def apply_config(self, config: dict[str, Any] | None) -> None:
-        for part in (self.event_files, self.event_sensors, self.managed, self.source, self.dev_log, self.local_keys):
+        for part in (self.event_files, self.event_sensors, self.managed, self.source, self.mqtt_export, self.dev_log, self.local_keys):
             if config and part is not None:
                 part.apply(config)
 

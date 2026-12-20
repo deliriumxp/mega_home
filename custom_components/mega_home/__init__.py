@@ -171,8 +171,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: MegaHomeConfigEntry) -> 
     # канала (`link.py`), команда — запросом к менеджеру. ДО канала: первый же кадр после подключения
     # обязан их застать. Сущности заводят платформы `lock`, `sensor`, `binary_sensor` (`managed.py`).
     from .core.managed_entities import ManagedEntities
+    from .core.mqtt_export import MqttExporter
 
     coordinator.managed = ManagedEntities(client.async_managed_command)
+    coordinator.mqtt_export = MqttExporter(coordinator.env, coordinator.source)
     if coordinator.data:
         coordinator.managed.apply(coordinator.data)
 
@@ -463,5 +465,7 @@ async def _async_stop_processes(coordinator: MegaHomeCoordinator) -> None:
         await coordinator.recorder.async_stop()
     await go2rtc_embed.async_stop()
     wb_local.unregister()
+    if getattr(coordinator, "mqtt_export", None) is not None:
+        await coordinator.mqtt_export.async_stop()
     if getattr(coordinator, "host_load", None) is not None:
         await coordinator.host_load.async_stop()
