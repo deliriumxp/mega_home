@@ -8,6 +8,7 @@ retained-снимком метаданных и `/meta/error`, а входящи
 from __future__ import annotations
 
 import asyncio, hmac, json, struct
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -97,21 +98,50 @@ class _ClientConn:
     writer: asyncio.StreamWriter
     user: str = ""; password: str = ""; closed: bool = False
     filters: set[str] = field(default_factory=set)
+    _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _pending: deque[bytes] = field(default_factory=deque)
+    _flushing: bool = False
 
     def interested(self, topic: str) -> bool:
         return any(matches(flt, topic) for flt in self.filters)
 
+    def enqueue(self, frame: bytes, env: Host) -> None:
+        if self.closed:
+            return
+        self._pending.append(frame)
+        if not self._flushing:
+            self._flushing = True
+            env.spawn(self._flush(), "mega_home_mqtt_pub")
+
+    async def _flush(self) -> None:
+        try:
+            async with self._lock:
+                while self._pending and not self.closed:
+                    self.writer.write(self._pending.popleft())
+                    await self.writer.drain()
+                self._flushing = False
+        except (OSError, RuntimeError):
+            self.close()
+        finally:
+            if self.closed or not self._pending:
+                self._flushing = False
+
     async def send(self, frame: bytes) -> None:
-        if not self.closed:
-            try:
-                self.writer.write(frame)
-                await self.writer.drain()
-            except (OSError, RuntimeError):
-                self.close()
+        try:
+            async with self._lock:
+                while self._pending and not self.closed:
+                    self.writer.write(self._pending.popleft())
+                    await self.writer.drain()
+                if not self.closed:
+                    self.writer.write(frame)
+                    await self.writer.drain()
+        except (OSError, RuntimeError):
+            self.close()
 
     def close(self) -> None:
         if not self.closed:
             self.closed = True
+            self._pending.clear()
             try:
                 self.writer.close()
             except (OSError, RuntimeError):
@@ -246,7 +276,7 @@ class MqttExporter:
         self._entity_set, self._devices, self._by_entity, self._by_cmd_topic, self._bind = (), {}, {}, {}, None
         old = list(self._retained); self._retained.clear()
         for topic in old:
-            self._broadcast(topic, b"", retain=True)
+            self._broadcast(topic, b"")
 
     async def async_stop(self) -> None:
         self._clear_state()
@@ -331,7 +361,7 @@ class MqttExporter:
             self._update_device_error(dev)
         for topic in [t for t in self._retained if t not in active]:
             self._retained.pop(topic, None)
-            self._broadcast(topic, b"", retain=True)
+            self._broadcast(topic, b"")
 
     def _update_device_error(self, dev: _DeviceSpec) -> None:
         dyn = [c for c in dev.controls if c.state.get("fixed") is None]
@@ -379,7 +409,7 @@ class MqttExporter:
         payload = val.encode("utf-8")
         if force_publish:
             self._retained[ctrl.topic] = payload
-            self._broadcast(ctrl.topic, payload, retain=True)
+            self._broadcast(ctrl.topic, payload)
         else:
             self._set_retained(ctrl.topic, payload)
         self._set_retained(ctrl.err_topic, b"")
@@ -387,15 +417,15 @@ class MqttExporter:
     def _set_retained(self, topic: str, data: bytes) -> None:
         if self._retained.get(topic) != data:
             self._retained[topic] = data
-            self._broadcast(topic, data, retain=True)
+            self._broadcast(topic, data)
 
-    def _broadcast(self, topic: str, data: bytes, *, retain: bool) -> None:
+    def _broadcast(self, topic: str, data: bytes) -> None:
         if not self._clients:
             return
-        frame = publish_packet(topic, data, 0, retain, 0)
+        frame = publish_packet(topic, data, 0, False, 0)
         for client in list(self._clients):
             if not client.closed and client.interested(topic):
-                self._env.spawn(client.send(frame), "mega_home_mqtt_pub")
+                client.enqueue(frame, self._env)
 
     def _auth_ok(self, user: str, password: str) -> bool:
         return (not self._user and not self._password) or (hmac.compare_digest(user, self._user) and hmac.compare_digest(password, self._password))

@@ -336,11 +336,11 @@ def test_команды_гарантируют_подтверждение_и_о�
             await asyncio.sleep(0.08)
             got.clear()
 
-            # Повторная команда «0» на уже выключенный свет всё равно подтверждается PUBLISH.
+            # Повторная команда «0» на уже выключенный свет всё равно подтверждается PUBLISH (retain=False для живых событий).
             await client.publish("/devices/wb-mr3_mm_r1/controls/K1/on", b"0", qos=1)
             await asyncio.sleep(0.12)
             assert src.calls[-1] == ("light", "turn_off", {"entity_id": "light.kitchen"}, {"name": "TestBridge", "via": "Локально"})
-            assert ("/devices/wb-mr3_mm_r1/controls/K1", "0", True) in got
+            assert ("/devices/wb-mr3_mm_r1/controls/K1", "0", False) in got
 
             # Яркость 0 вызывает zeroSvc (light.turn_off).
             got.clear()
@@ -359,6 +359,56 @@ def test_команды_гарантируют_подтверждение_и_о�
             exporter.apply(_sample_config(enabled=False))
             await asyncio.sleep(0.1)
             assert exporter.bound_port == 0
+        finally:
+            await client.close()
+            await exporter.async_stop()
+            await env.close()
+
+    asyncio.run(run())
+
+
+def test_пакетная_перезагрузка_конфига_не_ломает_запись_в_сокет() -> None:
+    async def run() -> None:
+        env = PlainHost(Path("/tmp/mega-home-mqtt-export-test"))
+        initial = {f"light.l{i}": PlainState("on") for i in range(40)}
+        src = _FakeSource(initial)
+        exporter = MqttExporter(env, src, allow_ephemeral=True)
+        cfg = _sample_config()
+        exporter.apply(cfg)
+        port = await _wait_port(exporter)
+
+        got: list[tuple[str, str, bool]] = []
+        client = MqttClient("127.0.0.1", port, "mm", "secret", on_message=lambda t, d, r: got.append((t, d.decode(), r)))
+        try:
+            await client.connect(2.0)
+            await client.subscribe(["/devices/#"])
+            await asyncio.sleep(0.08)
+            assert all(r is True for _, _, r in got)
+            got.clear()
+
+            burst_devices = [
+                {
+                    "id": f"wb-mr3_mm_b{i}",
+                    "title": f"Свет {i}",
+                    "controls": [
+                        {
+                            "name": "K1",
+                            "entityId": f"light.l{i}",
+                            "meta": {"type": "switch", "readonly": False},
+                            "state": {"source": "state", "map": {"on": "1", "off": "0"}},
+                        }
+                    ],
+                }
+                for i in range(40)
+            ]
+            cfg["house"]["mqttExport"]["devices"] = burst_devices
+            exporter.apply(cfg)
+            await asyncio.sleep(0.15)
+            assert not client.closed.is_set()
+            values = {t: (v, r) for t, v, r in got}
+            assert len([t for t in values if t.endswith("/controls/K1")]) == 40
+            assert values["/devices/wb-mr3_mm_b39/controls/K1"] == ("1", False)
+            assert values["/devices/wb-mr3_mm_b39/controls/K1/meta/error"] == ("", False)
         finally:
             await client.close()
             await exporter.async_stop()

@@ -177,6 +177,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MegaHomeConfigEntry) -> 
     coordinator.mqtt_export = MqttExporter(coordinator.env, coordinator.source)
     if coordinator.data:
         coordinator.managed.apply(coordinator.data)
+        coordinator.mqtt_export.apply(coordinator.data)
 
     # Уведомления по датчикам (`alerts.py`) — ДО дверей, как `changes`: первый же `api/alerts`
     # отвечает правилами. Час ожидания менеджера: протечка при моргнувшем интернете обязана
