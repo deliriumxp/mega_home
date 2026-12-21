@@ -23,7 +23,7 @@ class StandaloneLink(BaseLink):
         token: str,
         *,
         verify_ssl: bool = True,
-        door_port: int = 8190,
+        door_port: int | None = 8190,
         package_dir: Path = PACKAGE_DIR,
     ) -> None:
         super().__init__(coordinator, package_dir=package_dir)
@@ -42,6 +42,8 @@ class StandaloneLink(BaseLink):
         return None
 
     def _door(self) -> dict[str, Any] | None:
+        if self._door_port is None:
+            return None
         return {"port": self._door_port, "ssl": False}
 
     async def _host(self) -> dict[str, Any] | None:

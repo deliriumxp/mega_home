@@ -75,6 +75,7 @@ class StandaloneCoordinator:
         host: str = "0.0.0.0",
         port: int = DEFAULT_PORT,
         verify_ssl: bool = True,
+        with_web: bool = True,
         package_dir: Path = PACKAGE_DIR,
         restart: Callable[[], None] | None = None,
     ) -> None:
@@ -83,6 +84,9 @@ class StandaloneCoordinator:
         self._manager_url = manager_url
         self._token = token
         self._verify_ssl = verify_ssl
+        # ⚠ web=False — режим «только шлюз»: дверь HTTP не слушаем, бандл жильца не скачиваем.
+        # Жилец про службу не знает; диагностика — только по каналу к менеджеру (исходящему).
+        self._web = with_web
         self._host = host
         self._port = port
         self._package_dir = package_dir
@@ -263,18 +267,19 @@ class StandaloneCoordinator:
         await self.agent.async_sync()
         await self.observer.async_start()
 
-        self._runner = web.AppRunner(app, access_log=None)
-        await self._runner.setup()
-        await web.TCPSite(self._runner, self._host, self._port).start()
-        addresses = self._runner.addresses
-        self.bound_port = int(addresses[0][1]) if addresses else self._port
+        if self._web:
+            self._runner = web.AppRunner(app, access_log=None)
+            await self._runner.setup()
+            await web.TCPSite(self._runner, self._host, self._port).start()
+            addresses = self._runner.addresses
+            self.bound_port = int(addresses[0][1]) if addresses else self._port
 
         self.link = StandaloneLink(
             self,
             self._manager_url,
             self._token,
             verify_ssl=self._verify_ssl,
-            door_port=self.bound_port,
+            door_port=self.bound_port if self._web else None,
             package_dir=self._package_dir,
         )
         self.link.start()
@@ -387,7 +392,7 @@ class StandaloneCoordinator:
             await self.agent.async_sync()
 
     async def _async_sync_bundle(self) -> None:
-        if not self.bundle:
+        if not self.bundle or not self._web:
             return
         await self.bundle.async_sync()
         self.app_checked_at = datetime.now(timezone.utc)

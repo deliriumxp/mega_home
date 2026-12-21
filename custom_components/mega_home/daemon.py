@@ -45,6 +45,8 @@ class DaemonConfig:
     port: int
     verify_ssl: bool
     storage_dir: Path
+    # Без веб-интерфейса: служба — только шлюз (MQTT-экспорт и канал к менеджеру), порт не слушает.
+    web: bool = True
 
 
 def load_config(path: Path) -> DaemonConfig:
@@ -69,6 +71,9 @@ def load_config(path: Path) -> DaemonConfig:
     verify_ssl = raw.get("verify_ssl", True)
     if not isinstance(verify_ssl, bool):
         raise ValueError("Поле verify_ssl должно быть логическим значением")
+    web = raw.get("web", True)
+    if not isinstance(web, bool):
+        raise ValueError("Поле web должно быть логическим значением")
     storage_raw = raw.get("storage_dir")
     storage_dir = Path(storage_raw) if isinstance(storage_raw, str) and storage_raw.strip() else path.parent / "storage"
     return DaemonConfig(
@@ -77,6 +82,7 @@ def load_config(path: Path) -> DaemonConfig:
         port=port_raw,
         verify_ssl=verify_ssl,
         storage_dir=storage_dir,
+        web=web,
     )
 
 
@@ -89,6 +95,7 @@ async def _run(config: DaemonConfig, *, check_only: bool = False) -> None:
         config.token,
         port=config.port,
         verify_ssl=config.verify_ssl,
+        with_web=config.web,
         package_dir=PACKAGE_DIR,
     )
     if check_only:
@@ -105,7 +112,10 @@ async def _run(config: DaemonConfig, *, check_only: bool = False) -> None:
             pass
 
     await coordinator.async_start()
-    DAEMON_LOG.info("Mega Home запущен на порту %d (хранилище %s)", coordinator.bound_port, config.storage_dir)
+    if config.web:
+        DAEMON_LOG.info("Mega Home запущен на порту %d (хранилище %s)", coordinator.bound_port, config.storage_dir)
+    else:
+        DAEMON_LOG.info("Mega Home запущен без веб-интерфейса (хранилище %s)", config.storage_dir)
     try:
         await stop_event.wait()
     finally:
