@@ -24,7 +24,20 @@ from .source import CommandRejected, CommandUnknown, EntityState, StateSource
 UNSUBSCRIBE, UNSUBACK = 0xA0, 0xB0
 DEFAULT_HOST, DEFAULT_PORT, DEFAULT_PREFIX = "127.0.0.1", 1884, "/devices"
 ALLOWED_HOSTS = {"127.0.0.1", "0.0.0.0"}
-MIN_PORT, MAX_PORT, CONFIRM_DELAY_S, YIELD_EVERY = 1024, 65535, 0.05, 32
+MIN_PORT, MAX_PORT, CONFIRM_DELAY_S, YIELD_EVERY, MAX_WILD_CACHE = 1024, 65535, 0.05, 32, 32
+
+
+def _match_parts(want: tuple[str, ...], got: tuple[str, ...]) -> bool:
+    for idx, part in enumerate(want):
+        if part == "#":
+            return True
+        if idx >= len(got) or (part != "+" and part != got[idx]):
+            return False
+    return len(want) == len(got)
+
+
+def _chunk_frames(frames: list[bytes]) -> tuple[bytes, ...]:
+    return tuple(b"".join(frames[i : i + YIELD_EVERY]) for i in range(0, len(frames), YIELD_EVERY))
 
 
 def _parse_num(raw: Any) -> float | None:
@@ -230,6 +243,9 @@ class MqttExporter:
         self._entity_set: tuple[str, ...] = ()
         self._unsub: Callable[[], None] | None = None
         self._retained: dict[str, bytes] = {}
+        self._retained_frames: dict[str, bytes] = {}
+        self._retained_parts: dict[str, tuple[str, ...]] = {}
+        self._wild_cache: dict[str, tuple[bytes, ...]] = {}
         self._last_positive: dict[tuple[str, str], Any] = {}
         self._clients: set[_ClientConn] = set()
         self._cmd_tasks: set[asyncio.Task[None]] = set()
@@ -284,7 +300,9 @@ class MqttExporter:
         if self._unsub is not None:
             self._unsub(); self._unsub = None
         self._entity_set, self._devices, self._by_entity, self._by_cmd_topic, self._bind = (), {}, {}, {}, None
-        old = list(self._retained); self._retained.clear()
+        old = list(self._retained)
+        self._retained.clear(); self._retained_frames.clear()
+        self._retained_parts.clear(); self._wild_cache.clear()
         for topic in old:
             self._broadcast(topic, b"")
 
@@ -370,7 +388,7 @@ class MqttExporter:
                     active.add(c.topic)
             self._update_device_error(dev)
         for topic in [t for t in self._retained if t not in active]:
-            self._retained.pop(topic, None)
+            self._pop_retained(topic)
             self._broadcast(topic, b"")
 
     def _update_device_error(self, dev: _DeviceSpec) -> None:
@@ -418,15 +436,49 @@ class MqttExporter:
             return
         payload = val.encode("utf-8")
         if force_publish:
-            self._retained[ctrl.topic] = payload
+            if self._retained.get(ctrl.topic) != payload:
+                self._put_retained(ctrl.topic, payload)
             self._broadcast(ctrl.topic, payload)
         else:
             self._set_retained(ctrl.topic, payload)
         self._set_retained(ctrl.err_topic, b"")
 
+    def _parts(self, topic: str) -> tuple[str, ...]:
+        return self._retained_parts.get(topic) or tuple(topic.split("/"))
+
+    def _frame(self, topic: str, data: bytes) -> bytes:
+        return self._retained_frames.get(topic) or publish_packet(topic, data, 0, True, 0)
+
+    def _invalidate_wild(self, topic: str) -> None:
+        if not self._wild_cache:
+            return
+        parts = self._parts(topic)
+        for pat in [p for p in self._wild_cache if _match_parts(tuple(p.split("/")), parts)]:
+            self._wild_cache.pop(pat, None)
+
+    def _put_retained(self, topic: str, data: bytes) -> None:
+        self._retained[topic] = data
+        self._retained_frames[topic] = publish_packet(topic, data, 0, True, 0)
+        self._retained_parts.setdefault(topic, tuple(topic.split("/")))
+        self._invalidate_wild(topic)
+
+    def _pop_retained(self, topic: str) -> None:
+        self._retained.pop(topic, None); self._retained_frames.pop(topic, None)
+        self._invalidate_wild(topic); self._retained_parts.pop(topic, None)
+
+    def _wild_chunks(self, flt: str) -> tuple[bytes, ...]:
+        if (cached := self._wild_cache.get(flt)) is not None:
+            return cached
+        want = tuple(flt.split("/"))
+        chunks = _chunk_frames([self._frame(t, d) for t, d in list(self._retained.items()) if _match_parts(want, self._parts(t))])
+        if len(self._wild_cache) >= MAX_WILD_CACHE:
+            self._wild_cache.pop(next(iter(self._wild_cache)), None)
+        self._wild_cache[flt] = chunks
+        return chunks
+
     def _set_retained(self, topic: str, data: bytes) -> None:
         if self._retained.get(topic) != data:
-            self._retained[topic] = data
+            self._put_retained(topic, data)
             self._broadcast(topic, data)
 
     def _broadcast(self, topic: str, data: bytes) -> None:
@@ -517,16 +569,21 @@ class MqttExporter:
             (wild if is_wild else exact).append(flt)
             granted.append(min(body[off] & 0x03, 1)); off += 1
         await conn.send(packet(SUBACK, struct.pack(">H", pid) + bytes(granted)))
-        if wild:
-            exact_set = set(exact)
-            items = [(t, d) for t, d in list(self._retained.items()) if t in exact_set or any(matches(f, t) for f in wild)]
+        if not wild:
+            chunks = _chunk_frames([self._frame(t, d) for t in dict.fromkeys(exact) if (d := self._retained.get(t)) is not None])
+        elif not exact and len(wild) == 1:
+            chunks = self._wild_chunks(wild[0])
         else:
-            items = [(t, d) for t in dict.fromkeys(exact) if (d := self._retained.get(t)) is not None]
-        for idx, (topic, data) in enumerate(items, 1):
+            exact_set, wants = set(exact), [tuple(f.split("/")) for f in wild]
+            chunks = _chunk_frames([
+                self._frame(t, d) for t, d in list(self._retained.items())
+                if t in exact_set or any(_match_parts(w, self._parts(t)) for w in wants)
+            ])
+        for idx, chunk in enumerate(chunks):
             if conn.closed:
                 break
-            await conn.send(publish_packet(topic, data, 0, True, 0))
-            if idx % YIELD_EVERY == 0:
+            await conn.send(chunk)
+            if idx + 1 < len(chunks):
                 await asyncio.sleep(0)
 
     async def _on_unsubscribe(self, conn: _ClientConn, body: bytes) -> None:

@@ -753,3 +753,87 @@ def test_независимая_команда_и_справедливость_�
             await env.close()
 
     asyncio.run(run())
+
+
+def test_кэш_шаблонов_и_готовых_пакетов_при_переподписках(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        cfg, states = _obj68_model_config()
+        env = PlainHost(Path("/tmp/mega-home-mqtt-export-test"))
+        src = _FakeSource(states)
+        exporter = MqttExporter(env, src, allow_ephemeral=True)
+        exporter._devices = mqtt_export_mod._compile_devices("/devices", cfg["house"]["mqttExport"]["devices"])
+        exporter._rebuild_index()
+        exporter._sync_subscription()
+        exporter._refresh_all_retained()
+
+        counting = _CountingDict(exporter._retained)
+        exporter._retained = counting
+        pub_calls = 0
+        orig_pub = mqtt_export_mod.publish_packet
+
+        def spy_pub(*args: Any, **kwargs: Any) -> bytes:
+            nonlocal pub_calls
+            pub_calls += 1
+            return orig_pub(*args, **kwargs)
+
+        monkeypatch.setattr(mqtt_export_mod, "publish_packet", spy_pub)
+
+        writer = _MemWriter()
+        conn = _ClientConn(writer=writer)  # type: ignore[arg-type]
+        meta_flt = "/devices/+/controls/+/meta"
+
+        # Первый раз: один обход словаря, пакеты уже собраны заранее и отправлены пачками.
+        await exporter._on_subscribe(conn, _strip_header(_raw_subscribe(1, [(meta_flt, 0)])))
+        assert counting.scans == 1
+        assert pub_calls == 0
+        first_decoded = _decode_frames(writer.frames)
+        first_pubs = [_parse_pub_frame(k, b) for k, b in first_decoded[1:] if (k & 0xF0) == 0x30]
+        assert len(first_pubs) == 276
+        assert all(r is True for _, _, r in first_pubs)
+        # 1 SUBACK + 9 пачек по 32 кадра (276/32 = 8.625) вместо 276 отдельных записей.
+        assert len(writer.frames) == 10
+
+        # Изменение несвязанного значения датчика не сбрасывает кэш /meta.
+        src.push("sensor.d_0_0", PlainState("99"))
+        assert meta_flt in exporter._wild_cache
+        pub_calls = 0
+
+        # 10 повторных UNSUB+SUB на тот же шаблон: ноль обходов, ноль сборок пакетов, байт-в-байт тот же ответ.
+        for pid in range(2, 12):
+            writer.frames.clear()
+            await exporter._on_unsubscribe(conn, _strip_header(_raw_unsubscribe(pid, [meta_flt])))
+            writer.frames.clear()
+            await exporter._on_subscribe(conn, _strip_header(_raw_subscribe(pid, [(meta_flt, 0)])))
+            assert len(writer.frames) == 10
+            pubs = [_parse_pub_frame(k, b) for k, b in _decode_frames(writer.frames)[1:] if (k & 0xF0) == 0x30]
+            assert pubs == first_pubs
+        assert counting.scans == 1
+        assert pub_calls == 0
+
+        # Обновление темы под шаблоном сбрасывает только этот кэш, следующий SUBSCRIBE отдаёт новое значение.
+        target_meta = "/devices/dev_d_0/controls/C0/meta"
+        exporter._set_retained(target_meta, b'{"type":"value","readonly":false}')
+        assert meta_flt not in exporter._wild_cache
+        writer.frames.clear()
+        await exporter._on_subscribe(conn, _strip_header(_raw_subscribe(20, [(meta_flt, 0)])))
+        assert counting.scans == 2
+        updated = {t: v for t, v, _ in (_parse_pub_frame(k, b) for k, b in _decode_frames(writer.frames)[1:] if (k & 0xF0) == 0x30)}
+        assert updated[target_meta] == b'{"type":"value","readonly":false}'
+
+        # Удаление темы сбрасывает кэш и исключает тему из ответа.
+        exporter._pop_retained(target_meta)
+        assert meta_flt not in exporter._wild_cache
+        writer.frames.clear()
+        await exporter._on_subscribe(conn, _strip_header(_raw_subscribe(21, [(meta_flt, 0)])))
+        after_del = {t for t, _, _ in (_parse_pub_frame(k, b) for k, b in _decode_frames(writer.frames)[1:] if (k & 0xF0) == 0x30)}
+        assert target_meta not in after_del
+
+        # Кэш шаблонов ограничен сверху MAX_WILD_CACHE.
+        for i in range(mqtt_export_mod.MAX_WILD_CACHE + 5):
+            await exporter._on_subscribe(conn, _strip_header(_raw_subscribe(30 + i, [(f"/devices/dev_d_{i}/#", 0)])))
+        assert len(exporter._wild_cache) <= mqtt_export_mod.MAX_WILD_CACHE
+
+        await exporter.async_stop()
+        await env.close()
+
+    asyncio.run(run())

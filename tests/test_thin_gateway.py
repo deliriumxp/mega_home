@@ -669,6 +669,10 @@ def test_размер_ядра_не_растёт_прикладной_логик
     поиск точных подписок в `_retained` и `exact_filters`/`wild_filters` без обхода словаря и вызовов
     `matches`, плюс уступка циклу событий (`YIELD_EVERY`) в `_handle_client`, `_on_subscribe`, `_drain`.
     Замер — 17 521; планка — +40.
+    ⚠ 17 561 → 17 608 (кэш готовых кадров и шаблонов MQTT-фасада после 0.7.31): предсобранные
+    retained-пакеты (`_retained_frames`), разобранные части тем (`_retained_parts`), ограниченный
+    кэш ответов на шаблоны (`_wild_cache`) с точечной инвалидацией и пакетная отправка пачками по
+    `YIELD_EVERY` кадров без нарушения MQTT 3.1.1. Замер — 17 568; планка — +40.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 17561
+    assert total <= 17608
