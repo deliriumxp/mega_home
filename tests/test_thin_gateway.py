@@ -665,6 +665,10 @@ def test_размер_ядра_не_растёт_прикладной_логик
     `StateSource` (`core/mqtt_export.py`): немедленный retained-снимок метаданных и `/meta/error`, перевод
     входящих команд в вызовы источника с гарантированным подтверждающим PUBLISH; смысла тем и профилей в доме
     нет — проекция едет данными `house.mqttExport`. Замер — 17 468; планка — +40.
+    ⚠ 17 508 → 17 561 (правка производительности MQTT-фасада после 0.7.30, включает рост 0.7.29): прямой
+    поиск точных подписок в `_retained` и `exact_filters`/`wild_filters` без обхода словаря и вызовов
+    `matches`, плюс уступка циклу событий (`YIELD_EVERY`) в `_handle_client`, `_on_subscribe`, `_drain`.
+    Замер — 17 521; планка — +40.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 17508
+    assert total <= 17561

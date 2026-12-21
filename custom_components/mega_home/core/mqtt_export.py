@@ -24,7 +24,7 @@ from .source import CommandRejected, CommandUnknown, EntityState, StateSource
 UNSUBSCRIBE, UNSUBACK = 0xA0, 0xB0
 DEFAULT_HOST, DEFAULT_PORT, DEFAULT_PREFIX = "127.0.0.1", 1884, "/devices"
 ALLOWED_HOSTS = {"127.0.0.1", "0.0.0.0"}
-MIN_PORT, MAX_PORT, CONFIRM_DELAY_S = 1024, 65535, 0.05
+MIN_PORT, MAX_PORT, CONFIRM_DELAY_S, YIELD_EVERY = 1024, 65535, 0.05, 32
 
 
 def _parse_num(raw: Any) -> float | None:
@@ -97,13 +97,14 @@ class _DeviceSpec:
 class _ClientConn:
     writer: asyncio.StreamWriter
     user: str = ""; password: str = ""; closed: bool = False
-    filters: set[str] = field(default_factory=set)
+    exact_filters: set[str] = field(default_factory=set)
+    wild_filters: set[str] = field(default_factory=set)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _pending: deque[bytes] = field(default_factory=deque)
     _flushing: bool = False
 
     def interested(self, topic: str) -> bool:
-        return any(matches(flt, topic) for flt in self.filters)
+        return topic in self.exact_filters or any(matches(flt, topic) for flt in self.wild_filters)
 
     def enqueue(self, frame: bytes, env: Host) -> None:
         if self.closed:
@@ -113,13 +114,24 @@ class _ClientConn:
             self._flushing = True
             env.spawn(self._flush(), "mega_home_mqtt_pub")
 
+    async def _drain(self, limit: int = 0) -> None:
+        sent = 0
+        while self._pending and not self.closed:
+            self.writer.write(self._pending.popleft())
+            await self.writer.drain()
+            sent += 1
+            if limit and sent >= limit:
+                return
+            if sent % YIELD_EVERY == 0:
+                await asyncio.sleep(0)
+
     async def _flush(self) -> None:
         try:
-            async with self._lock:
-                while self._pending and not self.closed:
-                    self.writer.write(self._pending.popleft())
-                    await self.writer.drain()
-                self._flushing = False
+            while self._pending and not self.closed:
+                async with self._lock:
+                    await self._drain(YIELD_EVERY)
+                if self._pending and not self.closed:
+                    await asyncio.sleep(0)
         except (OSError, RuntimeError):
             self.close()
         finally:
@@ -129,9 +141,7 @@ class _ClientConn:
     async def send(self, frame: bytes) -> None:
         try:
             async with self._lock:
-                while self._pending and not self.closed:
-                    self.writer.write(self._pending.popleft())
-                    await self.writer.drain()
+                await self._drain()
                 if not self.closed:
                     self.writer.write(frame)
                     await self.writer.drain()
@@ -467,6 +477,7 @@ class MqttExporter:
             await conn.send(packet(CONNACK, b"\x00\x00"))
             self._clients.add(conn)
             timeout = max(keepalive * 1.5, 30.0) if keepalive > 0 else None
+            handled = 0
             while not conn.closed:
                 head, body = await asyncio.wait_for(read_packet(reader), timeout)
                 kind = head & 0xF0
@@ -485,6 +496,9 @@ class MqttExporter:
                     await conn.send(packet(PINGRESP, b""))
                 elif kind == DISCONNECT:
                     break
+                handled += 1
+                if handled >= YIELD_EVERY:
+                    handled = 0; await asyncio.sleep(0)
         except (asyncio.CancelledError, asyncio.TimeoutError, asyncio.IncompleteReadError, OSError, ValueError, struct.error):
             pass
         finally:
@@ -493,21 +507,33 @@ class MqttExporter:
     async def _on_subscribe(self, conn: _ClientConn, body: bytes) -> None:
         if len(body) < 2:
             raise ValueError("короткий SUBSCRIBE")
-        (pid,), off, granted, added = struct.unpack_from(">H", body, 0), 2, bytearray(), []
+        (pid,), off, granted, exact, wild = struct.unpack_from(">H", body, 0), 2, bytearray(), [], []
         while off < len(body):
             flt, off = _read_str(body, off)
             if off >= len(body):
                 raise ValueError("нет qos в SUBSCRIBE")
-            conn.filters.add(flt); added.append(flt); granted.append(min(body[off] & 0x03, 1)); off += 1
+            is_wild = "+" in flt or "#" in flt
+            (conn.wild_filters if is_wild else conn.exact_filters).add(flt)
+            (wild if is_wild else exact).append(flt)
+            granted.append(min(body[off] & 0x03, 1)); off += 1
         await conn.send(packet(SUBACK, struct.pack(">H", pid) + bytes(granted)))
-        for topic, data in list(self._retained.items()):
-            if any(matches(flt, topic) for flt in added):
-                await conn.send(publish_packet(topic, data, 0, True, 0))
+        if wild:
+            exact_set = set(exact)
+            items = [(t, d) for t, d in list(self._retained.items()) if t in exact_set or any(matches(f, t) for f in wild)]
+        else:
+            items = [(t, d) for t in dict.fromkeys(exact) if (d := self._retained.get(t)) is not None]
+        for idx, (topic, data) in enumerate(items, 1):
+            if conn.closed:
+                break
+            await conn.send(publish_packet(topic, data, 0, True, 0))
+            if idx % YIELD_EVERY == 0:
+                await asyncio.sleep(0)
 
     async def _on_unsubscribe(self, conn: _ClientConn, body: bytes) -> None:
         if len(body) < 2:
             raise ValueError("короткий UNSUBSCRIBE")
         (pid,), off = struct.unpack_from(">H", body, 0), 2
         while off < len(body):
-            flt, off = _read_str(body, off); conn.filters.discard(flt)
+            flt, off = _read_str(body, off)
+            (conn.wild_filters if ("+" in flt or "#" in flt) else conn.exact_filters).discard(flt)
         await conn.send(packet(UNSUBACK, struct.pack(">H", pid)))
