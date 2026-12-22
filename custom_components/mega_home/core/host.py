@@ -218,14 +218,24 @@ class PlainHost:
 
 
 def migrate_cache_dir(legacy: Path, target: Path) -> None:
-    """Перенести кэш из `.storage/` в `.cache/`, чтобы HA не включал его в бэкап."""
+    """Перенести кэш из `.storage/` в `.cache/`, чтобы HA не включал его в бэкап.
+
+    Если целевой каталог уже создан (например, новое событие записалось до фоновой
+    миграции), недостающие элементы переносятся по одному вместо удаления старого каталога.
+    При ошибке переноса исходный каталог не удаляется.
+    """
     if legacy == target or not legacy.exists():
         return
     try:
         if not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(legacy), str(target))
-        else:
+            return
+        if legacy.is_dir() and target.is_dir():
+            for child in list(legacy.iterdir()):
+                dest = target / child.name
+                if not dest.exists():
+                    shutil.move(str(child), str(dest))
             shutil.rmtree(legacy, ignore_errors=True)
     except OSError:
-        shutil.rmtree(legacy, ignore_errors=True)
+        return

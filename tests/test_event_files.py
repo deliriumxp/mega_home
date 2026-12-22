@@ -132,6 +132,20 @@ def test_миграция_вложений_из_storage_в_кэш(tmp_path) -> N
     assert (tmp_path / "cache" / ef.DIR / f"{stem}__image-jpeg").is_file()
 
 
+def test_запись_нового_вложения_до_фоновой_миграции_не_теряет_старые_кадры(tmp_path) -> None:
+    legacy = tmp_path / ef.DIR
+    legacy.mkdir(parents=True)
+    stem_old = ef._stem("e-old")  # noqa: SLF001
+    (legacy / f"{stem_old}__image-jpeg").write_bytes(b"old-frame")
+
+    files = ef.EventFiles(FakeHost(tmp_path))
+    files._save("e-new", "image/jpeg", b"new-frame")  # noqa: SLF001
+
+    assert not legacy.exists()
+    assert files.find("e-old") is not None and files.find("e-old")[0].read_bytes() == b"old-frame"
+    assert files.find("e-new") is not None and files.find("e-new")[0].read_bytes() == b"new-frame"
+
+
 def test_файл_сверх_потолка_не_сохраняется(tmp_path, monkeypatch) -> None:
     files, journal, _ = _files(tmp_path, monkeypatch, body=b"x" * (ef.MAX_BYTES + 1))
     _publish(files, CALL)

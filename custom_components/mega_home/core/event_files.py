@@ -167,6 +167,7 @@ class EventFiles:
         return None
 
     def _save(self, event_id: str, kind: str, body: bytes) -> None:
+        migrate_cache_dir(self._legacy, self._dir)
         self._dir.mkdir(0o755, parents=True, exist_ok=True)
         safe_kind = re.sub(r"[^a-z0-9.+-]", "", kind.lower().replace("/", "-", 1))[:64] or "application-octet-stream"
         write_atomic(self._dir / f"{_stem(event_id)}__{safe_kind}", body)

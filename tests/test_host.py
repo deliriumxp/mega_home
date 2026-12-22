@@ -97,3 +97,33 @@ def test_запись_раз_в_период_а_не_дребезг(monkeypatch)
     asyncio.run(saver.flush())
     saver.touch()
     assert calls == [600, 600, -1, 600]
+
+
+def test_миграция_кэша_сливает_файлы_и_не_удаляет_при_ошибке(tmp_path: Path, monkeypatch) -> None:
+    from mega_home.core import host as host_mod
+
+    legacy = tmp_path / "old"
+    target = tmp_path / "new"
+    legacy.mkdir()
+    target.mkdir()
+    (legacy / "kept.jpg").write_bytes(b"old-only")
+    (legacy / "same.jpg").write_bytes(b"legacy-copy")
+    (target / "same.jpg").write_bytes(b"newer-copy")
+
+    host_mod.migrate_cache_dir(legacy, target)
+    assert not legacy.exists()
+    assert (target / "kept.jpg").read_bytes() == b"old-only"
+    assert (target / "same.jpg").read_bytes() == b"newer-copy"
+
+    # Ошибка переноса не должна удалять исходный каталог.
+    legacy2 = tmp_path / "old2"
+    target2 = tmp_path / "new2"
+    legacy2.mkdir()
+    (legacy2 / "bundle").write_bytes(b"data")
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk busy")
+
+    monkeypatch.setattr(host_mod.shutil, "move", boom)
+    host_mod.migrate_cache_dir(legacy2, target2)
+    assert (legacy2 / "bundle").read_bytes() == b"data"
