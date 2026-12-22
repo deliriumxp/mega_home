@@ -47,7 +47,9 @@ KINDS = ("tcp", "udp", "http", "ws", "mqtt")
 # ответ принадлежит этому жильцу, общим кэшам по пути в нём делать нечего.
 RESOURCE_CACHE = "private, max-age=30"
 
-async def perform(payload: dict[str, Any], bundle: bool = False, cache: Any = None) -> dict[str, Any]:
+async def perform(
+    payload: dict[str, Any], bundle: bool = False, cache: Any = None, session: Any = None,
+) -> dict[str, Any]:
     """Выполнить один вызов `connect`. Отказ ДОМА — `OpError`; ответ адресата
     с любым статусом — данные (`status` в ответе), толкует его вызывающий. `bundle` — зовёт
     бандл жильца, а не сам менеджер (`with_service`)."""
@@ -69,7 +71,7 @@ async def perform(payload: dict[str, Any], bundle: bool = False, cache: Any = No
     if wait_stream is not None:
         if kind != "http":
             raise OpError("waitStream работает только для kind: http")
-        await _wait_stream(wait_stream)
+        await _wait_stream(wait_stream, session=session)
     if kind == "http":
         if plan is not None and plan.cache is not None and cache is not None and str(payload.get("method") or "GET").upper() == "GET":
             if plan.cache.path is not None:
@@ -90,7 +92,7 @@ async def perform(payload: dict[str, Any], bundle: bool = False, cache: Any = No
     return await run(payload)
 
 
-async def _wait_stream(spec: Any) -> None:
+async def _wait_stream(spec: Any, session: Any = None) -> None:
     """Подождать на петле, пока у потока go2rtc появится потребитель и подключится продюсер."""
     if not isinstance(spec, dict) or not go2rtc_streams.valid_name(spec.get("name")):
         raise OpError("waitStream: нужно имя потока")
@@ -103,8 +105,11 @@ async def _wait_stream(spec: Any) -> None:
     except (TypeError, ValueError) as err:
         raise OpError("waitStream: timeout должен быть числом") from err
     api = f"http://127.0.0.1:{port}"
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.0)) as session:
+    if session is not None:
         ok = await go2rtc_streams.wait_active(session, api, str(spec["name"]), timeout_s)
+    else:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.0)) as own_session:
+            ok = await go2rtc_streams.wait_active(own_session, api, str(spec["name"]), timeout_s)
     if not ok:
         raise OpError(f"поток {spec['name']} не дождался подключения", 504)
 

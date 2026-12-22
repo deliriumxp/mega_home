@@ -105,3 +105,53 @@ async def detect(port: int = DEFAULT_PORT, host: str = "127.0.0.1") -> dict[str,
 def unregister() -> None:
     """Снять регистрацию локального брокера при остановке службы или выгрузке записи."""
     services.unregister(SERVICE_NAME)
+
+
+class WbHelloMixin:
+    """Примесь для адаптеров канала: факты локального брокера Wiren Board в `hello`."""
+
+    _wb_facts: dict[str, Any] | None = None
+    _wb_retry: asyncio.Task[None] | None = None
+
+    async def _wb(self) -> dict[str, Any] | None:
+        try:
+            facts = await detect()
+        except Exception as err:  # noqa: BLE001 - канал важнее подсказки
+            LOGGER.debug("WB detection failed: %s", err)
+            facts = None
+        if facts is not None:
+            self._wb_facts = facts
+            return facts
+        return getattr(self, "_wb_facts", None)
+
+    async def _on_hello_sent(self, socket: Any, frame: dict[str, Any]) -> None:
+        if frame.get("wb") is None and is_wb_host():
+            wb_retry = getattr(self, "_wb_retry", None)
+            if wb_retry is not None and not wb_retry.done():
+                wb_retry.cancel()
+            self._wb_retry = asyncio.ensure_future(self._retry_wb_hello(socket))
+
+    def _on_disconnect(self) -> None:
+        wb_retry = getattr(self, "_wb_retry", None)
+        self._wb_retry = None
+        if wb_retry is not None and not wb_retry.done():
+            wb_retry.cancel()
+
+    def _extra_tasks(self) -> tuple[asyncio.Task[Any] | None, ...]:
+        return (getattr(self, "_wb_retry", None),)
+
+    def _clear_extra_tasks(self) -> None:
+        self._wb_retry = None
+
+    async def _retry_wb_hello(self, socket: Any) -> None:
+        for delay in (2.0, 4.0, 8.0, 15.0, 30.0):
+            await asyncio.sleep(delay)
+            if not getattr(self, "_connected", False) or socket.closed:
+                return
+            facts = await self._wb()
+            if facts is not None:
+                try:
+                    await socket.send_json(await self._hello())  # type: ignore[attr-defined]
+                except Exception as err:  # noqa: BLE001 - канал переподключится сам
+                    LOGGER.debug("Could not refresh hello with WB facts: %s", err)
+                return

@@ -1,4 +1,4 @@
-"""Живой канал «дом → менеджер» для автономной службы без Home Assistant."""
+"""Живой канал «дом → менеджер» для автономной службы без Home Assistant (`core/link.py`)."""
 
 from __future__ import annotations
 
@@ -7,13 +7,14 @@ from pathlib import Path
 from typing import Any
 
 from ..core.const import LOGGER
+from ..core.link import BaseLink
 from ..host_system import facts as host_facts
-from ..link import BaseLink
+from ..wb_local import WbHelloMixin
 
 PACKAGE_DIR = Path(__file__).resolve().parent.parent
 
 
-class StandaloneLink(BaseLink):
+class StandaloneLink(WbHelloMixin, BaseLink):
     """Адаптер живого канала для автономной службы (`systemd`, порт двери без Home Assistant)."""
 
     def __init__(
@@ -41,10 +42,11 @@ class StandaloneLink(BaseLink):
     def _ha(self) -> dict[str, Any] | None:
         return None
 
-    def _door(self) -> dict[str, Any] | None:
-        if self._door_port is None:
-            return None
-        return {"port": self._door_port, "ssl": False}
+    async def _extra_hello(self) -> dict[str, Any]:
+        extra: dict[str, Any] = {"wb": await self._wb()}
+        if self._door_port is not None:
+            extra["door"] = {"port": self._door_port, "ssl": False}
+        return extra
 
     async def _host(self) -> dict[str, Any] | None:
         try:

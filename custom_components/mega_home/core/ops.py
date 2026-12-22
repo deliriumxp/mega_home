@@ -174,7 +174,14 @@ async def connect(
     if answer is not None:
         return answer
     cache = getattr(coordinator, "reduce_cache", None)
-    return await (connect_mod.perform(payload, bundle, cache=cache) if cache is not None else connect_mod.perform(payload, bundle))
+    env = getattr(coordinator, "env", None)
+    session = env.session() if env is not None and hasattr(env, "session") else None
+    kwargs: dict[str, Any] = {}
+    if cache is not None:
+        kwargs["cache"] = cache
+    if session is not None:
+        kwargs["session"] = session
+    return await connect_mod.perform(payload, bundle, **kwargs)
 
 async def connect_resource(payload: dict[str, Any]) -> tuple[int, str, bytes, str]:
     """Тот же `connect`, но ответ — РЕСУРС для браузера (`connect.resource`).
