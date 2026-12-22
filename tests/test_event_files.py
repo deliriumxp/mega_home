@@ -118,6 +118,20 @@ def test_не_get_отвергается(tmp_path) -> None:
     assert files._rules == []  # noqa: SLF001
 
 
+def test_миграция_вложений_из_storage_в_кэш(tmp_path) -> None:
+    legacy = tmp_path / ef.DIR
+    legacy.mkdir(parents=True)
+    stem = ef._stem("e-old")  # noqa: SLF001
+    (legacy / f"{stem}__image-jpeg").write_bytes(b"img")
+
+    files = ef.EventFiles(FakeHost(tmp_path))
+    found = files.find("e-old")
+
+    assert found is not None and found[0].read_bytes() == b"img"
+    assert not legacy.exists()
+    assert (tmp_path / "cache" / ef.DIR / f"{stem}__image-jpeg").is_file()
+
+
 def test_файл_сверх_потолка_не_сохраняется(tmp_path, monkeypatch) -> None:
     files, journal, _ = _files(tmp_path, monkeypatch, body=b"x" * (ef.MAX_BYTES + 1))
     _publish(files, CALL)
@@ -162,8 +176,8 @@ def test_отдача_одним_маршрутизатором_и_перено�
 
 
 def test_уборка_на_старте_без_новых_событий_и_обломки_черновиков(tmp_path) -> None:
-    root = tmp_path / ef.DIR
-    root.mkdir()
+    root = tmp_path / "cache" / ef.DIR
+    root.mkdir(parents=True)
     old, fresh = root / "a__image-jpeg", root / "b__image-jpeg"
     part, writing = root / "c__image-jpeg.1.part", root / "d__image-jpeg.2.part"
     for path in (old, fresh, part, writing):

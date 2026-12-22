@@ -251,7 +251,7 @@ def test_брошенный_черновик_уходит_на_старте(tmp_
 
     from mega_home.core import bundle as module
 
-    root = tmp_path / ".storage" / module.BUNDLE_DIR
+    root = tmp_path / ".storage" / "cache" / module.BUNDLE_DIR
     stale, fresh = root / ".partial-old", root / ".partial-now"
     for path in (stale, fresh):
         (path / "chunk").mkdir(parents=True)
@@ -314,5 +314,18 @@ def test_ошибка_файла_бандла_отменяет_соседние_
     bundle = store(tmp_path, client)
     assert asyncio.run(bundle.async_sync()) is False
     assert cancelled is True
-    root = tmp_path / ".storage" / "mega_home_www"
+    root = tmp_path / ".storage" / "cache" / "mega_home_www"
     assert not list(root.glob(".partial-*"))
+
+
+def test_миграция_кэша_бандла_из_storage(tmp_path: Path) -> None:
+    legacy = tmp_path / ".storage" / "mega_home_www" / "sha256-old"
+    legacy.mkdir(parents=True)
+    (legacy / "index.html").write_text("<html>old", "utf-8")
+
+    bundle = store(tmp_path, FakeClient({}))
+    asyncio.run(bundle.async_load())
+
+    assert not (tmp_path / ".storage" / "mega_home_www").exists()
+    assert bundle.version == "sha256-old"
+    assert (tmp_path / ".storage" / "cache" / "mega_home_www" / "sha256-old" / "index.html").is_file()

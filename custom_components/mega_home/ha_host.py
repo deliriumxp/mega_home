@@ -37,6 +37,10 @@ class HaHost:
     def path(self, *parts: str) -> Path:
         return Path(self.hass.config.path(STORAGE_DIR, *parts))
 
+    def cache_path(self, *parts: str) -> Path:
+        # HA исключает `.cache/*` из бэкапов (`components/backup/const.py`, EXCLUDE_FROM_BACKUP).
+        return Path(self.hass.config.path(".cache", "mega_home", *parts))
+
     def store(self, key: str, version: int = 1, *, private: bool = False) -> Store[Any]:
         return Store[Any](self.hass, version, key, private=private, atomic_writes=private)
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import time
 from collections.abc import Awaitable, Callable, Coroutine
 from datetime import timedelta
@@ -40,6 +41,9 @@ class Host(Protocol):
 
     def path(self, *parts: str) -> Path:
         """Путь в нашем каталоге хранения (в HA — `.storage/`)."""
+
+    def cache_path(self, *parts: str) -> Path:
+        """Путь для пересоздаваемых кэшей (в HA — `.cache/mega_home/`, вне бэкапов)."""
 
     def store(self, key: str, version: int = 1, *, private: bool = False) -> KeyStore:
         """JSON-документ по ключу в каталоге хранения."""
@@ -184,6 +188,9 @@ class PlainHost:
     def path(self, *parts: str) -> Path:
         return self._root.joinpath(*parts)
 
+    def cache_path(self, *parts: str) -> Path:
+        return self._root.joinpath("cache", *parts)
+
     def store(self, key: str, version: int = 1, *, private: bool = False) -> KeyStore:
         return JsonStore(self.path(key), key, version, private=private)
 
@@ -208,3 +215,17 @@ class PlainHost:
         for session in self._sessions.values():
             if not session.closed:
                 await session.close()
+
+
+def migrate_cache_dir(legacy: Path, target: Path) -> None:
+    """Перенести кэш из `.storage/` в `.cache/`, чтобы HA не включал его в бэкап."""
+    if legacy == target or not legacy.exists():
+        return
+    try:
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(legacy), str(target))
+        else:
+            shutil.rmtree(legacy, ignore_errors=True)
+    except OSError:
+        shutil.rmtree(legacy, ignore_errors=True)

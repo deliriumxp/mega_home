@@ -233,9 +233,13 @@ class BaseLink:
             # ⚠ Общим энкодером: в ответе `states` бывают даты атрибутов, и голый
             # `json.dumps` на них падал — ответ не уходил вовсе (`ops_base.dumps`).
             await socket.send_json(reply, dumps=dumps)
-            if reply["ok"] and frame.get("op") == "host-unit":
-                # Служба хоста переключена — hello заново, как после смены бандла:
-                # карточка объекта читает состояние из него, второго пути нет.
+            op_name = frame.get("op")
+            if reply["ok"] and (
+                op_name == "host-unit"
+                or (op_name == "self-update" and not (reply.get("payload") or {}).get("restarting"))
+            ):
+                # Служба хоста переключена или файлы интеграции скопированы без перезапуска —
+                # пересылаем hello, чтобы менеджер сразу увидел актуальный `disk_version`.
                 await socket.send_json(await self._hello())
         except Exception as err:  # noqa: BLE001 - the link reconnects on its own
             LOGGER.debug("Could not send the answer: %s", err)

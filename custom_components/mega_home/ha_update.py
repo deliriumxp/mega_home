@@ -89,11 +89,14 @@ async def async_self_update(
     wanted: str | None = None,
     package_dir: Path = PACKAGE_DIR,
     on_restart: Callable[[], None] | None = None,
+    *,
+    do_restart: bool = True,
 ) -> dict[str, Any]:
     """Поставить то, что раздаёт менеджер, и перезапустить HA, если есть что загрузить.
 
     `wanted` — версия, которую назвал менеджер; истина всё равно манифест: это
     то, что мы качаем прямо сейчас, а подсказка могла устареть за секунды.
+    `do_restart=False` — только скопировать файлы на диск, не перезагружая HA.
 
     ⚠ Перезапуск — ТОЛЬКО когда есть что загрузить: поставили сейчас или на
     диске уже лежит версия, отличная от загруженной (положили раньше, HA не
@@ -103,7 +106,7 @@ async def async_self_update(
     if _LOCK.locked():
         raise OpError("Обновление Mega Home уже идёт", HTTPStatus.CONFLICT)
     async with _LOCK:
-        return await _self_update(hass, client, wanted, package_dir, on_restart)
+        return await _self_update(hass, client, wanted, package_dir, on_restart, do_restart)
 
 
 async def _self_update(
@@ -112,6 +115,7 @@ async def _self_update(
     wanted: str | None,
     package_dir: Path,
     on_restart: Callable[[], None] | None = None,
+    do_restart: bool = True,
 ) -> dict[str, Any]:
     installed = await hass.async_add_executor_job(_manifest_version, package_dir)
     try:
@@ -160,7 +164,7 @@ async def _self_update(
             raise OpError(f"Не удалось заменить каталог интеграции: {err}", HTTPStatus.INTERNAL_SERVER_ERROR) from err
         on_disk = target
 
-    restarting = installing or bool(on_disk and on_disk != INTEGRATION_VERSION)
+    restarting = do_restart and (installing or bool(on_disk and on_disk != INTEGRATION_VERSION))
     if restarting:
         if on_restart is not None:
             try:

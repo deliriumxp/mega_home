@@ -40,12 +40,14 @@ async def async_self_update(
     package_dir: Path = PACKAGE_DIR,
     on_restart: Callable[[], None] | None = None,
     restart: Callable[[], None] | None = None,
+    *,
+    do_restart: bool = True,
 ) -> dict[str, Any]:
-    """Скачать код службы с менеджера, проверить контрольные суммы и перезапустить процесс."""
+    """Скачать код службы с менеджера, проверить контрольные суммы и при `do_restart` перезапустить процесс."""
     if _LOCK.locked():
         raise OpError("Обновление Mega Home уже идёт", HTTPStatus.CONFLICT)
     async with _LOCK:
-        return await _self_update(env, client, wanted, package_dir, on_restart, restart)
+        return await _self_update(env, client, wanted, package_dir, on_restart, restart, do_restart)
 
 
 async def _self_update(
@@ -55,6 +57,7 @@ async def _self_update(
     package_dir: Path,
     on_restart: Callable[[], None] | None,
     restart: Callable[[], None] | None,
+    do_restart: bool = True,
 ) -> dict[str, Any]:
     installed = await env.run(_manifest_version, package_dir)
     try:
@@ -99,7 +102,7 @@ async def _self_update(
             raise OpError(f"Не удалось заменить каталог интеграции: {err}", HTTPStatus.INTERNAL_SERVER_ERROR) from err
         on_disk = target
 
-    restarting = installing or bool(on_disk and on_disk != INTEGRATION_VERSION)
+    restarting = do_restart and (installing or bool(on_disk and on_disk != INTEGRATION_VERSION))
     if restarting:
         if on_restart is not None:
             try:

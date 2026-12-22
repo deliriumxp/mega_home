@@ -22,7 +22,7 @@ from typing import Any
 
 from .api import ManagerClient, ManagerError
 from .const import LOGGER
-from .host import Host
+from .host import Host, migrate_cache_dir
 
 BUNDLE_DIR = "mega_home_www"
 _DIGEST_ALGO = "sha256"
@@ -54,7 +54,8 @@ class BundleStore:
     def __init__(self, env: Host, client: ManagerClient) -> None:
         self._env = env
         self._client = client
-        self._root = env.path(BUNDLE_DIR)
+        self._legacy = env.path(BUNDLE_DIR)
+        self._root = env.cache_path(BUNDLE_DIR)
         self._active: Path | None = None
         self.version: str | None = None
         # ⚠ Почему бандл не обновился — НАРУЖУ, а не только в debug-журнал.
@@ -250,6 +251,7 @@ class BundleStore:
         return versions
 
     def _prune(self) -> None:
+        migrate_cache_dir(self._legacy, self._root)
         for stale in self._stored_versions()[:-KEEP_VERSIONS]:
             shutil.rmtree(stale, ignore_errors=True)
         # ⚠ Черновики, брошенные перезапуском посреди скачивания: `_reset_dir`

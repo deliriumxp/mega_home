@@ -243,6 +243,45 @@ def test_ядро_зовёт_то_что_дал_адаптер() -> None:
         "wanted": None,
     }
     assert asyncio.run(ops.run(_Coordinator(), "self-update", {"version": "0.4.1"}))["wanted"] == "0.4.1"
+
+
+def test_обновление_без_перезапуска_копирует_файлы_и_не_перезапускает_ha(tmp_path: Path) -> None:
+    package = _package(tmp_path, "0.7.32")
+    hass = _Hass()
+    notified: list[bool] = []
+    answer = asyncio.run(
+        ha_update.async_self_update(
+            hass,
+            _Client("0.7.33", _new("0.7.33")),
+            "0.7.33",
+            package,
+            on_restart=lambda: notified.append(True),
+            do_restart=False,
+        )
+    )
+
+    assert (package / "__init__.py").read_text() == "new"
+    assert answer["installing"] is True
+    assert answer["restarting"] is False
+    assert answer["onDisk"] == "0.7.33"
+    assert hass.tasks == []
+    assert notified == []
+
+
+def test_ядро_пробрасывает_флаг_без_перезапуска() -> None:
+    seen: list[tuple[str | None, bool]] = []
+
+    class _Coordinator:
+        data = {"tiles": []}
+        source = FakeSource()
+
+        async def self_update(self, wanted: str | None = None, *, do_restart: bool = True) -> dict:
+            seen.append((wanted, do_restart))
+            return {"restarting": do_restart, "wanted": wanted}
+
+    res = asyncio.run(ops.run(_Coordinator(), "self-update", {"version": "0.7.33", "restart": False}))
+    assert res == {"restarting": False, "wanted": "0.7.33"}
+    assert seen == [("0.7.33", False)]
     _Coordinator.self_update = None  # type: ignore[assignment]
     with pytest.raises(OpError, match="не умеет"):
         asyncio.run(ops.run(_Coordinator(), "self-update", None))

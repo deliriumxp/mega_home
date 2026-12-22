@@ -27,7 +27,7 @@ from typing import Any, Awaitable, Callable
 
 from . import connect
 from .const import LOGGER
-from .host import Host
+from .host import Host, migrate_cache_dir
 from .ops_base import OpError
 from .photos import PART_STALE_S, write_atomic
 
@@ -47,7 +47,8 @@ class EventFiles:
 
     def __init__(self, env: Host, journal: Any = None, camera: CameraFrame | None = None) -> None:
         self._env = env
-        self._dir = env.path(DIR)
+        self._legacy = env.path(DIR)
+        self._dir = env.cache_path(DIR)
         self._journal = journal
         self._camera = camera
         self._rules: list[dict[str, Any]] = []
@@ -174,6 +175,7 @@ class EventFiles:
     def _prune(self) -> None:
         """Старше срока журнала и сверх потолка — вон; черновики `.part` старше
         часа (обломки оборванной записи) — тоже. Зовут запись, `apply` и `find`."""
+        migrate_cache_dir(self._legacy, self._dir)
         try:
             stats = [(p, p.stat().st_mtime) for p in self._dir.iterdir()]
         except OSError:

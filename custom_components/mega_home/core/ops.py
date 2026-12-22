@@ -140,7 +140,10 @@ async def run(coordinator: Any, op: str, payload: dict[str, Any] | None) -> Any:
             raise OpError("Этот дом не умеет обновляться удалённо", HTTPStatus.NOT_IMPLEMENTED)
         # `version` — какую ставить: менеджер знает релиз раньше HACS (`ha_update.py`).
         wanted = data.get("version")
-        return await updater(str(wanted) if isinstance(wanted, str) and wanted else None)
+        arg = str(wanted) if isinstance(wanted, str) and wanted else None
+        if data.get("restart") is False:
+            return await updater(arg, do_restart=False)
+        return await updater(arg)
     if op == "host-unit":
         # Остановить/запустить службу ХОСТА по кнопке инсталлятора (сегодня —
         # Bluetooth на ядре с ошибкой MGMT, `host_system.py`). Какая служба и зачем,
