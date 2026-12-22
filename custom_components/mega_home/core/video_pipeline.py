@@ -114,7 +114,7 @@ class CameraPipeline:
             return self.latest()
         now_mono = time.monotonic()
         cached = self._hi_res_cache
-        if cached is not None and now_mono - cached[2] < 0.6:
+        if cached is not None and now_mono - cached[2] < 0.3:
             return cached[0], cached[1]
         url = f"http://127.0.0.1:{API_PORT}/api/frame.jpeg?src={quote(main.name, safe='')}"
         try:

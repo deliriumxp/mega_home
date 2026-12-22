@@ -107,20 +107,22 @@ class FaceWatch:
             last_stamp = 0.0
             had_face = False
             while loop.time() < self.until or time.monotonic() < self._live_until:
-                async with rec.face_sem:
-                    began = loop.time()
-                    watching = time.monotonic() < self._live_until
-                    if began >= self.until and not watching:
-                        break
-                    shot = await self.pipe.hi_res_jpeg() if self.hi_res else self.pipe.latest()
-                    if shot and shot[1] != last_stamp and time.time() - shot[1] < max(tune.tail_s, 5.0):
-                        raw, last_stamp = shot
+                began = loop.time()
+                watching = time.monotonic() < self._live_until
+                if began >= self.until and not watching:
+                    break
+                # Сетевой запрос к go2rtc — вне семафора CPU, чтобы холодный поток одной камеры не блокировал остальные.
+                shot = await self.pipe.hi_res_jpeg() if self.hi_res else self.pipe.latest()
+                if shot and shot[1] != last_stamp and time.time() - shot[1] < max(tune.tail_s, 5.0):
+                    raw, last_stamp = shot
+                    async with rec.face_sem:
+                        began = loop.time()
                         result = await rec.env.run(face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune)
-                        host_load.spent(f"face:{self.pipe.plan.id}", float(result.get("spent") or 0.0))
-                        had_face = self._observe(np, result, last_stamp, began)
-                        if had_face:
-                            cap = began + tune.tail_s if watching else min(began + tune.tail_s, self._motion_at + max(tune.tail_s * 3.0, 18.0))
-                            self.until = max(self.until, cap)
+                    host_load.spent(f"face:{self.pipe.plan.id}", float(result.get("spent") or 0.0))
+                    had_face = self._observe(np, result, last_stamp, began)
+                    if had_face:
+                        cap = began + tune.tail_s if watching else min(began + tune.tail_s, self._motion_at + max(tune.tail_s * 3.0, 18.0))
+                        self.until = max(self.until, cap)
                 left_any = False
                 for pid, last in list(self.seen.items()):
                     if began - last >= tune.tail_s:

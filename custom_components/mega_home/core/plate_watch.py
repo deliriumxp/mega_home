@@ -124,26 +124,28 @@ class PlateWatch:
             last_full_scan = -1e9
             had_plate = False
             while loop.time() < self.until or time.monotonic() < self._live_until:
-                async with rec.plate_sem:
-                    began = loop.time()
-                    watching = time.monotonic() < self._live_until
-                    if began >= self.until and not watching:
-                        break
-                    shot = await self.pipe.hi_res_jpeg() if self.hi_res else self.pipe.latest()
-                    if shot and shot[1] != last_stamp and time.time() - shot[1] < max(tune.tail_s, 5.0):
-                        raw, last_stamp = shot
-                        # Пока номер уже в кадре, до 4 с проверяем его быстрым OCR без полного детектора.
-                        prev_plates = [
-                            (num, item["box"]) for num, item in self.active.items() if item.get("box")
-                        ] if (self.active and began - last_full_scan < 4.0) else None
+                began = loop.time()
+                watching = time.monotonic() < self._live_until
+                if began >= self.until and not watching:
+                    break
+                # Сетевой запрос к go2rtc — вне семафора CPU, чтобы холодный поток одной камеры не блокировал остальные.
+                shot = await self.pipe.hi_res_jpeg() if self.hi_res else self.pipe.latest()
+                if shot and shot[1] != last_stamp and time.time() - shot[1] < max(tune.tail_s, 5.0):
+                    raw, last_stamp = shot
+                    # Пока номер уже в кадре, до 4 с проверяем его быстрым OCR без полного детектора.
+                    prev_plates = [
+                        (num, item["box"]) for num, item in self.active.items() if item.get("box")
+                    ] if (self.active and began - last_full_scan < 4.0) else None
+                    async with rec.plate_sem:
+                        began = loop.time()
                         result = await rec.env.run(plate.recognize_jpeg, np, raw, rec.plates, self.mask, tune, prev_plates)
-                        if float(result.get("detMs") or 0.0) > 0.0:
-                            last_full_scan = began
-                        host_load.spent(f"plate:{self.pipe.plan.id}", float(result.get("spent") or 0.0))
-                        had_plate = self._observe(result, last_stamp, began)
-                        if had_plate:
-                            cap = began + tune.tail_s if watching else min(began + tune.tail_s, self._motion_at + max(tune.tail_s * 3.0, 20.0))
-                            self.until = max(self.until, cap)
+                    if float(result.get("detMs") or 0.0) > 0.0:
+                        last_full_scan = began
+                    host_load.spent(f"plate:{self.pipe.plan.id}", float(result.get("spent") or 0.0))
+                    had_plate = self._observe(result, last_stamp, began)
+                    if had_plate:
+                        cap = began + tune.tail_s if watching else min(began + tune.tail_s, self._motion_at + max(tune.tail_s * 3.0, 20.0))
+                        self.until = max(self.until, cap)
                 left_any = False
                 for num, info in list(self.active.items()):
                     if began - float(info.get("seen") or 0.0) >= tune.tail_s:
