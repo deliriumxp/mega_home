@@ -114,7 +114,7 @@ def test_без_запроса_часов_подпись_по_часам_дом�
 
 
 def test_отказ_забывает_сдвиг_и_следующий_запрос_спрашивает_часы_заново(monkeypatch) -> None:
-    """Камера перезагрузилась и потеряла время: один отказ, дальше подпись снова сходится."""
+    """Камера перезагрузилась и потеряла время: сдвиг пересчитывается и запрос повторяется с новой подписью."""
     monkeypatch.setattr(wsse, "RETRY_S", 0.0)
     camera = _Camera(skew=0)
 
@@ -124,7 +124,7 @@ def test_отказ_забывает_сдвиг_и_следующий_запро
             camera.skew = -50 * 365 * 86400.0
             return [first, await _pull(server.port), await _pull(server.port)]
 
-    assert asyncio.run(scenario()) == [200, 400, 200]
+    assert asyncio.run(scenario()) == [200, 200, 200]
     assert camera.clock_calls == 2
 
 

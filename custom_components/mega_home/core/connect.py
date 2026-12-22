@@ -469,15 +469,20 @@ async def http_send(
     WS-Security UsernameToken (`wsse.py`) — подпись в теле SOAP, свежая на каждый запрос, по часам
     устройства; отказ подписанному запросу забывает сдвиг часов.
     """
-    method, url, body, headers = call["method"], call["url"], call["body"] or None, call["headers"]
+    method, url, raw_body, headers = call["method"], call["url"], call["body"] or None, call["headers"]
     signer = call.get("wsse")
-    if signer is not None and body:
-        body = wsse.sign(body, signer, await wsse.offset(session, call, signer))
+    body = wsse.sign(raw_body, signer, await wsse.offset(session, call, signer)) if signer is not None and raw_body else raw_body
     response = await session.request(
         method, url, data=body, headers=headers, auth=call["basic"], allow_redirects=False, timeout=timeout
     )
     if signer is not None and response.status >= 400:
-        wsse.forget(call, signer)
+        if wsse.forget(call, signer) and raw_body and response.status in (400, 401):
+            # Сдвиг часов устарел (камера перезагрузилась) — пересчитываем и повторяем раз.
+            response.release()
+            body = wsse.sign(raw_body, signer, await wsse.offset(session, call, signer))
+            response = await session.request(
+                method, url, data=body, headers=headers, auth=call["basic"], allow_redirects=False, timeout=timeout
+            )
     if not call["digest"] or response.status != 401:
         return response
     try:

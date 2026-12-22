@@ -285,7 +285,7 @@ async def poll(ctx: Any, descriptor: DeviceDescriptor, source: str, spec: dict[s
             for attempt in range(SETUP_TRIES):
                 try:
                     status, _, setup_payload = await _request(session, descriptor, setup_block, values)
-                except aiohttp.ClientConnectionError:
+                except (aiohttp.ClientConnectionError, asyncio.TimeoutError):
                     if attempt == SETUP_TRIES - 1:
                         raise
                 else:
@@ -294,6 +294,8 @@ async def poll(ctx: Any, descriptor: DeviceDescriptor, source: str, spec: dict[s
                     if attempt == SETUP_TRIES - 1:
                         raise ConnectionError(f"устройство отклонило вход ({status})")
                 await asyncio.sleep(SETUP_RETRY_S)
+            for key in [k for k in values if k.startswith("carry.")]:
+                values.pop(key, None)
             carry(values, setup_block, setup_payload)
             opened, renewed_at = True, loop.time()
             renew_in = lease_s(setup_block, setup_payload) or renew_every

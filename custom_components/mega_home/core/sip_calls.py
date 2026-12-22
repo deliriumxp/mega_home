@@ -82,6 +82,7 @@ class DoorCalls:
         self._calls: dict[str, DoorCall] = {}
         self._last_call: dict[str, float] = {}
         self._task: asyncio.Task[None] | None = None
+        self._prune_task: asyncio.Task[None] | None = None
         self.connected = False
         self.history: deque[dict[str, Any]] = deque(maxlen=HISTORY)
         self._cooldown_s, self._max_calls, self._max_ring_s = CALL_COOLDOWN_S, MAX_CALLS, MAX_RING_S
@@ -95,15 +96,29 @@ class DoorCalls:
     def start(self) -> None:
         if self._task is None or self._task.done():
             self._task = asyncio.ensure_future(self._listen())
+        if self._prune_task is None or self._prune_task.done():
+            self._prune_task = asyncio.ensure_future(self._prune_loop())
 
     async def stop(self) -> None:
-        task, self._task = self._task, None
-        if task is not None:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
+        for attr in ("_prune_task", "_task"):
+            task = getattr(self, attr)
+            setattr(self, attr, None)
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
         self.connected = False
         self._drop_all()
+
+    async def _prune_loop(self) -> None:
+        """Фоновая уборка зависших вызовов, если потерялся `StasisEnd`."""
+        try:
+            while True:
+                await asyncio.sleep(min(15.0, self._max_ring_s / 2))
+                if self._calls:
+                    await self._prune_stale(monotonic())
+        except asyncio.CancelledError:
+            raise
 
     def _drop_all(self) -> None:
         for call in list(self._calls.values()):
@@ -182,7 +197,7 @@ class DoorCalls:
         if not waiting:
             await self._hangup(phone, "normal")
             return
-        call = max(waiting, key=lambda c: c.started)
+        call = max(waiting, key=lambda c: c.started_mono)
         call.talk = phone
         outcome = await self._join(call)
         if outcome == "retry":

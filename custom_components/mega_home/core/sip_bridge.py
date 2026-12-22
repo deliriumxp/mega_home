@@ -115,6 +115,7 @@ class SipBridge:
         self._intercom_cfg: dict[str, Any] = {}
         self._dialplan_versions: dict[str, str] = {}
         self._written: dict[str, str] | None = None
+        self._written_rtp: tuple[int, int, str] | None = None
         self._log: deque[str] = deque(maxlen=LOG_TAIL)
         self._why = "выключен в конфиге объекта"
         self._keys: dict[str, str] = {}
@@ -142,26 +143,29 @@ class SipBridge:
         if self._task is not None and not self._task.done():
             return
         running = self.is_running()
-        if self._wanted == running and not (running and self._dialplan_versions != self._written):
+        if self._wanted == running and not (running and self._config_changed()):
             return
         self._task = self._env.spawn(self._async_reconcile(), "mega_home sip bridge")
+
+    def _config_changed(self) -> bool:
+        return self._dialplan_versions != self._written or self._rtp_opts() != self._written_rtp
 
     async def _async_reconcile(self) -> None:
         async with self._lock:
             while True:
-                wanted, versions = self._wanted, dict(self._dialplan_versions)
+                wanted, versions, rtp = self._wanted, dict(self._dialplan_versions), self._rtp_opts()
                 if wanted and not self.is_running():
                     await self._async_start(versions)
-                    if not self.is_running() and self._wanted == wanted and self._dialplan_versions == versions:
+                    if not self.is_running() and self._wanted == wanted and self._dialplan_versions == versions and self._rtp_opts() == rtp:
                         return
-                elif wanted and versions != self._written:
+                elif wanted and (versions != self._written or rtp != self._written_rtp):
                     if not await self._async_write(versions, clean_log=False, mark_written=False):
                         return
                     if await self._async_ctl("core reload") is None:
                         LOGGER.warning("SIP-мост: не удалось перечитать диалплан (core reload)")
                         return
-                    self._written = versions
-                    LOGGER.info("SIP-мост: диалплан обновлён менеджером")
+                    self._written, self._written_rtp = versions, rtp
+                    LOGGER.info("SIP-мост: конфигурация обновлена менеджером")
                 elif not wanted and (self._proc is not None or self._ready):
                     await self._async_stop()
                     self._why = "выключен в конфиге объекта"
@@ -178,7 +182,7 @@ class SipBridge:
         rtp_start, rtp_end, stun = self._rtp_opts()
         await self._env.run(lambda: _write_all(self._root, self._keys, dialplan, clean_log=clean_log, rtp_start=rtp_start, rtp_end=rtp_end, stun=stun))
         if mark_written:
-            self._written = dict(target)
+            self._written, self._written_rtp = dict(target), (rtp_start, rtp_end, stun)
         return True
 
     def _read_dialplan(self, versions: dict[str, str] | None = None) -> dict[str, bytes] | None:
@@ -223,6 +227,7 @@ class SipBridge:
             await self._async_ctl("core reload")
             self._ready, self._adopted, self._why = True, True, ""
             self._started_at, self._restart_delay = monotonic(), RESTART_MIN_S
+            self._drain = asyncio.ensure_future(self._watch_adopted())
             await self._start_calls()
             services.register("asterisk", HTTP_PORT)
             host_load.track("sip", await self._env.run(host_load.find, str(self._root / "etc" / "asterisk.conf")))
@@ -350,7 +355,23 @@ class SipBridge:
         if self._proc is proc:
             await self._on_proc_exit(proc)
 
+    async def _watch_adopted(self) -> None:
+        """Следить за усыновлённым Asterisk: без своего subprocess его падение иначе незаметно."""
+        try:
+            while self._ready and self._adopted:
+                await asyncio.sleep(30.0)
+                if not self._ready or not self._adopted:
+                    return
+                if await self._async_ctl("core show uptime") is None:
+                    await self._on_exit("усыновлённый Asterisk остановился")
+                    return
+        except asyncio.CancelledError:
+            raise
+
     async def _on_proc_exit(self, proc: asyncio.subprocess.Process) -> None:
+        await self._on_exit(f"Asterisk завершился с кодом {proc.returncode}")
+
+    async def _on_exit(self, reason: str) -> None:
         self._proc = None
         was_ready = self._ready
         self._ready = self._adopted = False
@@ -360,7 +381,7 @@ class SipBridge:
             await self.calls.stop()
         if not was_ready or not self._wanted:
             return
-        self._why = f"Asterisk завершился с кодом {proc.returncode}"
+        self._why = reason
         LOGGER.warning("SIP-мост: %s — перезапуск", self._why)
         if monotonic() - self._started_at >= HEALTHY_UPTIME_S:
             self._restart_delay = RESTART_MIN_S
