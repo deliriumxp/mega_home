@@ -342,9 +342,14 @@ def test_прыжок_часов_назад_не_глушит_правило() -
 
 
 def test_концентратор_событий_заводится_до_первой_оценки_правил() -> None:
-    # Порядок запуска (`__init__.async_setup_entry`): первая оценка срабатывает сразу, и без
-    # концентратора протечка, случившаяся при выключенном HA, пропадала бы.
+    # Порядок запуска: концентратор событий заводится в `init_core_subsystems` до
+    # первой оценки правил в `track_state_subsystems`, иначе протечка при выключенном HA пропадала бы.
     from pathlib import Path
 
-    text = (Path(__file__).parents[1] / "custom_components" / "mega_home" / "__init__.py").read_text()
-    assert text.index("coordinator.events = EventHub(") < text.index("    _track_alerts()\n")
+    pkg = Path(__file__).parents[1] / "custom_components" / "mega_home"
+    init_text = (pkg / "__init__.py").read_text()
+    runtime_text = (pkg / "core" / "runtime.py").read_text()
+    assert runtime_text.index("self.events = EventHub(") < runtime_text.index("self.alerts = Alerts(")
+    assert init_text.index("coordinator.init_core_subsystems(") < init_text.index(
+        "coordinator.track_state_subsystems()"
+    )

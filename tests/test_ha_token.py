@@ -159,14 +159,14 @@ def _source(name: str) -> str:
 
 
 def test_только_канал_менеджера_зовёт_операцию_и_бандл_с_локалью_не_дотянутся() -> None:
-    """`ops.run` зовёт одно место — кадр канала менеджера (`link.py`); ни локальная дверь, ни перенос
+    """`ops.run` зовёт одно место — кадр канала менеджера (`core/link.py`); ни локальная дверь, ни перенос
     запроса жильца (`relay_api`), ни `connect`/служба `ha` до операции и до выпуска токена не доходят."""
     callers = [
         path.relative_to(PKG).as_posix()
         for path in PKG.rglob("*.py")
         if re.search(r"\bops\.run\(|\bops_mod\.run\(|\bfrom \.ops import run\b", path.read_text(encoding="utf-8"))
     ]
-    assert callers == ["link.py"]
+    assert callers == ["core/link.py"]
     # Ни один модуль дверей не знает ни операции, ни выпускающего модуля.
     for name in ("http.py", "http_door.py", "core/relay_api.py", "core/connect.py", "core/services.py", "ha_api.py"):
         text = _source(name)
@@ -175,7 +175,7 @@ def test_только_канал_менеджера_зовёт_операцию_
     users = sorted(
         p.relative_to(PKG).as_posix() for p in PKG.rglob("*.py") if "ha_token" in p.read_text(encoding="utf-8")
     )
-    assert users == ["__init__.py", "core/ops.py", "ha_token.py", "link.py"]
+    assert users == ["__init__.py", "core/ops.py", "core/runtime.py", "ha_token.py", "link.py"]
 
 
 def test_служба_ha_по_прежнему_не_выпускает_токены() -> None:
