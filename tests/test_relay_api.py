@@ -408,15 +408,11 @@ def test_connect_отдаёт_ресурс_браузеру_тем_же_путё
 
     seen: list[dict] = []
 
-    async def fake_http(payload):
+    async def fake_http_raw(payload, session=None):
         seen.append(payload)
-        return {
-            "status": 200,
-            "headers": {"Content-Type": "image/jpeg"},
-            "bodyBase64": base64.b64encode(JPEG).decode("ascii"),
-        }
+        return 200, {"Content-Type": "image/jpeg"}, JPEG
 
-    monkeypatch.setattr(connect_mod, "_http", fake_http)
+    monkeypatch.setattr(connect_mod, "_http_raw", fake_http_raw)
 
     req = (
         base64.urlsafe_b64encode(

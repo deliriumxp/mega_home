@@ -97,7 +97,7 @@ def test_метка_кэша_ресурса_своя_у_службы_запис�
 
     answers: list[tuple[int, dict, bytes]] = []
 
-    async def fake_http_raw(payload):
+    async def fake_http_raw(payload, session=None):
         return answers.pop(0)
 
     monkeypatch.setattr(connect_mod, "_http_raw", fake_http_raw)

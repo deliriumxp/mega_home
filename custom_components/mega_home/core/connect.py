@@ -79,10 +79,10 @@ async def perform(
             return await cache.serve(
                 raw_payload,
                 plan,
-                lambda sub_raw, sub_plan: _http(with_service(sub_raw, bundle), sub_plan),
+                lambda sub_raw, sub_plan: _http(with_service(sub_raw, bundle), sub_plan, session=session),
                 bundle=bundle,
             )
-        return await _http(payload, plan)
+        return await (_http(payload, plan, session=session) if session is not None else _http(payload, plan))
     # Виды ниже живут в своих модулях, и те берут общее отсюда — импорт при вызове, а не при загрузке.
     from . import connect_sockets, mqtt
 
@@ -113,7 +113,7 @@ async def _wait_stream(spec: Any, session: Any = None) -> None:
     if not ok:
         raise OpError(f"поток {spec['name']} не дождался подключения", 504)
 
-async def resource(payload: dict[str, Any]) -> tuple[int, str, bytes, str]:
+async def resource(payload: dict[str, Any], session: Any = None) -> tuple[int, str, bytes, str]:
     """Тот же вызов, но ответ — РЕСУРС для браузера: `(статус, тип, байты, кэш)`.
 
     ⚠ Ось «потребление ответа» (`docs/home-gateway.md`, «Полнота двери»). У
@@ -152,7 +152,7 @@ async def resource(payload: dict[str, Any]) -> tuple[int, str, bytes, str]:
     # Данные из интернета — коду, `POST` (`perform`); картинки интернета браузер берёт сам.
     if is_name(str(payload.get("host") or "").strip()) and services.entry(str(payload.get("host") or "").strip()) is None:
         raise OpError("Ресурсом отдаётся устройство объекта или служба дома; интернет — данными коду (POST)", 403)
-    status, headers, raw = await _http_raw(with_service({**payload, "method": "GET"}, bundle=True))
+    status, headers, raw = await _http_raw(with_service({**payload, "method": "GET"}, bundle=True), session=session)
     content_type = next(
         (str(v) for k, v in headers.items() if str(k).lower() == "content-type"),
         "application/octet-stream",
@@ -490,22 +490,39 @@ async def http_send(
         method, url, data=body, headers=signed, allow_redirects=False, timeout=timeout
     )
 
-async def _http_raw(payload: dict[str, Any]) -> tuple[int, dict[str, str], bytes]:
+async def _http_raw(payload: dict[str, Any], session: Any = None) -> tuple[int, dict[str, str], bytes]:
     call = prepare_http(payload)
+    # Для внутренних loopback-служб без TLS (go2rtc, recorder, ha) переиспользуем общую
+    # keep-alive сессию хозяина, чтобы не делать TCP handshake на каждый кадр или запрос.
+    reuse = (
+        session is not None
+        and not getattr(session, "closed", False)
+        and call["host"] == "127.0.0.1"
+        and not call["tls"]
+        and not call.get("tlsPayload")
+    )
     try:
-        async with await client_for(call) as session:
-            timeout = aiohttp.ClientTimeout(total=call["timeout"])
+        timeout = aiohttp.ClientTimeout(total=call["timeout"])
+        if reuse:
             async with await http_send(session, call, timeout) as response:
                 raw = await _read_all(response)
                 headers = {str(k): str(v) for k, v in response.headers.items()}
                 status = response.status
+        else:
+            async with await client_for(call) as own_session:
+                async with await http_send(own_session, call, timeout) as response:
+                    raw = await _read_all(response)
+                    headers = {str(k): str(v) for k, v in response.headers.items()}
+                    status = response.status
     except (aiohttp.ClientError, asyncio.TimeoutError) as err:
         raise OpError(_reason(err), 502) from err
     return status, headers, raw
 
 
-async def _http(payload: dict[str, Any], plan: reduce_mod.Plan | None = None) -> dict[str, Any]:
-    status, headers, raw = await _http_raw(payload)
+async def _http(
+    payload: dict[str, Any], plan: reduce_mod.Plan | None = None, session: Any = None,
+) -> dict[str, Any]:
+    status, headers, raw = await _http_raw(payload, session=session)
     # ⚠ Отказ адресата и не-JSON уходят как есть: чужую ошибку толкует вызывающий.
     # Свёртка — в исполнителе: разбор мегабайтов JSON в цикле событий остановил
     # бы весь Home Assistant (у ядра без HA `host` здесь нет — исполнитель цикла).

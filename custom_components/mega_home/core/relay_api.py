@@ -147,7 +147,7 @@ async def dispatch(
         # адресата уезжает как есть, с его типом, — кадр и файл браузер берёт
         # сам одной ходкой (`docs/home-gateway.md`, «Полнота двери»). Не новый
         # маршрут: замок 2 считает пути, а не методы.
-        return await ops.connect_resource(_resource_request(query))
+        return await ops.connect_resource(_resource_request(query), coordinator)
     if path.startswith("api/photo"):
         # `api/photos` (список) и `api/photo/<ключ>` (файл) — ОДИН префикс:
         # два разных `startswith` заперлись бы замком маршрутов как две

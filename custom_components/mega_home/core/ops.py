@@ -183,14 +183,16 @@ async def connect(
         kwargs["session"] = session
     return await connect_mod.perform(payload, bundle, **kwargs)
 
-async def connect_resource(payload: dict[str, Any]) -> tuple[int, str, bytes, str]:
+async def connect_resource(payload: dict[str, Any], coordinator: Any = None) -> tuple[int, str, bytes, str]:
     """Тот же `connect`, но ответ — РЕСУРС для браузера (`connect.resource`).
 
     Точка входа общая для обеих дверей: локального маршрута `GET api/connect`
     (`http.py`) и перенесённого через менеджера (`relay_api.py`). Разъехаться им
     нельзя — это один и тот же запрос жильца, отличается только адрес базы.
     """
-    return await connect_mod.resource(payload)
+    env = getattr(coordinator, "env", None) if coordinator is not None else None
+    session = env.session() if env is not None and hasattr(env, "session") else None
+    return await connect_mod.resource(payload, session=session)
 
 
 async def intercom(coordinator: Any, payload: dict[str, Any]) -> dict[str, Any]:

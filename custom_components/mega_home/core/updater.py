@@ -1,8 +1,8 @@
 """Общий движок атомарного самообновления пакета с менеджера (HA и автономная служба).
 
-Скачивает манифест, сверяет версии и контрольные суммы, переиспользует неизменившиеся файлы
-с диска, проверяет синтаксис всех `.py` до подмены и атомарно меняет каталог целиком.
-Способ перезапуска и расположение рабочего каталога задаёт адаптер среды.
+Скачивает манифест (`manifest_fetch.py`), сверяет версии и контрольные суммы,
+переиспользует неизменившиеся файлы с диска, проверяет синтаксис всех `.py`
+до подмены и атомарно меняет каталог целиком.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import asyncio
 import hashlib
 import shutil
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from http import HTTPStatus
 from json import loads
 from pathlib import Path
@@ -19,14 +19,19 @@ from typing import Any
 
 from .api import ManagerClient, ManagerError
 from .const import INTEGRATION_VERSION, LOGGER
+from .manifest_fetch import (
+    DEFAULT_CONCURRENCY as DOWNLOAD_CONCURRENCY,
+    DEFAULT_RETRIES as FILE_RETRIES,
+    DEFAULT_RETRY_DELAY as FILE_RETRY_DELAY,
+    RunFn,
+    download_manifest_files,
+    resolve_inside,
+)
 from .ops_base import OpError
 
 WORK_DIR = ".mega_home_update"
 MANIFEST_TIMEOUT = 30.0
 DOWNLOAD_TIMEOUT = 120.0
-DOWNLOAD_CONCURRENCY = 6
-FILE_RETRIES = 2
-FILE_RETRY_DELAY = 0.5
 MAX_FILES = 400
 MAX_TOTAL_BYTES = 16 * 1024 * 1024
 REQUIRED_FILES = ("manifest.json", "__init__.py")
@@ -42,8 +47,6 @@ def _get_lock() -> asyncio.Lock:
         lock = asyncio.Lock()
         _LOCKS[loop] = lock
     return lock
-
-RunFn = Callable[..., Awaitable[Any]]
 
 
 async def run_self_update(
@@ -109,7 +112,6 @@ async def _self_update(
     if wanted and wanted != target:
         LOGGER.debug("Менеджер назвал %s, манифест говорит %s — ставим манифест", wanted, target)
 
-    # Ставим по содержимому (правка без подъёма номера доезжает), но не понижаем.
     downgrade = version_older(target, installed)
     installing = not downgrade and await run(_differs, package_dir, files)
     on_disk = installed
@@ -179,74 +181,28 @@ async def _download(
         if not isinstance(path, str) or not isinstance(digest, str):
             raise ValueError("запись манифеста без пути или хеша")
         paths.add(path)
-        entries.append((path, digest, _resolve_inside(staging, path)))
+        entries.append((path, digest, resolve_inside(staging, path, "путь выходит за каталог пакета")))
     missing = [name for name in required_files if name not in paths]
     if missing:
         raise ValueError(f"в манифесте нет {', '.join(missing)} — это не целая интеграция")
-    await run(_reset_dir, staging)
 
-    sem = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
-    written = 0
-
-    async def fetch_one(path: str, digest: str, dest: Path) -> None:
-        nonlocal written
-        async with sem:
-            if current_dir is not None:
-                reused = await run(_reuse, current_dir, path, digest, dest)
-                if reused is not None:
-                    written += reused
-                    if written > MAX_TOTAL_BYTES:
-                        raise ValueError(f"пакет превышает {MAX_TOTAL_BYTES} байт")
-                    return
-            payload = await _fetch_with_retry(client, path, digest, retry_delay)
-            written += len(payload)
-            if written > MAX_TOTAL_BYTES:
-                raise ValueError(f"пакет превышает {MAX_TOTAL_BYTES} байт")
-            await run(_write, dest, payload)
-
-    tasks = [asyncio.create_task(fetch_one(path, digest, dest)) for path, digest, dest in entries]
-    try:
-        await asyncio.gather(*tasks)
-    except BaseException:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
+    await download_manifest_files(
+        run,
+        client.async_integration_file,
+        entries,
+        staging,
+        max_total_bytes=MAX_TOTAL_BYTES,
+        sources=(current_dir,) if current_dir is not None else (),
+        concurrency=DOWNLOAD_CONCURRENCY,
+        retries=FILE_RETRIES,
+        retry_delay=retry_delay,
+        mismatch_msg="не сошлась контрольная сумма",
+        size_msg="пакет превышает",
+    )
     staged = await run(manifest_version, staging)
     if staged != target:
         raise ValueError(f"скачан manifest.json версии «{staged}», объявлена {target}")
     await run(_verify_python, staging)
-
-
-async def _fetch_with_retry(
-    client: ManagerClient, path: str, digest: str, retry_delay: float
-) -> bytes:
-    last_err: Exception | None = None
-    for attempt in range(FILE_RETRIES + 1):
-        try:
-            payload = await client.async_integration_file(path)
-        except (ManagerError, asyncio.TimeoutError, TimeoutError, OSError) as err:
-            last_err = err
-            if attempt < FILE_RETRIES:
-                await asyncio.sleep(retry_delay * (attempt + 1))
-                continue
-            raise
-        if hashlib.sha256(payload).hexdigest() != digest:
-            raise ValueError(f"не сошлась контрольная сумма {path}")
-        return payload
-    assert last_err is not None
-    raise last_err
-
-
-def _reuse(source_dir: Path, relative: str, digest: str, dest: Path) -> int | None:
-    try:
-        payload = _resolve_inside(source_dir, relative).read_bytes()
-    except (OSError, ValueError):
-        return None
-    if hashlib.sha256(payload).hexdigest() != digest:
-        return None
-    _write(dest, payload)
-    return len(payload)
 
 
 def _verify_python(root: Path) -> None:
@@ -300,23 +256,6 @@ def manifest_version(package_dir: Path) -> str:
         return version if isinstance(version, str) else ""
     except Exception:  # noqa: BLE001 - неизвестная версия на диске = ставим заново
         return ""
-
-
-def _resolve_inside(root: Path, relative: str) -> Path:
-    target = (root / relative).resolve()
-    if not str(target).startswith(str(root.resolve()) + "/"):
-        raise ValueError(f"путь выходит за каталог пакета: {relative}")
-    return target
-
-
-def _reset_dir(path: Path) -> None:
-    shutil.rmtree(path, ignore_errors=True)
-    path.mkdir(parents=True, exist_ok=True)
-
-
-def _write(path: Path, payload: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(payload)
 
 
 def _swap(staging: Path, target: Path, previous: Path) -> None:

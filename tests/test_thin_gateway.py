@@ -677,10 +677,10 @@ def test_размер_ядра_не_растёт_прикладной_логик
     (`core/plate.py`, `core/plate_watch.py`, `relu6` в `nn.py`/`native_graph.py`, метки и фильтр `plate`
     в `recorder_events.py`/`recorder_events_api.py`, живые рамки в `video_pipeline.py`). Замер — 18 165;
     планка — +40.
-    ⚠ 18 205 → 19 490 (архитектурная унификация HA и standalone): перенос общего кода из корня пакета и
+    ⚠ 18 205 → 19 550 (архитектурная унификация HA и standalone): перенос общего кода из корня пакета и
     `standalone/` в `core/` без добавления прикладной логики (`core/updater.py`, `core/http_common.py`,
-    `core/runtime.py`, `core/link.py`, инкапсуляция `go2rtc_embed.Go2RtcManager`). Общий объём пакета при
-    этом сократился за счёт удаления дублей адаптеров. Замер — ~19 450; планка — +40.
+    `core/runtime.py`, `core/link.py`, `core/manifest_fetch.py`, инкапсуляция `go2rtc_embed.Go2RtcManager`,
+    переиспользование HTTP-сессии loopback). Общий объём пакета сократился на ~1 200 строк. Замер — 19 508; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 19490
+    assert total <= 19550
