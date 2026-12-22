@@ -52,6 +52,7 @@ class ReaderSpec:
     person_jpeg: bool = True
     share_latest: bool = False
     latest_fps: float = LATEST_FPS
+    latest_width: int = LATEST_WIDTH
 
 
 @dataclass(frozen=True)
@@ -97,11 +98,17 @@ def reader_plan(camera: CameraPlan, cache: Path, record_on: bool, preview_root: 
         else None
     )
     ratio = max(round((fps or 1.0) * min(every, live_step)), 1)
-    # У входа лица проверяются до двух раз в секунду по полному кадру декодера детекции.
+    # У входа лица и номера проверяются до двух раз в секунду по полному кадру декодера детекции.
     faces = params.get("face") if params else None
     if faces is None and isinstance(person, dict):
         faces = person.get("face")
-    latest_fps = min(fps, 2.0) if (fps and isinstance(faces, dict)) else LATEST_FPS
+    plates = params.get("plate") if params else None
+    latest_fps = min(fps, 2.0) if (fps and (isinstance(faces, dict) or isinstance(plates, dict))) else LATEST_FPS
+    latest_width = (
+        int(_bounded(plates.get("frameWidth", LATEST_WIDTH), LATEST_WIDTH, LATEST_WIDTH, 1920)) // 2 * 2
+        if isinstance(plates, dict)
+        else LATEST_WIDTH
+    )
     p_jpeg = has_pillow() if person_width is not None else False
     big_fps = (fps / ratio) if (fps is not None and person_width is not None) else 0.0
     out.append(
@@ -117,8 +124,9 @@ def reader_plan(camera: CameraPlan, cache: Path, record_on: bool, preview_root: 
             keyframes_only=params is None,
             input=camera.streams[decoder].input,
             person_jpeg=p_jpeg,
-            share_latest=bool(person_width == LATEST_WIDTH and p_jpeg and big_fps >= latest_fps),
+            share_latest=bool(person_width == latest_width and p_jpeg and big_fps >= latest_fps),
             latest_fps=latest_fps,
+            latest_width=latest_width,
         )
     )
     return out
@@ -171,17 +179,17 @@ def _cascade_branches(
     lf_out = ["-threads:v", "1", *([] if full else ["-fps_mode", "passthrough"]),
         "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5", f"pipe:{fds.latest}",
     ] if has_lf else []
-    lf_h = _height_16x9(LATEST_WIDTH)
+    lf_h = _height_16x9(spec.latest_width)
     if has_lf and has_pv:
         assert spec.preview_dir is not None
         rate = f"fps={spec.latest_fps:g}," if full else ""
-        nodes.append(("hi", f"{rate}scale={LATEST_WIDTH}:{lf_h}:flags=fast_bilinear,split=2[lf][pv_in]"))
+        nodes.append(("hi", f"{rate}scale={spec.latest_width}:{lf_h}:flags=fast_bilinear,split=2[lf][pv_in]"))
         pv_rate = f"fps={PREVIEW_FPS:g}," if full and spec.latest_fps > PREVIEW_FPS else ""
         extra.append(f"[pv_in]{pv_rate}scale=-2:{tune.height}:flags=fast_bilinear,format=yuv420p[pv]")
         maps += [("[lf]", lf_out), ("[pv]", preview_output_args(tune, spec.preview_dir.parent))]
     elif has_lf:
         rate = f"fps={spec.latest_fps:g}," if full else ""
-        nodes.append(("lf", f"{rate}scale={LATEST_WIDTH}:{lf_h}:flags=fast_bilinear[lf]"))
+        nodes.append(("lf", f"{rate}scale={spec.latest_width}:{lf_h}:flags=fast_bilinear[lf]"))
         maps.append(("[lf]", lf_out))
     elif has_pv:
         assert spec.preview_dir is not None

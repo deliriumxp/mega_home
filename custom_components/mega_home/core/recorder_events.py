@@ -41,6 +41,8 @@ class Mark:
     scores: dict[str, float] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
     person: str | None = None
+    plate: str | None = None
+    plate_label: str | None = None
     picture: bytes | None = None
     picture_owner: str | None = None
     has_frame: bool = False
@@ -67,11 +69,15 @@ class Mark:
             out["meta"] = dict(self.meta)
         if self.person:
             out["person"] = self.person
+        if self.plate:
+            out["plate"] = self.plate
+        if self.plate_label:
+            out["plateLabel"] = self.plate_label
         return out
 
 
-# Приоритет ярлыков для кадра события: распознанное лицо > человек > животное > транспорт.
-_LABEL_PRIORITY = {"face": 4, "person": 3, "animal": 2, "vehicle": 1}
+# Приоритет ярлыков для кадра события: распознанное лицо/номер > человек > животное > транспорт.
+_LABEL_PRIORITY = {"face": 4, "plate": 4, "person": 3, "animal": 2, "vehicle": 1}
 
 
 def _can_own_picture(mark: Mark, name: str) -> bool:
@@ -223,6 +229,52 @@ class EventMarks:
         """Закрыть открытый интервал распознанного лица на метке окна."""
         self.unlabel("face", at)
 
+    def mark_plate(
+        self,
+        number: str,
+        at: float,
+        label: str | None = None,
+        picture: bytes | None = None,
+        score: float | None = None,
+    ) -> None:
+        """Зафиксировать распознанный номер автомобиля на метке окна движения."""
+        mark = self._find_mark(at)
+        if not number or mark is None:
+            return
+        changed = False
+        if "plate" not in mark.labels:
+            mark.labels.append("plate")
+            changed = True
+        existing = [part.strip() for part in (mark.plate or "").split(",") if part.strip()]
+        if number not in existing:
+            existing.append(number)
+            mark.plate = ", ".join(existing)
+            changed = True
+        if label:
+            labels = [part.strip() for part in (mark.plate_label or "").split(",") if part.strip()]
+            if label not in labels:
+                labels.append(label)
+                mark.plate_label = ", ".join(labels)
+                changed = True
+        at_ms = int(max(at, mark.start) * 1000)
+        pairs = mark.spans.setdefault("plate", [])
+        if not pairs or (pairs[-1][1] is not None and at_ms > pairs[-1][1]):
+            stop_ms = None if mark.stop is None else max(int(mark.stop * 1000), at_ms)
+            pairs.append([at_ms, stop_ms])
+            changed = True
+        scored = self._raise_score(mark, "plate", score)
+        if picture and _can_own_picture(mark, "plate") and (mark.picture_owner != "plate" or scored):
+            mark.picture = picture
+            mark.picture_owner = "plate"
+            mark.has_frame = True
+            changed = True
+        if changed or scored:
+            mark.dirty = True
+
+    def unmark_plate(self, at: float) -> None:
+        """Закрыть открытый интервал распознанного номера на метке окна."""
+        self.unlabel("plate", at)
+
     def recorded(self, start: float, stop: float, pre_s: float, post_s: float) -> None:
         """Кусок записи `[start, stop]` лёг в хранилище: метки, чьё окно с запасом он задевает, — записанные."""
         for mark in self.marks:
@@ -243,13 +295,20 @@ class EventMarks:
         self.marks = [m for m in self.marks if not (m.recorded and m.stop is not None and not m.dirty)]
         return out
 
-    def active_rows(self, start: float, stop: float, labels: set[str] | None = None, persons: set[str] | None = None) -> list[dict[str, Any]]:
+    def active_rows(
+        self,
+        start: float,
+        stop: float,
+        labels: set[str] | None = None,
+        persons: set[str] | None = None,
+        plates: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
         """Открытые или ещё не сброшенные на диск метки в окне `[start, stop)` для показа идущих событий."""
         out: list[dict[str, Any]] = []
         for mark in self.marks:
             if mark.stop is not None and not (mark.recorded and mark.dirty):
                 continue
-            if not (start <= mark.start < stop) or not _matches(set(mark.labels), mark.person, labels, persons):
+            if not (start <= mark.start < stop) or not _matches(set(mark.labels), mark.person, mark.plate, labels, persons, plates):
                 continue
             out.append({**mark.row(), "frame": mark.picture is not None or mark.has_frame})
         return out
@@ -284,14 +343,37 @@ def write(items: list[tuple[Path, dict[str, Any], bytes | None]]) -> None:
             out.write(json.dumps({**row, "frame": frame.is_file()}) + "\n")
 
 
-def _matches(row_labels: set[str] | frozenset[str], row_person: str | None, labels: set[str] | None, persons: set[str] | None) -> bool:
-    if not persons:
+def _matches(
+    row_labels: set[str] | frozenset[str],
+    row_person: str | None,
+    row_plate: str | None,
+    labels: set[str] | None,
+    persons: set[str] | None,
+    plates: set[str] | None = None,
+) -> bool:
+    if not persons and not plates:
         return not labels or bool(labels & row_labels)
-    hit = bool(row_person and (persons & {p.strip() for p in row_person.split(",") if p.strip()}))
-    return hit or bool(((labels or set()) - {"person"}) & row_labels)
+    hit = False
+    if persons:
+        hit = hit or bool(row_person and (persons & {p.strip() for p in row_person.split(",") if p.strip()}))
+    if plates:
+        hit = hit or bool(row_plate and (plates & {p.strip() for p in row_plate.split(",") if p.strip()}))
+    extra = set(labels or set())
+    if persons:
+        extra.discard("person")
+    if plates:
+        extra.discard("plate")
+    return hit or bool(extra & row_labels)
 
 
-def read(root: Path, start: float, stop: float, labels: set[str] | None = None, persons: set[str] | None = None) -> list[dict[str, Any]]:
+def read(
+    root: Path,
+    start: float,
+    stop: float,
+    labels: set[str] | None = None,
+    persons: set[str] | None = None,
+    plates: set[str] | None = None,
+) -> list[dict[str, Any]]:
     """Записанные метки с началом в `[start, stop)` (секунды), новые первыми; `labels`/`persons` — отбор по ярлыкам и именам."""
     days = sorted({day_of(start), day_of(stop)} | {day_of(at) for at in range(int(start), int(stop), 86400)})
     rows: dict[str, dict[str, Any]] = {}
@@ -314,7 +396,7 @@ def read(root: Path, start: float, stop: float, labels: set[str] | None = None, 
                     parsed[str(row.get("id"))] = (int(row.get("start") or 0), row, frozenset(row.get("labels") or ()))
             closed_day_put("events", day_dir, parsed)
         for key, (row_start, row, row_labels) in parsed.items():
-            if start_ms <= row_start < stop_ms and _matches(row_labels, row.get("person"), labels, persons):
+            if start_ms <= row_start < stop_ms and _matches(row_labels, row.get("person"), row.get("plate"), labels, persons, plates):
                 rows[key] = row
     return sorted(rows.values(), key=lambda row: -int(row["start"]))
 

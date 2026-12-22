@@ -72,6 +72,7 @@ enum {
     ACT_SILU = 2,
     ACT_SIGMOID = 3,
     ACT_PRELU = 4,
+    ACT_RELU6 = 5,
 };
 
 static inline float prelu_slope(const float *act_w, int32_t prelu_size, int32_t c) {
@@ -81,6 +82,7 @@ static inline float prelu_slope(const float *act_w, int32_t prelu_size, int32_t 
 
 static inline float apply_act_scalar(float v, int32_t act, float pw) {
     if (act == ACT_RELU) return v > 0.0f ? v : 0.0f;
+    if (act == ACT_RELU6) return v <= 0.0f ? 0.0f : (v >= 6.0f ? 6.0f : v);
     if (act == ACT_PRELU) return v >= 0.0f ? v : v * pw;
     if (act == ACT_SILU || act == ACT_SIGMOID) {
         float num = (act == ACT_SILU) ? v : 1.0f;
@@ -130,6 +132,7 @@ static inline float32x4_t fast_expf4_neon(float32x4_t x) {
 
 static inline float32x4_t apply_act4_neon(float32x4_t v, int32_t act, float32x4_t vzero, float32x4_t vpw) {
     if (act == ACT_RELU) return vmaxq_f32(v, vzero);
+    if (act == ACT_RELU6) return vminq_f32(vmaxq_f32(v, vzero), vdupq_n_f32(6.0f));
     if (act == ACT_PRELU) return vfmaq_f32(vmaxq_f32(v, vzero), vminq_f32(v, vzero), vpw);
     if (act == ACT_SILU || act == ACT_SIGMOID) {
         float32x4_t vone = vdupq_n_f32(1.0f);
@@ -159,6 +162,7 @@ static inline __m128 fast_expf4_sse2(__m128 x) {
 
 static inline __m128 apply_act4_sse2(__m128 v, int32_t act, __m128 vzero, __m128 vone, __m128 vpw) {
     if (act == ACT_RELU) return _mm_max_ps(v, vzero);
+    if (act == ACT_RELU6) return _mm_min_ps(_mm_max_ps(v, vzero), _mm_set1_ps(6.0f));
     if (act == ACT_PRELU) return _mm_add_ps(_mm_max_ps(v, vzero), _mm_mul_ps(_mm_min_ps(v, vzero), vpw));
     if (act == ACT_SILU || act == ACT_SIGMOID) {
         __m128 num = (act == ACT_SILU) ? v : vone;
@@ -187,6 +191,7 @@ static inline __m256 fast_expf8_avx2(__m256 x) {
 __attribute__((target("avx2,fma")))
 static inline __m256 apply_act8_avx2(__m256 v, int32_t act, __m256 vzero, __m256 vone, __m256 vpw) {
     if (act == ACT_RELU) return _mm256_max_ps(v, vzero);
+    if (act == ACT_RELU6) return _mm256_min_ps(_mm256_max_ps(v, vzero), _mm256_set1_ps(6.0f));
     if (act == ACT_PRELU) return _mm256_fmadd_ps(_mm256_min_ps(v, vzero), vpw, _mm256_max_ps(v, vzero));
     if (act == ACT_SILU || act == ACT_SIGMOID) {
         __m256 num = (act == ACT_SILU) ? v : vone;

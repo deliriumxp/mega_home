@@ -40,8 +40,9 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
             return web.json_response({"error": "нет чисел from и to"}, status=400)
         labels = set(filter(None, request.query.get("labels", "").split(",")))
         persons = {p.strip() for p in request.query.get("persons", "").split(",") if p.strip()}
-        rows = await recorder.env.run(recorder_events.read, sink.index.root, start, stop, labels, persons)
-        live = sink.events.active_rows(start, stop, labels, persons)
+        plates = {p.strip() for p in request.query.get("plates", "").split(",") if p.strip()}
+        rows = await recorder.env.run(recorder_events.read, sink.index.root, start, stop, labels, persons, plates)
+        live = sink.events.active_rows(start, stop, labels, persons, plates)
         if live:
             by_id = {str(r["id"]): r for r in rows}
             for item in live:

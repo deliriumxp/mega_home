@@ -91,6 +91,7 @@ class VideoSection:
     preview: PreviewTune
     cameras: tuple[CameraPlan, ...]
     faces: tuple[dict[str, Any], ...] = ()
+    plates: tuple[dict[str, Any], ...] = ()
 
 
 def _clean_vector(raw: Any) -> list[float] | None:
@@ -121,6 +122,21 @@ def _faces(raw: Any) -> tuple[dict[str, Any], ...]:
     return tuple(out)
 
 
+def _plates(raw: Any) -> tuple[dict[str, Any], ...]:
+    if not isinstance(raw, list):
+        return ()
+    out: list[dict[str, Any]] = []
+    for item in raw[:64]:
+        if not isinstance(item, dict) or not item.get("id") or not item.get("plate"):
+            continue
+        out.append({
+            "id": str(item["id"])[:32],
+            "plate": str(item["plate"])[:20],
+            "label": str(item.get("label") or "")[:40],
+        })
+    return tuple(out)
+
+
 def video_section(config: Any) -> VideoSection | None:
     """Раздел `video`; нет его или он не объект — `None` (дом идёт прежним разделом `recorder`)."""
     raw = config.get("video") if isinstance(config, dict) else None
@@ -135,6 +151,7 @@ def video_section(config: Any) -> VideoSection | None:
         preview=tune_of(raw.get("preview")),
         cameras=tuple(camera for item in raw.get("cameras") or [] if (camera := _camera(item)) is not None),
         faces=_faces(raw.get("faces")),
+        plates=_plates(raw.get("plates")),
     )
 
 

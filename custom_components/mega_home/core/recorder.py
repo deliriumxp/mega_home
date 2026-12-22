@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import face, services, storage
+from . import face, plate, services, storage
 from .const import LOGGER
 from .host import Host
 from .recorder_cache import RAM_PER_CAMERA, cap_bytes, memory_available, ram_fits, shed  # noqa: F401
@@ -111,8 +111,10 @@ class Recorder:
             "trimmedBytes": 0,
         }
         self.faces: tuple[dict[str, Any], ...] = ()
+        self.plates: dict[str, dict[str, str]] = {}
         self.sightings = face.FaceSightings()
         self.face_sem = asyncio.Semaphore(1)
+        self.plate_sem = asyncio.Semaphore(1)
         self.detect_sem = asyncio.Semaphore(1)
 
     def sinks(self) -> list[RecordSink]:
@@ -163,10 +165,12 @@ class Recorder:
                 await self._stop_all()
                 self.pipelines = {}
                 self.faces = ()
+                self.plates = {}
                 self._where = None
                 await self._storage_from(Path(""), None, False, 0, PreviewTune())
                 return
             self.faces = await self.env.run(face.prepare_profiles, video.faces) if video.faces else ()
+            self.plates = plate.prepare_known(video.plates) if video.plates else {}
             where = (video.storage, json.dumps(video.mount, sort_keys=True), video.local, video.limit, video.preview)
             # ⚠ Хранилище то же — пересоздаются только изменившиеся камеры: правка маски одной камеры перезапускала все,
             # каждая теряла предзапись, детектор калибровался заново (ревью 2026-10-27).

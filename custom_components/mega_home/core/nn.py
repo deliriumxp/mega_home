@@ -156,6 +156,8 @@ def _read_graph(np: Any, path: Path) -> dict[str, Any]:
         for step_idx, op_item in enumerate(ops):
             op_item["drop"] = tuple(drop_at[step_idx])
         graph = {"ops": ops, "outputs": meta["outputs"], "strides": tuple(meta.get("strides") or ())}
+        if "priors" in data:
+            graph["priors"] = data["priors"].astype(np.float32)
         from . import native_nn  # noqa: PLC0415
 
         native_plan = native_nn.compile_graph(np, graph)
@@ -248,6 +250,12 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
                 y = inp
             else:
                 y = np.maximum(inp, 0.0)
+        elif op == "relu6":
+            if in0 in drops:
+                np.clip(inp, 0.0, 6.0, out=inp)
+                y = inp
+            else:
+                y = np.clip(inp, 0.0, 6.0)
         elif op == "silu":
             y = np.negative(inp)
             np.minimum(y, np.float32(50.0), out=y)

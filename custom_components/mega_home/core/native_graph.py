@@ -12,8 +12,8 @@ _OP_CODES = {
     "add": 5, "concat": 6, "flatten": 7, "fc": 8, "act": 9,
 }
 _GRAPH_OPS = ("conv", "focus", "maxpool", "upsample2", "add", "concat", "flatten", "fc")
-_STANDALONE_ACTS = ("relu", "silu", "sigmoid", "prelu")
-_ACT_CODES = {"none": 0, "relu": 1, "silu": 2, "sigmoid": 3, "prelu": 4}
+_STANDALONE_ACTS = ("relu", "silu", "sigmoid", "prelu", "relu6")
+_ACT_CODES = {"none": 0, "relu": 1, "silu": 2, "sigmoid": 3, "prelu": 4, "relu6": 5}
 
 
 class MegaOp(ctypes.Structure):

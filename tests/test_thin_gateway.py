@@ -673,6 +673,10 @@ def test_размер_ядра_не_растёт_прикладной_логик
     retained-пакеты (`_retained_frames`), разобранные части тем (`_retained_parts`), ограниченный
     кэш ответов на шаблоны (`_wild_cache`) с точечной инвалидацией и пакетная отправка пачками по
     `YIELD_EVERY` кадров без нарушения MQTT 3.1.1. Замер — 17 568; планка — +40.
+    ⚠ 17 608 → 18 205 (0.7.35), п. 2 закрытого списка — локальное распознавание автомобильных номеров РФ
+    (`core/plate.py`, `core/plate_watch.py`, `relu6` в `nn.py`/`native_graph.py`, метки и фильтр `plate`
+    в `recorder_events.py`/`recorder_events_api.py`, живые рамки в `video_pipeline.py`). Замер — 18 165;
+    планка — +40.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 17608
+    assert total <= 18205

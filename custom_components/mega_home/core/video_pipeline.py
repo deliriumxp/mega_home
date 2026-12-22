@@ -29,6 +29,7 @@ from . import go2rtc_streams, motion, nn
 from .activity import ActivityBuckets
 from .const import LOGGER
 from .face_watch import FaceWatch
+from .plate_watch import PlateWatch
 from .go2rtc_embed import API_PORT
 from .latest_frame import LatestFrame, pump
 from .live_boxes import BoxTracker
@@ -84,6 +85,7 @@ class CameraPipeline:
         self._loops: dict[str, motion.MotionLoop] = {}
         self._consumers: dict[str, list[Any]] = {}
         self.faces = FaceWatch(self)
+        self.plates = PlateWatch(self)
         options = plan.detect.params.get("person") if plan.detect else None
         opts = options if isinstance(options, dict) else {}
         self._people_enabled = isinstance(options, dict) and "person" in dict(motion._parse_classes(opts.get("classes")))
@@ -107,6 +109,7 @@ class CameraPipeline:
     def share(self, at: float, value: float) -> None:
         self.activity.note(at, value)
         self.faces.pulse()
+        self.plates.pulse()
 
     def emit(self, event: str, data: dict[str, Any], file: tuple[str, bytes] | None) -> None:
         # `local` — запись по движению и лента внутри дома видят событие без менеджера.
@@ -115,7 +118,7 @@ class CameraPipeline:
         hub_file = None if isinstance(self.record, RecordSink) else file
         frame = self.rec.publish(self.plan.id, SOURCE, event, data, local=True, file=hub_file)
         # Объект в окне движения (`person`, `animal`, `vehicle`…) — ярлык метки события и его снимок.
-        state = data.get(event) if event not in ("motion", "face") else None
+        state = data.get(event) if event not in ("motion", "face", "plate") else None
         if state == "start":
             if event == "person":
                 self._person_active = True
@@ -169,6 +172,7 @@ class CameraPipeline:
     def touch_live_watch(self) -> None:
         self._live_until = time.monotonic() + self._live_watch_s
         self.faces.watch(self._live_until)
+        self.plates.watch(self._live_until)
 
     async def wait_live(self, after: int, timeout: float) -> None:
         if after != self._live_seq or timeout <= 0.0:
@@ -203,10 +207,12 @@ class CameraPipeline:
             "personBox": boxes[0] if self._person_active and boxes else None,
             **({"personBoxes": boxes} if self._people_enabled else {}),
             **({"faceBoxes": self.faces.live_boxes()} if self.faces.threshold is not None else {}),
+            **({"plateBoxes": self.plates.live_boxes()} if self.plates.enabled else {}),
             "faces": [
                 {"id": pid, "name": name, "box": self.faces.boxes.get(pid)}
                 for pid, name in self.faces.names.items()
             ],
+            "plates": self.plates.live_items(),
             "objects": sorted(self._active_objects),
         }
 
@@ -247,6 +253,7 @@ class CameraPipeline:
             if guard is not None:
                 guard.cancel()
             self.faces.close()
+            self.plates.close()
             for key in list(self._loops) + list(self._consumers):
                 self._retire(key)
 
@@ -434,6 +441,7 @@ class CameraPipeline:
         run = self._loops.pop(key, None)
         if run is not None:
             self.faces.close()
+            self.plates.close()
             run.close()
             self._active_frames.clear()
             self._person_tracker.clear()

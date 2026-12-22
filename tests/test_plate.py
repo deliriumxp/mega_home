@@ -1,0 +1,134 @@
+"""Тесты распознавания автомобильных номеров РФ (ГОСТ Р 50577 тип 1)."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from mega_home.core import nn, plate, plate_watch, recorder_events, video_reader, video_spec
+
+
+def test_normalize_plate_lat_and_cyr():
+    assert plate.normalize_plate("a123bc 77") == "А123ВС77"
+    assert plate.normalize_plate("А 123 вс-777") == "А123ВС777"
+    assert plate.normalize_plate("e001kx197") == "Е001КХ197"
+
+
+def test_prepare_known_indexes_by_canonical_plate():
+    known = plate.prepare_known([
+        {"id": "p_1", "plate": "a123bc77", "label": "Иван"},
+        {"id": "", "plate": "B222BB77", "label": "Пустой id"},
+    ])
+    assert list(known.keys()) == ["А123ВС77"]
+    assert known["А123ВС77"] == {"id": "p_1", "plate": "А123ВС77", "label": "Иван"}
+
+
+def test_tune_of_clamps_bounds():
+    t = plate.tune_of({"threshold": 0.01, "ocrThreshold": 2.0, "confirmHits": 99, "minPlateW": 4})
+    assert t.threshold == 0.15
+    assert t.ocr_threshold == 0.98
+    assert t.confirm_hits == 5
+    assert t.min_plate_w == 16
+
+
+def test_plate_det_model_loads_native_and_runs():
+    assert plate.DET_MODEL.is_file()
+    graph = nn.load_graph(np, plate.DET_MODEL)
+    assert "priors" in graph
+    assert "_native" in graph
+    outs = nn.run_graph(np, graph, np.zeros((3, 300, 300), dtype=np.float32))
+    assert len(outs) == 6
+
+
+def test_plate_watch_confirm_and_leave():
+    emitted: list[tuple[str, dict, object]] = []
+    marked: list[tuple] = []
+    unmarked: list[float] = []
+
+    class FakeEvents:
+        def mark_plate(self, number, at, label=None, picture=None, score=None):
+            marked.append((number, label, score))
+
+        def unmark_plate(self, at):
+            unmarked.append(at)
+
+    pipe = SimpleNamespace(
+        plan=SimpleNamespace(id="cam1", detect=SimpleNamespace(params={"plate": {"confirmHits": 2, "ocrThreshold": 0.55}})),
+        record=SimpleNamespace(events=FakeEvents()),
+        emit=lambda ev, data, file: emitted.append((ev, data, file)),
+        note_live_change=lambda: None,
+    )
+    watch = plate_watch.PlateWatch(pipe)  # type: ignore[arg-type]
+
+    # Неизвестный номер подтверждается только со второго попадания.
+    res_unknown = {"plates": [{"number": "А123ВС77", "id": "", "label": "", "score": 0.82, "box": [0.2, 0.5, 0.15, 0.05], "shot": b"jpg"}]}
+    watch._observe(res_unknown, at=100.0, now=10.0)
+    assert emitted == []
+    watch._observe(res_unknown, at=101.0, now=11.0)
+    assert len(emitted) == 1
+    assert emitted[0][0] == "plate"
+    assert emitted[0][1]["plate"] == "start"
+    assert emitted[0][1]["number"] == "А123ВС77"
+    assert emitted[0][1]["text"] == "А123ВС77"
+    assert marked == [("А123ВС77", None, 0.82)]
+
+    # Известный номер с высокой уверенностью подтверждается сразу.
+    res_known = {"plates": [{"number": "Е777КХ777", "id": "p_1", "label": "Олег", "score": 0.88, "box": [0.4, 0.5, 0.15, 0.05], "shot": b"jpg2"}]}
+    watch._observe(res_known, at=102.0, now=12.0)
+    assert len(emitted) == 2
+    assert emitted[1][1]["plateId"] == "p_1"
+    assert emitted[1][1]["label"] == "Олег"
+    assert emitted[1][1]["text"] == "А123ВС77, Е777КХ777"
+
+    # Уход всех номеров.
+    watch.close()
+    stops = [d for ev, d, _ in emitted if ev == "plate" and d.get("plate") == "stop"]
+    assert len(stops) == 2
+    assert stops[-1].get("empty") is True
+    assert len(unmarked) == 1
+
+
+def test_recorder_events_plate_mark_and_filter(tmp_path: Path):
+    marks = recorder_events.EventMarks(tmp_path)
+    marks.open(1000.0, b"motion")
+    marks.mark_plate("А123ВС77", 1002.0, label="Иван", picture=b"plate_jpg", score=0.91)
+    marks.unmark_plate(1005.0)
+    marks.close(1010.0)
+    marks.recorded(995.0, 1015.0, 5.0, 5.0)
+    recorder_events.write(marks.take())
+
+    rows = recorder_events.read(tmp_path, 990.0, 1020.0, labels={"plate"})
+    assert len(rows) == 1
+    assert rows[0]["plate"] == "А123ВС77"
+    assert rows[0]["plateLabel"] == "Иван"
+    assert rows[0]["scores"]["plate"] == 0.91
+    assert "plate" in rows[0]["labels"]
+
+    hit = recorder_events.read(tmp_path, 990.0, 1020.0, plates={"А123ВС77"})
+    miss = recorder_events.read(tmp_path, 990.0, 1020.0, plates={"Х999ХХ99"})
+    assert len(hit) == 1
+    assert miss == []
+
+
+def test_video_reader_enables_fast_latest_for_plate():
+    sec = video_spec.video_section({
+        "video": {
+            "storage": "/mnt/rec",
+            "plates": [{"id": "p_1", "plate": "А123ВС77", "label": "Иван"}],
+            "cameras": [{
+                "id": "cam1",
+                "streams": {"main": {"name": "cam1", "source": "rtsp://127.0.0.1/main"}},
+                "detect": {"stream": "main", "fps": 5, "plate": {"threshold": 0.45, "frameWidth": 960}},
+            }],
+        },
+    })
+    assert sec is not None
+    assert sec.plates == ({"id": "p_1", "plate": "А123ВС77", "label": "Иван"},)
+    specs = video_reader.reader_plan(sec.cameras[0], Path("/tmp/c"), False)
+    assert len(specs) == 1
+    assert specs[0].latest_fps == 2.0
+    assert specs[0].latest_width == 960
