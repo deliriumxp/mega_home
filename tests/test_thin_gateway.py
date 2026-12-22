@@ -681,6 +681,10 @@ def test_размер_ядра_не_растёт_прикладной_логик
     `standalone/` в `core/` без добавления прикладной логики (`core/updater.py`, `core/http_common.py`,
     `core/runtime.py`, `core/link.py`, `core/manifest_fetch.py`, инкапсуляция `go2rtc_embed.Go2RtcManager`,
     переиспользование HTTP-сессии loopback). Общий объём пакета сократился на ~1 200 строк. Замер — 19 508; планка — +42.
+    ⚠ 19 550 → 19 620 (0.7.37), п. 2 закрытого списка и транспорт — каскад высокого разрешения по событию
+    для номеров и дальних лиц (`video_pipeline.hi_res_jpeg`, `video_reader`, `plate_watch`, `face_watch`),
+    повтор WS-Security при смене часов камеры (`connect.py`, `wsse.py`), наблюдение за усыновлённым Asterisk
+    и фоновая уборка зависших вызовов (`sip_bridge.py`, `sip_calls.py`). Замер — 19 578; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 19550
+    assert total <= 19620
