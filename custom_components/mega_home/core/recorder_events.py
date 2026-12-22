@@ -49,6 +49,8 @@ class Mark:
     # Лёг ли кусок записи в окно; записано ли в файл то, что знаем сейчас.
     recorded: bool = False
     dirty: bool = True
+    # Метка открыта распознаванием номера без окна движения; закрывается вместе с уходом номера.
+    _plate_only: bool = False
 
     @property
     def id(self) -> str:
@@ -95,7 +97,9 @@ class EventMarks:
         self.marks: list[Mark] = []
 
     def open(self, at: float, picture: bytes | None) -> None:
-        if self.marks and self.marks[-1].stop is None:
+        open_ = self._open()
+        if open_ is not None:
+            open_._plate_only = False
             return
         self.marks.append(Mark(at, picture=picture, has_frame=picture is not None))
         del self.marks[:-MAX_PENDING]
@@ -238,9 +242,13 @@ class EventMarks:
         score: float | None = None,
     ) -> None:
         """Зафиксировать распознанный номер автомобиля на метке окна движения."""
-        mark = self._find_mark(at)
-        if not number or mark is None:
+        if not number:
             return
+        mark = self._find_mark(at)
+        if mark is None:
+            mark = Mark(at, picture=picture, has_frame=picture is not None, _plate_only=True)
+            self.marks.append(mark)
+            del self.marks[:-MAX_PENDING]
         changed = False
         if "plate" not in mark.labels:
             mark.labels.append("plate")
@@ -274,6 +282,9 @@ class EventMarks:
     def unmark_plate(self, at: float) -> None:
         """Закрыть открытый интервал распознанного номера на метке окна."""
         self.unlabel("plate", at)
+        mark = self._open()
+        if mark is not None and mark._plate_only:
+            self.close(at)
 
     def recorded(self, start: float, stop: float, pre_s: float, post_s: float) -> None:
         """Кусок записи `[start, stop]` лёг в хранилище: метки, чьё окно с запасом он задевает, — записанные."""

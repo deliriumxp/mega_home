@@ -114,6 +114,37 @@ def test_recorder_events_plate_mark_and_filter(tmp_path: Path):
     assert miss == []
 
 
+def test_recorder_events_plate_opens_and_closes_own_mark_without_motion(tmp_path: Path):
+    marks = recorder_events.EventMarks(tmp_path)
+    # Номер распознан без открытого окна движения (например, при живом просмотре или пропуске движения камерой).
+    marks.mark_plate("М456НО777", 2000.0, label="Марина", picture=b"p1", score=0.75)
+    marks.mark_plate("М456НО777", 2002.0, label="Марина", picture=b"p2", score=0.92)
+    active = marks.active_rows(1990.0, 2010.0, labels={"plate"})
+    assert len(active) == 1
+    assert active[0]["plate"] == "М456НО777"
+    assert active[0]["scores"]["plate"] == 0.92
+    assert active[0]["stop"] is None
+
+    marks.unmark_plate(2005.0)
+    assert marks._open() is None
+    marks.recorded(1995.0, 2015.0, 5.0, 5.0)
+    recorder_events.write(marks.take())
+
+    rows = recorder_events.read(tmp_path, 1990.0, 2010.0, labels={"plate"})
+    assert len(rows) == 1
+    assert rows[0]["plate"] == "М456НО777"
+    assert rows[0]["plateLabel"] == "Марина"
+    assert rows[0]["stop"] == 2005000
+
+    # Если движение открылось поверх метки номера, уход номера не должен закрывать окно движения.
+    marks.mark_plate("А001АА77", 2020.0, score=0.8)
+    marks.open(2021.0, b"motion")
+    marks.unmark_plate(2023.0)
+    assert marks._open() is not None
+    marks.close(2025.0)
+    assert marks._open() is None
+
+
 def test_video_reader_enables_fast_latest_for_plate():
     sec = video_spec.video_section({
         "video": {
