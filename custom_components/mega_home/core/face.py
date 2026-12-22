@@ -137,10 +137,12 @@ def embed(np: Any, rec_model: dict[str, Any], aligned_rgb: Any) -> Any:
     return vec / norm if norm > 1e-8 else vec
 
 
-def _open_rgb(raw: bytes) -> Any:
+def _open_rgb(raw: bytes, max_w: int = 1280) -> Any:
     from PIL import Image  # noqa: PLC0415
 
     opened = Image.open(io.BytesIO(raw))
+    if max_w > 0:
+        opened.draft("RGB", (max_w, max_w))
     rgb = opened if opened.mode == "RGB" else opened.convert("RGB")
     rgb.load()
     return rgb

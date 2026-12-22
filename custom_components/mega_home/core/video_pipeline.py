@@ -21,7 +21,7 @@ import shutil
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import aiohttp
 
@@ -77,6 +77,7 @@ class CameraPipeline:
             self.record.snapshot = lambda: (self.latest() or (None, 0.0))[0]
         self.activity = ActivityBuckets()
         self.frame = LatestFrame()
+        self._hi_res_cache: tuple[bytes, float, float] | None = None
         # Пишет ли конвейер сейчас (хранилище годно); детекция и кадр идут и без него.
         self.record_on = False
         self.task: asyncio.Task[None] | None = None
@@ -101,6 +102,32 @@ class CameraPipeline:
 
     def latest(self) -> tuple[bytes, float] | None:
         return self.frame.jpeg()
+
+    async def hi_res_jpeg(self, timeout_s: float = 3.0) -> tuple[bytes, float] | None:
+        """Свежий кадр основного потока по событию (каскад: sub 24/7 + main по движению для номеров/дальних лиц).
+
+        Берёт I-frame из уже открытого в go2rtc потока `main` без постоянного декодера и без второго подключения
+        к камере; при недоступности или на однопоточной камере — мгновенный откат на `latest()`.
+        """
+        main = self.plan.streams.get("main")
+        if main is None or self.plan.detect is None or self.plan.detect.stream == "main":
+            return self.latest()
+        now_mono = time.monotonic()
+        cached = self._hi_res_cache
+        if cached is not None and now_mono - cached[2] < 0.6:
+            return cached[0], cached[1]
+        url = f"http://127.0.0.1:{API_PORT}/api/frame.jpeg?src={quote(main.name, safe='')}"
+        try:
+            async with self.rec.env.session().get(url, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
+                if resp.status < 300:
+                    raw = await resp.read()
+                    if raw:
+                        now_wall = time.time()
+                        self._hi_res_cache = (raw, now_wall, time.monotonic())
+                        return raw, now_wall
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            pass
+        return self.latest()
 
     def motion_changed(self, on: bool, at: float) -> None:
         if self.record is not None:

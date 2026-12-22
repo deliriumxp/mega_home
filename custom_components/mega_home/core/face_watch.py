@@ -27,6 +27,7 @@ class FaceWatch:
         params = pipe.plan.detect.params if pipe.plan.detect else {}
         cfg = _face_cfg(params)
         self.tune = face.tune_of(cfg) if cfg is not None else None
+        self.hi_res = bool(cfg.get("hiRes")) if cfg is not None else False
         self.threshold = self.tune.threshold if self.tune is not None else None
         # Зоны исключения движения не режут лица: дальний фон уже отсечён, а головы у прохода его перекрывают.
         self.mask = cfg.get("mask") if cfg is not None else None
@@ -111,7 +112,7 @@ class FaceWatch:
                     watching = time.monotonic() < self._live_until
                     if began >= self.until and not watching:
                         break
-                    shot = self.pipe.latest()
+                    shot = await self.pipe.hi_res_jpeg() if self.hi_res else self.pipe.latest()
                     if shot and shot[1] != last_stamp and time.time() - shot[1] < max(tune.tail_s, 5.0):
                         raw, last_stamp = shot
                         result = await rec.env.run(face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune)

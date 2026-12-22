@@ -248,6 +248,8 @@ def recognize_jpeg(
     cfg = tune or PlateTune()
     t0 = time.perf_counter()
     opened = Image.open(io.BytesIO(raw_jpeg))
+    # Быстрый IDCT-даунсемплинг libjpeg на 4K кадрах: 3840×2160 → 1920×1080 без лишнего декода 8 Мп.
+    opened.draft("RGB", (1280, 720))
     img = opened if opened.mode == "RGB" else opened.convert("RGB")
     img.load()
     w, h = img.size

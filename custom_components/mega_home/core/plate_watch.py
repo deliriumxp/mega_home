@@ -29,6 +29,7 @@ class PlateWatch:
         params = pipe.plan.detect.params if pipe.plan.detect else {}
         cfg = _plate_cfg(params)
         self.tune = plate.tune_of(cfg) if cfg is not None else None
+        self.hi_res = bool(cfg.get("hiRes")) if cfg is not None else False
         self.mask = cfg.get("mask") if cfg is not None else None
         self.task: asyncio.Task[None] | None = None
         self.until = 0.0
@@ -128,7 +129,7 @@ class PlateWatch:
                     watching = time.monotonic() < self._live_until
                     if began >= self.until and not watching:
                         break
-                    shot = self.pipe.latest()
+                    shot = await self.pipe.hi_res_jpeg() if self.hi_res else self.pipe.latest()
                     if shot and shot[1] != last_stamp and time.time() - shot[1] < max(tune.tail_s, 5.0):
                         raw, last_stamp = shot
                         # Пока номер уже в кадре, до 4 с проверяем его быстрым OCR без полного детектора.

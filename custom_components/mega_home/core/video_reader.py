@@ -98,15 +98,18 @@ def reader_plan(camera: CameraPlan, cache: Path, record_on: bool, preview_root: 
         else None
     )
     ratio = max(round((fps or 1.0) * min(every, live_step)), 1)
-    # У входа лица и номера проверяются до двух раз в секунду по полному кадру декодера детекции.
+    # У входа лица и номера на потоке декодера проверяются до двух раз в секунду;
+    # при каскаде (`hiRes`) кадры берутся из `main` по событию — 2 к/с и 960px 24/7 не нужны.
     faces = params.get("face") if params else None
     if faces is None and isinstance(person, dict):
         faces = person.get("face")
     plates = params.get("plate") if params else None
-    latest_fps = min(fps, 2.0) if (fps and (isinstance(faces, dict) or isinstance(plates, dict))) else LATEST_FPS
+    faces_local = isinstance(faces, dict) and not faces.get("hiRes")
+    plates_local = isinstance(plates, dict) and not plates.get("hiRes")
+    latest_fps = min(fps, 2.0) if (fps and (faces_local or plates_local)) else LATEST_FPS
     latest_width = (
         int(_bounded(plates.get("frameWidth", LATEST_WIDTH), LATEST_WIDTH, LATEST_WIDTH, 1920)) // 2 * 2
-        if isinstance(plates, dict)
+        if plates_local and isinstance(plates, dict)
         else LATEST_WIDTH
     )
     p_jpeg = has_pillow() if person_width is not None else False
