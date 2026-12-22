@@ -95,12 +95,12 @@ def test_метка_кэша_ресурса_своя_у_службы_запис�
     без метки в ответе и у прочих служб и устройств — дверная (кадр «сейчас»)."""
     from mega_home.core import services
 
-    answers: list[dict] = []
+    answers: list[tuple[int, dict, bytes]] = []
 
-    async def fake_http(payload, plan=None):
+    async def fake_http_raw(payload):
         return answers.pop(0)
 
-    monkeypatch.setattr(connect_mod, "_http", fake_http)
+    monkeypatch.setattr(connect_mod, "_http_raw", fake_http_raw)
     services.register("recorder", 1, own_cache=True)
     services.register("go2rtc", 2)
     try:
@@ -111,7 +111,7 @@ def test_метка_кэша_ресурса_своя_у_службы_запис�
             ("go2rtc", {"Cache-Control": "max-age=86400"}, connect_mod.RESOURCE_CACHE),
             ("192.168.1.9", {"Cache-Control": "max-age=86400"}, connect_mod.RESOURCE_CACHE),
         ):
-            answers.append({"status": 200, "headers": {"Content-Type": "image/jpeg", **headers}, "body": "x"})
+            answers.append((200, {"Content-Type": "image/jpeg", **headers}, b"x"))
             got = asyncio.run(connect_mod.resource({"kind": "http", "host": host, "port": 80, "path": "/preview"}))
             assert got[3] == cache, host
     finally:

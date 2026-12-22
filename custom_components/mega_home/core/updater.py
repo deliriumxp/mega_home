@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import shutil
+import weakref
 from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 from json import loads
@@ -30,7 +31,17 @@ MAX_FILES = 400
 MAX_TOTAL_BYTES = 16 * 1024 * 1024
 REQUIRED_FILES = ("manifest.json", "__init__.py")
 
-_LOCK = asyncio.Lock()
+_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _get_lock() -> asyncio.Lock:
+    """Lock, привязанный к текущему циклу событий (в Python 3.9 модульный Lock падает с RuntimeError)."""
+    loop = asyncio.get_running_loop()
+    lock = _LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _LOCKS[loop] = lock
+    return lock
 
 RunFn = Callable[..., Awaitable[Any]]
 
@@ -50,9 +61,10 @@ async def run_self_update(
     retry_delay: float = FILE_RETRY_DELAY,
 ) -> dict[str, Any]:
     """Поставить код с менеджера и запланировать перезапуск, если есть что загрузить."""
-    if _LOCK.locked():
+    lock = _get_lock()
+    if lock.locked():
         raise OpError("Обновление Mega Home уже идёт", HTTPStatus.CONFLICT)
-    async with _LOCK:
+    async with lock:
         return await _self_update(
             run,
             client,

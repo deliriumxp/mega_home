@@ -111,6 +111,12 @@ class JsonStore:
         self._private = private
         self._delayed: asyncio.TimerHandle | None = None
         self._pending: asyncio.Task[None] | None = None
+        self._write_lock: asyncio.Lock | None = None
+
+    def _lock(self) -> asyncio.Lock:
+        if self._write_lock is None:
+            self._write_lock = asyncio.Lock()
+        return self._write_lock
 
     async def async_load(self) -> Any:
         return await asyncio.to_thread(self._read)
@@ -119,7 +125,8 @@ class JsonStore:
         if self._delayed is not None:
             self._delayed.cancel()
             self._delayed = None
-        await asyncio.to_thread(self._write, data)
+        async with self._lock():
+            await asyncio.to_thread(self._write, data)
 
     def async_delay_save(self, data_func: Callable[[], Any], delay: float = 0) -> None:
         # Как у HA: срок считается от ПЕРВОГО вызова, а снимок берётся в момент
@@ -202,16 +209,26 @@ class PlainHost:
         async def tick() -> None:
             while True:
                 await asyncio.sleep(interval.total_seconds())
-                result = action(datetime.now(timezone.utc))
-                if asyncio.iscoroutine(result):
-                    await result
+                try:
+                    result = action(datetime.now(timezone.utc))
+                    if asyncio.iscoroutine(result):
+                        await result
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - разовая ошибка не должна убивать таймер навсегда
+                    from .const import LOGGER
+
+                    LOGGER.exception("Periodic timer action failed")
 
         task = self.spawn(tick(), "mega_home timer")
         return task.cancel
 
     async def close(self) -> None:
-        for task in list(self._tasks):
+        tasks = list(self._tasks)
+        for task in tasks:
             task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         for session in self._sessions.values():
             if not session.closed:
                 await session.close()

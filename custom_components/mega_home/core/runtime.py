@@ -129,6 +129,7 @@ class HomeRuntimeMixin:
         self.app_checked_at: datetime | None = None
         self.last_error: str | None = None
         self.last_success_at: datetime | None = None
+        self._wake_task: Any = None
 
     def _init_bundle(self, client: ManagerClient) -> None:
         self.bundle = BundleStore(self.env, client)
@@ -231,10 +232,17 @@ class HomeRuntimeMixin:
         if self.alerts is not None:
             self.alerts.track(self.data)
         if self.wake is not None:
-            self.env.spawn(self.wake.track(self.data), "mega_home_wake")
+            prev = getattr(self, "_wake_task", None)
+            if prev is not None and not prev.done():
+                prev.cancel()
+            self._wake_task = self.env.spawn(self.wake.track(self.data), "mega_home_wake")
 
     def stop_state_subsystems(self) -> None:
         """Остановить синхронные подписки состояния."""
+        prev = getattr(self, "_wake_task", None)
+        self._wake_task = None
+        if prev is not None and not prev.done():
+            prev.cancel()
         for stoppable in (self.changes, self.alerts, self.wake, self.event_sensors):
             if stoppable is not None:
                 stoppable.stop()

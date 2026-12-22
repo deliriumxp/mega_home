@@ -64,6 +64,7 @@ class StandaloneCoordinator(HomeRuntimeMixin):
         self._poll_task: asyncio.Task[None] | None = None
         self._runner: web.AppRunner | None = None
         self._dev_log_uninstall: Callable[[], None] | None = None
+        self._core_cleanups: list[Callable[[], None]] = []
         self.bound_port = port
 
     def async_add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
@@ -85,7 +86,7 @@ class StandaloneCoordinator(HomeRuntimeMixin):
     def init_subsystems(self) -> web.Application:
         """Создать подсистемы и HTTP-приложение без запуска сетевого ввода-вывода."""
         self.client = ManagerClient(self.env.session(self._verify_ssl), self._manager_url, self._token)
-        self.init_core_subsystems("standalone")
+        self._core_cleanups = self.init_core_subsystems("standalone")
         self.self_update = partial(
             async_self_update,
             self.env,
@@ -156,6 +157,9 @@ class StandaloneCoordinator(HomeRuntimeMixin):
         if self.observer is not None:
             await self.observer.async_stop()
         self.stop_state_subsystems()
+        for cleanup in self._core_cleanups:
+            cleanup()
+        self._core_cleanups.clear()
         await self.source.async_stop()
         if self.mqtt_export is not None:
             await self.mqtt_export.async_stop()

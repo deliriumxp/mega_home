@@ -67,10 +67,13 @@ class Go2RtcManager:
         self.log: deque[str] = deque(maxlen=LOG_TAIL)
         self.streams: dict[str, str] = {}
         self.sync_task: asyncio.Task[None] | None = None
+        self.exit_task: asyncio.Task[None] | None = None
+        self.stopping = False
         self.why: str = "не запускался"
 
     async def async_start(self, env: Host) -> bool:
         """Поднять свой go2rtc. False — не поднят, причина в `state()["why"]`."""
+        self.stopping = False
         if self.is_running():
             return True
         self.env = env
@@ -166,7 +169,11 @@ class Go2RtcManager:
                 return
 
     async def async_stop(self, watcher: bool = False) -> None:
+        self.stopping = True
         self.ready = False
+        exiting, self.exit_task = self.exit_task, None
+        if exiting is not None and exiting is not asyncio.current_task() and not exiting.done():
+            exiting.cancel()
         syncing, self.sync_task = self.sync_task, None
         if syncing is not None and not syncing.done():
             syncing.cancel()
@@ -194,11 +201,15 @@ class Go2RtcManager:
             except ProcessLookupError:
                 pass
         if self.tmp:
-            try:
-                Path(self.tmp).unlink(missing_ok=True)
-            except OSError:  # noqa: BLE001 - временный файл, не повод шуметь
-                LOGGER.debug("go2rtc config %s not removed", self.tmp)
+            tmp_path = Path(self.tmp)
             self.tmp = None
+            try:
+                if self.env is not None:
+                    await self.env.run(tmp_path.unlink, True)
+                else:
+                    tmp_path.unlink(missing_ok=True)
+            except OSError:  # noqa: BLE001 - временный файл, не повод шуметь
+                LOGGER.debug("go2rtc config %s not removed", tmp_path)
 
     def is_running(self) -> bool:
         return self.ready and self.proc is not None and self.proc.returncode is None
@@ -263,17 +274,20 @@ class Go2RtcManager:
         self._exited(proc)
 
     def _exited(self, proc: asyncio.subprocess.Process) -> None:
-        if proc is not self.proc or not self.ready or self.env is None:
+        if self.stopping or proc is not self.proc or not self.ready or self.env is None:
             return
         self.ready = False
         services.unregister("go2rtc")
         host_load.untrack("go2rtc", proc.pid)
         self.why = f"go2rtc завершился ({proc.returncode}) во время работы. Его лог: {' | '.join(self.log) or 'пусто'}"
         LOGGER.warning("%s", self.why)
-        self.env.spawn(self._after_exit(self.env), "mega_home go2rtc: перезапуск после падения")
+        self.exit_task = self.env.spawn(self._after_exit(self.env), "mega_home go2rtc: перезапуск после падения")
 
     async def _after_exit(self, env: Host) -> None:
         await self.async_stop()
+        if not self.stopping:
+            return
+        self.stopping = False
         self._schedule_retry(env)
 
     async def _await_api(self, env: Host) -> bool:

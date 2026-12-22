@@ -143,6 +143,10 @@ class BaseLink:
                 self._connected = False
                 self._detach_events()
                 self._on_disconnect()
+                # Отменяем незавершённые запросы прошлого соединения: их ответы уже некуда слать.
+                for pending in list(self._answers):
+                    pending.cancel()
+                self._answers.clear()
                 managed = getattr(self._coordinator, "managed", None)
                 if managed is not None:
                     managed.offline()

@@ -24,7 +24,7 @@ from .source import CommandRejected, CommandUnknown, EntityState, StateSource
 UNSUBSCRIBE, UNSUBACK = 0xA0, 0xB0
 DEFAULT_HOST, DEFAULT_PORT, DEFAULT_PREFIX = "127.0.0.1", 1884, "/devices"
 ALLOWED_HOSTS = {"127.0.0.1", "0.0.0.0"}
-MIN_PORT, MAX_PORT, CONFIRM_DELAY_S, YIELD_EVERY, MAX_WILD_CACHE = 1024, 65535, 0.05, 32, 32
+MIN_PORT, MAX_PORT, CONFIRM_DELAY_S, YIELD_EVERY, MAX_WILD_CACHE, MAX_CLIENT_PENDING = 1024, 65535, 0.05, 32, 32, 4096
 
 
 def _match_parts(want: tuple[str, ...], got: tuple[str, ...]) -> bool:
@@ -121,6 +121,9 @@ class _ClientConn:
 
     def enqueue(self, frame: bytes, env: Host) -> None:
         if self.closed:
+            return
+        if len(self._pending) >= MAX_CLIENT_PENDING:
+            self.close()
             return
         self._pending.append(frame)
         if not self._flushing:
@@ -315,7 +318,14 @@ class MqttExporter:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self._stop_server()
 
-    async def _stop_server(self) -> None:
+    def _srv_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_server_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._server_lock = lock
+        return lock
+
+    async def _stop_server_unlocked(self) -> None:
         server, self._server, self.bound_port = self._server, None, 0
         for client in list(self._clients):
             client.close()
@@ -323,19 +333,24 @@ class MqttExporter:
         if server is not None:
             server.close(); await server.wait_closed()
 
+    async def _stop_server(self) -> None:
+        async with self._srv_lock():
+            await self._stop_server_unlocked()
+
     async def _restart_server(self, host: str, port: int) -> None:
-        await self._stop_server()
-        if self._bind != (host, port):
-            return
-        try:
-            server = await asyncio.start_server(self._handle_client, host, port)
-        except OSError as err:
-            LOGGER.warning("MQTT export: не удалось открыть %s:%s: %s", host, port, err)
-            return
-        if self._bind != (host, port):
-            server.close(); await server.wait_closed(); return
-        self._server = server
-        self.bound_port = int(server.sockets[0].getsockname()[1]) if server.sockets else port
+        async with self._srv_lock():
+            await self._stop_server_unlocked()
+            if self._bind != (host, port):
+                return
+            try:
+                server = await asyncio.start_server(self._handle_client, host, port)
+            except OSError as err:
+                LOGGER.warning("MQTT export: не удалось открыть %s:%s: %s", host, port, err)
+                return
+            if self._bind != (host, port):
+                server.close(); await server.wait_closed(); return
+            self._server = server
+            self.bound_port = int(server.sockets[0].getsockname()[1]) if server.sockets else port
 
     def _rebuild_index(self) -> None:
         by_e: dict[str, list[_ControlSpec]] = {}

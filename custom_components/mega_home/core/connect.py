@@ -152,26 +152,14 @@ async def resource(payload: dict[str, Any]) -> tuple[int, str, bytes, str]:
     # Данные из интернета — коду, `POST` (`perform`); картинки интернета браузер берёт сам.
     if is_name(str(payload.get("host") or "").strip()) and services.entry(str(payload.get("host") or "").strip()) is None:
         raise OpError("Ресурсом отдаётся устройство объекта или служба дома; интернет — данными коду (POST)", 403)
-    answer = await _http(with_service({**payload, "method": "GET"}, bundle=True))
-    raw = (
-        base64.b64decode(answer["bodyBase64"])
-        if answer.get("bodyBase64") is not None
-        else str(answer.get("body") or "").encode("utf-8")
-    )
-    headers = answer.get("headers") or {}
+    status, headers, raw = await _http_raw(with_service({**payload, "method": "GET"}, bundle=True))
     content_type = next(
         (str(v) for k, v in headers.items() if str(k).lower() == "content-type"),
         "application/octet-stream",
     )
-    # ⚠ Метка кэша — НАША и короткая, а не адресата: за дверью живёт кадр
-    # «сейчас», и чужой `max-age` (у go2rtc его нет вовсе, у регистратора он
-    # про статику) либо заморозил бы картинку, либо не дал бы браузеру не
-    # ходить второй раз в тот же период обновления плитки. Исключение — служба
-    # дома, которая сама знает срок своего ответа (`Service.own_cache`): закрытый
-    # спрайт записи жил бы 30 с вместо часа, и контроллер собирал бы его снова.
     service = services.entry(str(payload.get("host") or "").strip())
     own = next((str(v) for k, v in headers.items() if str(k).lower() == "cache-control"), "") if service and service.own_cache else ""
-    return int(answer.get("status") or 200), content_type, raw, own or RESOURCE_CACHE
+    return int(status or 200), content_type, raw, own or RESOURCE_CACHE
 
 def with_service(payload: dict[str, Any], bundle: bool = False) -> dict[str, Any]:
     """Вызов к службе дома получает то, что служба знает о себе: TLS и учётку.
@@ -502,7 +490,7 @@ async def http_send(
         method, url, data=body, headers=signed, allow_redirects=False, timeout=timeout
     )
 
-async def _http(payload: dict[str, Any], plan: reduce_mod.Plan | None = None) -> dict[str, Any]:
+async def _http_raw(payload: dict[str, Any]) -> tuple[int, dict[str, str], bytes]:
     call = prepare_http(payload)
     try:
         async with await client_for(call) as session:
@@ -513,6 +501,11 @@ async def _http(payload: dict[str, Any], plan: reduce_mod.Plan | None = None) ->
                 status = response.status
     except (aiohttp.ClientError, asyncio.TimeoutError) as err:
         raise OpError(_reason(err), 502) from err
+    return status, headers, raw
+
+
+async def _http(payload: dict[str, Any], plan: reduce_mod.Plan | None = None) -> dict[str, Any]:
+    status, headers, raw = await _http_raw(payload)
     # ⚠ Отказ адресата и не-JSON уходят как есть: чужую ошибку толкует вызывающий.
     # Свёртка — в исполнителе: разбор мегабайтов JSON в цикле событий остановил
     # бы весь Home Assistant (у ядра без HA `host` здесь нет — исполнитель цикла).

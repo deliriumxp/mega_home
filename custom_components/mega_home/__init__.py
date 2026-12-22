@@ -197,6 +197,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: MegaHomeConfigEntry) ->
             await coordinator.agent.async_stop()
         if getattr(coordinator, "observer", None) is not None:
             await coordinator.observer.async_stop()
+        # Останавливаем подписки состояния ДО сброса периодических хранилищ на диск.
+        coordinator.stop_state_subsystems()
         await coordinator.async_flush_periodic()
         await _async_stop_processes(coordinator)
     return unloaded

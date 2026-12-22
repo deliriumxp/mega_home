@@ -72,6 +72,7 @@ class Prefetch:
         self._opener = opener
         self._id: str | None = None
         self._task: asyncio.Task[Opened] | None = None
+        self._stopping: set[asyncio.Task[Any]] = set()
 
     def start(self, item: MediaItem) -> None:
         key = getattr(item, "id", None)
@@ -98,7 +99,9 @@ class Prefetch:
             return
         with contextlib.suppress(Exception, asyncio.CancelledError):
             if (opened := task.result()) is not None:
-                asyncio.create_task(opened[0].stop())
+                stopper = asyncio.create_task(opened[0].stop())
+                self._stopping.add(stopper)
+                stopper.add_done_callback(self._stopping.discard)
 
 
 async def buffer_radio_pcm(process: FlowProcess, buffer: asyncio.Queue[bytes]) -> None:
