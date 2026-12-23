@@ -137,7 +137,7 @@ class PlateWatch:
         out: list[list[float]] = []
         for _, bs in self._motion_boxes:
             out.extend(bs)
-        return out
+        return out or None
 
     def _has_external_motion(self, mboxes: list[list[float]] | None, tune: plate.PlateTune) -> bool:
         if not mboxes:

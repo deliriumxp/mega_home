@@ -237,7 +237,7 @@ class AvReader:
         container = None
         muxer = PreviewMuxer(av, self.spec.preview_dir, self.tune) if self.spec.preview_dir is not None else None
         try:
-            container = av.open(url, options={"rtsp_transport": "tcp", "stimeout": "10000000"})
+            container = av.open(url, options={"rtsp_transport": "tcp", "timeout": "8000000"}, timeout=(8.0, 8.0))
             st = container.streams.video[0]
             cc = st.codec_context
             cc.thread_count = 1
@@ -313,11 +313,12 @@ class AvReader:
                             muxer.push(None, time.time())
                         continue
                 if action == "decode_key":
-                    gop_buf, gop_bytes = [pkt], psize
+                    gop_buf.clear()
+                    gop_bytes = 0
                     for fr in cc.decode(pkt):
                         handle_frame(fr, now_m, force_det=True)
                 elif action == "wake_gop":
-                    replay = gop_buf[1:] if len(gop_buf) > 1 else []
+                    replay = list(gop_buf)
                     gop_buf.clear()
                     gop_bytes, last_fr = 0, None
                     for old_pkt in (*replay, pkt):
@@ -396,4 +397,4 @@ class AvRunner:
             self.why = f"декодер остановился: {reader.error or 'конец потока'}"
         finally:
             reader.stop()
-            await loop.run_in_executor(None, reader.join, 5.0)
+            await loop.run_in_executor(None, reader.join, 10.0)

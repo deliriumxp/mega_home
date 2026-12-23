@@ -347,30 +347,33 @@ def recognize_jpeg(
     full_img: Any = None
 
     # Быстрый путь удержания: пока машина стоит в кадре, проверяем прежние рамки одним OCR без детектора.
-    if prev_plates and OCR_MODEL.is_file():
-        full_img = _open_full(raw_jpeg)
-        w, h = full_img.size
-        ocr_model = load_graph(np, OCR_MODEL)
-        t_ocr = time.perf_counter()
-        kept_out: list[dict[str, Any]] = []
-        for prev_num, nbox in prev_plates:
-            if not nbox or len(nbox) != 4:
-                continue
-            pbox = (nbox[0] * w, nbox[1] * h, (nbox[0] + nbox[2]) * w, (nbox[1] + nbox[3]) * h)
-            number, mean_sc, min_sc = read_plate(np, ocr_model, full_img, pbox)
-            if number == prev_num and mean_sc >= cfg.ocr_threshold and min_sc >= cfg.min_char_score:
-                known = known_plates.get(number)
-                kept_out.append({
-                    "number": number, "id": known["id"] if known else "", "label": known["label"] if known else "",
-                    "score": round(mean_sc, 3), "minChar": round(min_sc, 3), "detScore": 1.0, "box": nbox, "shot": None,
-                })
-        if len(kept_out) == len(prev_plates):
-            return {"plates": kept_out, "boxOnly": [], "parkedBoxes": [], "detMs": 0.0, "ocrMs": round((time.perf_counter() - t_ocr) * 1000.0, 1), "spent": time.thread_time() - began}
-        det_img, shrunk = full_img, False
-    else:
-        det_img, w, h, shrunk = _open_for_detect(raw_jpeg, cfg.det_width, cfg.det_height)
-        if not shrunk:
-            full_img = det_img
+    try:
+        if prev_plates and OCR_MODEL.is_file():
+            full_img = _open_full(raw_jpeg)
+            w, h = full_img.size
+            ocr_model = load_graph(np, OCR_MODEL)
+            t_ocr = time.perf_counter()
+            kept_out: list[dict[str, Any]] = []
+            for prev_num, nbox in prev_plates:
+                if not nbox or len(nbox) != 4:
+                    continue
+                pbox = (nbox[0] * w, nbox[1] * h, (nbox[0] + nbox[2]) * w, (nbox[1] + nbox[3]) * h)
+                number, mean_sc, min_sc = read_plate(np, ocr_model, full_img, pbox)
+                if number == prev_num and mean_sc >= cfg.ocr_threshold and min_sc >= cfg.min_char_score:
+                    known = known_plates.get(number)
+                    kept_out.append({
+                        "number": number, "id": known["id"] if known else "", "label": known["label"] if known else "",
+                        "score": round(mean_sc, 3), "minChar": round(min_sc, 3), "detScore": 1.0, "box": nbox, "shot": None,
+                    })
+            if len(kept_out) == len(prev_plates):
+                return {"plates": kept_out, "boxOnly": [], "parkedBoxes": [], "detMs": 0.0, "ocrMs": round((time.perf_counter() - t_ocr) * 1000.0, 1), "spent": time.thread_time() - began}
+            det_img, shrunk = full_img, False
+        else:
+            det_img, w, h, shrunk = _open_for_detect(raw_jpeg, cfg.det_width, cfg.det_height)
+            if not shrunk:
+                full_img = det_img
+    except (OSError, ValueError):
+        return {"plates": [], "boxOnly": [], "parkedBoxes": [], "detMs": 0.0, "ocrMs": 0.0, "spent": time.thread_time() - began}
 
     det_model = load_graph(np, DET_MODEL)
     t_det = time.perf_counter()
@@ -390,20 +393,21 @@ def recognize_jpeg(
     ocr_min_w = max(float(cfg.min_plate_w), w * float(cfg.min_plate_frac))
     box_min_h = max(4.0, float(cfg.min_plate_h) * 0.65)
 
-    for det_score, box in found[: cfg.max_plates]:
+    ocr_runs = 0
+    for det_score, box in found:
         bw, bh = box[2] - box[0], box[3] - box[1]
         if bw < box_min_w or bh < box_min_h:
             continue
         norm_box = [round(float(box[0]) / w, 4), round(float(box[1]) / h, 4), round(float(bw) / w, 4), round(float(bh) / h, 4)]
-        if bw < ocr_min_w or bh < float(cfg.min_plate_h) or not OCR_MODEL.is_file():
+        if (
+            bw < ocr_min_w or bh < float(cfg.min_plate_h) or not OCR_MODEL.is_file()
+            or (motion_boxes is not None and not _overlaps_motion(norm_box, motion_boxes, float(cfg.motion_margin)))
+            or (skip_ocr_boxes and any(_norm_iou(norm_box, sb) >= 0.70 for sb in skip_ocr_boxes))
+            or ocr_runs >= cfg.max_plates
+        ):
             parked_only.append(norm_box)
             continue
-        if motion_boxes is not None and not _overlaps_motion(norm_box, motion_boxes, float(cfg.motion_margin)):
-            parked_only.append(norm_box)
-            continue
-        if skip_ocr_boxes and any(_norm_iou(norm_box, sb) >= 0.70 for sb in skip_ocr_boxes):
-            parked_only.append(norm_box)
-            continue
+        ocr_runs += 1
         if full_img is None:
             full_img = _open_full(raw_jpeg)
         if ocr_model is None:

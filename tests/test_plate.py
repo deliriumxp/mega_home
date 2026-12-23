@@ -340,3 +340,34 @@ def test_detect_plates_decodes_ltrb5_head(monkeypatch):
     assert sc > 0.9
     assert 285.0 < x0 < 305.0 and 350.0 < x1 < 370.0
     assert 165.0 < y0 < 180.0 and 195.0 < y1 < 210.0
+
+
+def test_plate_битый_jpeg_припаркованные_не_вытесняют_движущийся_и_истёкшее_движение(monkeypatch):
+    import io
+    from PIL import Image
+
+    # 1. Битый JPEG возвращает пустой ответ без исключения.
+    bad = plate.recognize_jpeg(np, b"corrupt-jpeg", {})
+    assert bad["plates"] == [] and bad["boxOnly"] == [] and bad["parkedBoxes"] == []
+
+    # 2. 4 припаркованные машины вне движения не вытесняют 5-ю движущуюся табличку за предел maxPlates=4.
+    buf = io.BytesIO()
+    Image.new("RGB", (1920, 1080), (40, 50, 60)).save(buf, "JPEG")
+    raw = buf.getvalue()
+    monkeypatch.setattr(plate, "load_graph", lambda *_a, **_kw: {})
+    parked_boxes = [(0.95 - i * 0.01, (50.0 + i * 70.0, 50.0, 110.0 + i * 70.0, 70.0)) for i in range(4)]
+    moving_box = (0.70, (400.0, 350.0, 460.0, 370.0))
+    monkeypatch.setattr(plate, "detect_plates", lambda *_a, **_kw: [*parked_boxes, moving_box])
+    monkeypatch.setattr(plate, "read_plate", lambda *_a, **_kw: ("А123ВС77", 0.90, 0.80))
+    res = plate.recognize_jpeg(np, raw, {}, tune=plate.tune_of({"maxPlates": 4}), motion_boxes=[[0.38, 0.60, 0.18, 0.20]])
+    assert len(res["plates"]) == 1 and res["plates"][0]["number"] == "А123ВС77"
+    assert len(res["parkedBoxes"]) == 4
+
+    # 3. Истёкшее окно _motion_boxes возвращает None (как пустое), не ломая следующий кадр.
+    pipe = SimpleNamespace(
+        plan=SimpleNamespace(id="cam1", detect=SimpleNamespace(params={"plate": {"motionWinSec": 2.0}})),
+        record=None, rec=SimpleNamespace(plates={}), emit=lambda *_a: None, note_live_change=lambda: None,
+    )
+    watch = plate_watch.PlateWatch(pipe)  # type: ignore[arg-type]
+    watch._motion_boxes = [(1.0, [[0.1, 0.1, 0.2, 0.2]])]  # noqa: SLF001
+    assert watch._recent_motion(10.0, watch.tune) is None  # noqa: SLF001

@@ -148,3 +148,72 @@ def test_pose_watch_работает_только_по_запросу_и_сбр�
         pw.close()
 
     asyncio.run(run())
+
+
+def test_подготовка_входа_поз_совпадает_между_megann_и_numpy(monkeypatch: Any) -> None:
+    from mega_home.core import native_nn
+
+    rng = np.random.default_rng(13)
+    for w_px, h_px, mw, mh in ((640, 360, 320, 192), (640, 480, 320, 192), (640, 360, 256, 160)):
+        # Для ndarray: точное совпадение билинейной интерполяции на случайном шуме.
+        arr = rng.integers(0, 256, size=(h_px, w_px, 3), dtype=np.uint8)
+        nat_np, sc_n, px_n, py_n = pose._prepare(np, arr, w_px, h_px, False, mw, mh)  # noqa: SLF001
+        with monkeypatch.context() as m:
+            m.setattr(native_nn, "get_engine", lambda: None)
+            ref_np, sc_r, px_r, py_r = pose._prepare(np, arr, w_px, h_px, False, mw, mh)  # noqa: SLF001
+        assert (sc_n, px_n, py_n) == (sc_r, px_r, py_r)
+        assert nat_np.shape == ref_np.shape == (3, mh, mw)
+        assert np.allclose(nat_np, ref_np, atol=1e-2)
+
+        # Для PIL: ровный градиент проверяет, что нативный letterbox заполняет весь nw×nh (а не px×py).
+        yy, xx = np.mgrid[0:h_px, 0:w_px]
+        grad = np.stack([(xx * 255 // w_px), (yy * 255 // h_px), ((xx + yy) * 127 // (w_px + h_px))], axis=2).astype(np.uint8)
+        pil = Image.fromarray(grad, mode="RGB")
+        nat_p, sc_pn, px_pn, py_pn = pose._prepare(np, pil, w_px, h_px, True, mw, mh)  # noqa: SLF001
+        with monkeypatch.context() as m:
+            m.setattr(native_nn, "get_engine", lambda: None)
+            ref_p, sc_pr, px_pr, py_pr = pose._prepare(np, pil, w_px, h_px, True, mw, mh)  # noqa: SLF001
+        assert (sc_pn, px_pn, py_pn) == (sc_pr, px_pr, py_pr)
+        assert nat_p.shape == ref_p.shape == (3, mh, mw)
+        assert np.allclose(nat_p, ref_p, atol=2e-2)
+
+
+def test_analyze_frame_отдаёт_400_на_битый_jpeg() -> None:
+    async def run() -> None:
+        class _StrictEnv:
+            async def run(self, fn: Any, *args: Any) -> Any:
+                return fn(*args)
+
+        recorder = SimpleNamespace(
+            env=_StrictEnv(),
+            pipelines={},
+            faces=(),
+            plates={},
+            face_sem=asyncio.Semaphore(1),
+        )
+        app = web.Application()
+        recorder_events_api.add_routes(app, recorder)  # type: ignore[arg-type]
+
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post(
+                "/analyze-frame?kinds=person,face,plate,pose",
+                data=b"not-a-valid-jpeg",
+                headers={"Content-Type": "image/jpeg"},
+            )
+            assert resp.status == 400
+
+    asyncio.run(run())
+
+
+def test_touch_live_watch_без_pose_не_гасит_активное_наблюдение_поз(tmp_path: Any) -> None:
+    from mega_home.core import video_pipeline
+
+    plan = SimpleNamespace(id="cam-multi", streams={}, record=None, detect=SimpleNamespace(params={"person": {}}))
+    pipe = video_pipeline.CameraPipeline(SimpleNamespace(publish=lambda *_a, **_kw: None), plan, tmp_path)
+    pipe.poses._live_until = time.monotonic() + 10.0  # noqa: SLF001
+    pipe.poses._items = [{"box": [0.1, 0.2, 0.2, 0.5], "score": 0.9, "kpts": [[0.2, 0.3, 0.9]] * 17}]  # noqa: SLF001
+    pipe.poses._updated_at = time.monotonic()  # noqa: SLF001
+
+    pipe.touch_live_watch(pose=False)
+    assert len(pipe.poses.live_items()) == 1
+    assert pipe.poses._live_until > time.monotonic()  # noqa: SLF001

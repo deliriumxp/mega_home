@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -23,14 +24,14 @@ def _num(cfg: dict[str, Any], key: str, default: float, lo: float, hi: float) ->
         v = float(cfg.get(key)) if key in cfg and cfg.get(key) is not None else default
     except (TypeError, ValueError):
         return default
-    return min(max(v, lo), hi)
+    return min(max(v, lo), hi) if math.isfinite(v) else default
 
 
 def _infer(np: Any, raw: bytes, size: tuple[int, int] | None, threshold: float) -> tuple[list[dict[str, Any]], float]:
-    t0 = time.process_time()
+    t0 = time.thread_time()
     model = pose.load(np, size=size)
     items = pose.detect_poses(np, model, raw, threshold=threshold)
-    return items, time.process_time() - t0
+    return items, time.thread_time() - t0
 
 
 class PoseWatch:

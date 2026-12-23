@@ -302,6 +302,10 @@ def test_синтетический_граф_без_groups_и_высокие_id_
         native_nn.run_graph(np, yolox_plan, np.zeros((4, 192, 320), dtype=np.float32))
     with pytest.raises(RuntimeError):
         native_nn.run_graph(np, yolox_plan, np.zeros((3, 2, 2), dtype=np.float32))
+    eng = native_nn.get_engine()
+    assert eng is not None
+    with pytest.raises(ValueError):
+        eng.y_to_motion(np, np.zeros(100, dtype=np.uint8), 320, 180, 320)
 
 
 def test_slice_и_avgpool_нативно_совпадают_с_numpy() -> None:

@@ -254,3 +254,85 @@ def test_av_reader_idle_skip_and_wake_gop_replay(monkeypatch: pytest.MonkeyPatch
         assert prog[0] >= 1
 
     asyncio.run(_run())
+
+
+def test_av_reader_mid_gop_sleep_не_теряет_первый_p_пакет_при_wake_gop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Переход ACTIVE → IDLE посреди GOP (после декодированного I-кадра) не должен терять первый пропущенный P-пакет."""
+
+    class _FakePlane:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+            self.line_size = arr.shape[1]
+            self.__array_interface__ = arr.__array_interface__
+
+    class _FakeFrame:
+        def __init__(self, val: int, w: int = 320, h: int = 180) -> None:
+            self.val, self.width, self.height = val, w, h
+            self.planes = [_FakePlane(np.full((h, w), val, dtype=np.uint8))]
+
+        def reformat(self, *, width: int, height: int, format: str) -> Any:
+            return types.SimpleNamespace(to_ndarray=lambda: np.full((height, width, 3), self.val, dtype=np.uint8))
+
+    class _FakePkt:
+        def __init__(self, idx: int, is_key: bool, size: int) -> None:
+            self.idx, self.dts, self.is_keyframe, self.size = idx, idx, is_key, size
+
+    decoded_ids: list[int] = []
+
+    class _FakeCC:
+        def __init__(self) -> None:
+            self.thread_count = 0
+            self.options: dict[str, str] = {}
+            self.skip_frame = ""
+
+        def decode(self, pkt: _FakePkt) -> list[_FakeFrame]:
+            decoded_ids.append(pkt.idx)
+            return [_FakeFrame(pkt.idx * 5)]
+
+    # I0 + P1..P9 в warmup (0..0.9 с), I10 в 0.95 с (ещё ACTIVE, измеряет gop_s), затем в 2.0 с P11 переводит
+    # в IDLE посреди GOP (gop_buf был пуст!), P12..P13 пропускаются, затем P14..P15 будят `wake_gop`.
+    packets = [
+        (_FakePkt(0, True, 10_000), 0.0),
+        *[(_FakePkt(i, False, 150), 0.08 * i) for i in range(1, 10)],
+        (_FakePkt(10, True, 10_000), 0.95),
+        (_FakePkt(11, False, 150), 2.0),
+        (_FakePkt(12, False, 150), 2.05),
+        (_FakePkt(13, False, 2_500), 2.10),
+        (_FakePkt(14, False, 2_600), 2.15),
+    ]
+    fake_time = [0.0]
+
+    class _FakeContainer:
+        def __init__(self) -> None:
+            self.cc = _FakeCC()
+            self.streams = types.SimpleNamespace(video=[types.SimpleNamespace(codec_context=self.cc)])
+
+        def demux(self, _st: Any) -> Any:
+            for pkt, ts in packets:
+                fake_time[0] = ts
+                yield pkt
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "av", types.SimpleNamespace(open=lambda *_a, **_kw: _FakeContainer()))
+    monkeypatch.setattr(video_av.time, "monotonic", lambda: fake_time[0])
+
+    async def _run() -> None:
+        spec = ReaderSpec(
+            key="sub", stream="cam1_sub", record_dir=None, detect_fps=5.0,
+            person_width=None, person_ratio=1, preview_dir=None, latest=False, keyframes_only=False,
+        )
+        tune = video_av.tune_of({"adaptive": {"warmupSec": 1.0, "pSpikeHits": 2}})
+        reader = video_av.AvReader(
+            spec, recorder_preview.PreviewTune(), tune,
+            load_key="cam:1:sub", loop=asyncio.get_running_loop(), np=np,
+            on_motion_frame=lambda _g, _b: None, on_latest=None, on_progress=lambda: None,
+        )
+        reader.start()
+        await asyncio.wait_for(reader.done.wait(), timeout=5.0)
+        reader.join(2.0)
+        # Ни один P-пакет (включая P11, ставший первым в gop_buf после перехода ACTIVE→IDLE) не пропущен!
+        assert decoded_ids == list(range(15))
+
+    asyncio.run(_run())

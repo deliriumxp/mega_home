@@ -215,8 +215,6 @@ class CameraPipeline:
         self.plates.watch(self._live_until)
         if pose:
             self.poses.watch(self._live_until)
-        else:
-            self.poses.stop_watch()
 
     async def wait_live(self, after: int, timeout: float) -> None:
         if after != self._live_seq or timeout <= 0.0:

@@ -38,21 +38,20 @@ def _prepare(np: Any, src: Any, w_px: int, h_px: int, is_pil: bool, mw: int, mh:
     py = (mh - nh) // 2
     eng = native_nn.get_engine()
     if is_pil:
+        if eng is not None and src.mode == "RGB":
+            rgb = np.asarray(src, dtype=np.uint8)
+            if rgb.ndim == 3 and rgb.shape[2] == 3:
+                return eng.prepare_letterbox_rgb_norm(np, rgb, mw, mh, nw, nh), scale, px, py
         from PIL import Image  # noqa: PLC0415
 
         resized = src if (src.width == nw and src.height == nh) else src.resize((nw, nh), getattr(Image, "Resampling", Image).BILINEAR)
-        if eng is not None:
-            rgb = np.asarray(resized, dtype=np.uint8)
-            if rgb.ndim == 3 and rgb.shape[2] == 3 and rgb.flags["C_CONTIGUOUS"]:
-                return eng.prepare_letterbox_rgb_norm(np, rgb, mw, mh, px, py), scale, px, py
         canvas = Image.new("RGB", (mw, mh), _PAD_COLOR)
         canvas.paste(resized, (px, py))
         arr = np.asarray(canvas, dtype=np.float32)
         return np.ascontiguousarray(arr.transpose(2, 0, 1) * (1.0 / 255.0)), scale, px, py
+    if eng is not None and src.dtype == np.uint8 and src.ndim == 3 and src.shape[2] == 3:
+        return eng.prepare_letterbox_rgb_norm(np, src, mw, mh, nw, nh), scale, px, py
     resized_np = person._resize_np(np, src, nw, nh)
-    if eng is not None:
-        rgb_u8 = np.ascontiguousarray(np.clip(resized_np, 0, 255).astype(np.uint8))
-        return eng.prepare_letterbox_rgb_norm(np, rgb_u8, mw, mh, px, py), scale, px, py
     canvas_np = np.full((mh, mw, 3), 114.0, dtype=np.float32)
     canvas_np[py : py + nh, px : px + nw] = resized_np
     return np.ascontiguousarray(canvas_np.transpose(2, 0, 1) * (1.0 / 255.0)), scale, px, py

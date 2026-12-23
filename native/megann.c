@@ -842,12 +842,12 @@ static inline void dw3x3_s1p1_neon_act(const float * restrict inp, const float *
                 const float *r2 = ic + (size_t)(y + 1) * W;
                 dst[0] = apply_act_scalar(b + r0[0]*w1 + r0[1]*w2 + r1[0]*w4 + r1[1]*w5 + r2[0]*w7 + r2[1]*w8, act, pw);
                 int32_t x = 1;
-                if (x + 4 <= W - 1) {
+                if (x + 7 <= W) {
                     // Скользящее окно NEON + 3 независимых аккумулятора (разрыв цепочки FMA на Cortex-A53).
                     float32x4_t a0 = vld1q_f32(r0);
                     float32x4_t a1 = vld1q_f32(r1);
                     float32x4_t a2 = vld1q_f32(r2);
-                    for (; x + 4 <= W - 1; x += 4) {
+                    for (; x + 7 <= W; x += 4) {
                         float32x4_t b0 = vld1q_f32(r0 + x + 3);
                         float32x4_t b1 = vld1q_f32(r1 + x + 3);
                         float32x4_t b2 = vld1q_f32(r2 + x + 3);
@@ -1849,10 +1849,10 @@ static void conv3x3_grp_s1p1_fused(const float * restrict inp, const float * res
                                      + b0[0]*wb[1] + b0[1]*wb[2] + b1[0]*wb[4] + b1[1]*wb[5] + b2[0]*wb[7] + b2[1]*wb[8];
                         dst[0] = apply_act_scalar(s0, act, pw);
                         int32_t x = 1;
-                        if (x + 4 <= W - 1) {
+                        if (x + 7 <= W) {
                             float32x4_t pa0 = vld1q_f32(a0), pa1 = vld1q_f32(a1), pa2 = vld1q_f32(a2);
                             float32x4_t pb0 = vld1q_f32(b0), pb1 = vld1q_f32(b1), pb2 = vld1q_f32(b2);
-                            for (; x + 4 <= W - 1; x += 4) {
+                            for (; x + 7 <= W; x += 4) {
                                 float32x4_t na0 = vld1q_f32(a0 + x + 3), na1 = vld1q_f32(a1 + x + 3), na2 = vld1q_f32(a2 + x + 3);
                                 float32x4_t nb0 = vld1q_f32(b0 + x + 3), nb1 = vld1q_f32(b1 + x + 3), nb2 = vld1q_f32(b2 + x + 3);
                                 float32x4_t ac0 = vfmaq_f32(vb, pa0, va0);

@@ -159,9 +159,12 @@ class _Engine:
 
     def y_to_motion(self, np: Any, y_buf: Any, w: int, h: int, stride: int) -> bytes:
         """Сжать Y-плоскость кадра в 176×96 gray + boxblur 3×3 для детектора движения (без swscale/ffmpeg)."""
-        arr = np.frombuffer(y_buf, dtype=np.uint8) if not isinstance(y_buf, np.ndarray) else y_buf
+        wi, hi, st = int(w), int(h), int(stride)
+        arr = np.frombuffer(y_buf, dtype=np.uint8) if not isinstance(y_buf, np.ndarray) else np.ascontiguousarray(y_buf, dtype=np.uint8)
+        if wi <= 0 or hi <= 0 or st < wi or int(arr.size) < (hi - 1) * st + wi:
+            raise ValueError(f"некорректный буфер Y-плоскости: {wi}x{hi}, stride={st}, bytes={int(arr.size)}")
         out = np.empty(176 * 96, dtype=np.uint8)
-        self.lib.megann_y_to_motion(arr.ctypes.data, int(w), int(h), int(stride), out.ctypes.data)
+        self.lib.megann_y_to_motion(arr.ctypes.data, wi, hi, st, out.ctypes.data)
         return out.tobytes()
 
     def prepare_pad_bgr(self, np: Any, rgb_hwc: Any, pw: int, ph: int, nw: int, nh: int, pad_val: float = 0.0) -> Any:

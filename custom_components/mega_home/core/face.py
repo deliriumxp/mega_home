@@ -530,6 +530,11 @@ def recognize_jpeg(
                     full_rgb = _open_rgb(raw)
                     _exclude(full_rgb, mask)
                 item["shot"] = _event_shot_jpeg(full_rgb, fbox, width=cfg.shot_width)
+        elif m is None and not item.get("reused") and not item["crop"] and min(int(item["face"]["w"]), int(item["face"]["h"])) >= cfg.min_sighting_px:
+            if full_rgb is None:
+                full_rgb = _open_rgb(raw)
+                _exclude(full_rgb, mask)
+            item["crop"] = _crop_face_jpeg(full_rgb, fbox, size=cfg.crop_size)
 
     primary = next((it for it in items if it["match"] is not None), items[0])
     return {

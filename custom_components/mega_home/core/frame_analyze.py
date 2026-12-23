@@ -88,7 +88,7 @@ def analyze_jpeg(
     pose_size: tuple[int, int] | None = None,
 ) -> tuple[dict[str, Any], float]:
     """Прогнать запрошенные детекторы по одному JPEG-кадру (в исполнителе)."""
-    t0 = time.process_time()
+    t0 = time.thread_time()
     out: dict[str, Any] = {}
     img_w = _jpeg_width(raw) if ("face" in kinds or "plate" in kinds) else 1280
 
@@ -157,4 +157,4 @@ def analyze_jpeg(
         pose_model = pose.load(np, size=pose_size)
         out["poses"] = pose.detect_poses(np, pose_model, raw, threshold=pose_threshold)
 
-    return out, time.process_time() - t0
+    return out, time.thread_time() - t0
