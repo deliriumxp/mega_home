@@ -35,7 +35,8 @@ from .const import LOGGER
 from .ops_base import OpError
 
 CONNECT, CONNACK, PUBLISH, PUBACK = 0x10, 0x20, 0x30, 0x40
-SUBSCRIBE, SUBACK, PINGREQ, PINGRESP, DISCONNECT = 0x82, 0x90, 0xC0, 0xD0, 0xE0
+SUBSCRIBE, SUBACK, UNSUBSCRIBE, UNSUBACK = 0x82, 0x90, 0xA2, 0xB0
+PINGREQ, PINGRESP, DISCONNECT = 0xC0, 0xD0, 0xE0
 KEEPALIVE = 60
 MAX_PACKET = 1024 * 1024
 # Коды отказа CONNACK (3.2.2.3) словами — их читает инсталлятор.
@@ -86,6 +87,11 @@ def connect_packet(client_id: str, username: str, password: str, keepalive: int)
 def subscribe_packet(topics: list[str], packet_id: int) -> bytes:
     body = struct.pack(">H", packet_id) + b"".join(_string(t) + b"\x01" for t in topics)
     return packet(SUBSCRIBE, body)
+
+
+def unsubscribe_packet(topics: list[str], packet_id: int) -> bytes:
+    body = struct.pack(">H", packet_id) + b"".join(_string(t) for t in topics)
+    return packet(UNSUBSCRIBE, body)
 
 
 def publish_packet(topic: str, data: bytes, qos: int, retain: bool, packet_id: int) -> bytes:
@@ -159,6 +165,7 @@ class MqttClient:
         self._next_id = 0
         self._acks: dict[int, asyncio.Future[bytes]] = {}
         self._tasks: list[asyncio.Task[None]] = []
+        self._send_lock: asyncio.Lock | None = None
         self.closed = asyncio.Event()
 
     async def connect(self, timeout: float = 10.0) -> None:
@@ -197,6 +204,11 @@ class MqttClient:
         granted = await self._acked(lambda packet_id: subscribe_packet(topics, packet_id), "подписку")
         if b"\x80" in granted:
             raise MqttError("брокер отказал в подписке")
+
+    async def unsubscribe(self, topics: list[str]) -> None:
+        if not topics:
+            return
+        await self._acked(lambda packet_id: unsubscribe_packet(topics, packet_id), "отписку")
 
     async def publish(self, topic: str, data: bytes, qos: int = 0, retain: bool = False) -> None:
         if not qos:
@@ -242,9 +254,14 @@ class MqttClient:
     async def _send(self, data: bytes) -> None:
         if self._writer is None or self.closed.is_set():
             raise MqttError("нет подключения к брокеру")
+        if self._send_lock is None:
+            self._send_lock = asyncio.Lock()
         try:
-            self._writer.write(data)
-            await self._writer.drain()
+            async with self._send_lock:
+                if self._writer is None or self.closed.is_set():
+                    raise MqttError("нет подключения к брокеру")
+                self._writer.write(data)
+                await self._writer.drain()
         except OSError as err:
             self._mark_closed()
             raise MqttError(f"подключение к брокеру порвалось: {err}") from err
@@ -261,7 +278,7 @@ class MqttClient:
                         await self._send(packet(PUBACK, struct.pack(">H", packet_id)))
                     if self._on_message is not None:
                         self._on_message(topic, data, bool(head & 0x01))
-                elif kind in (SUBACK, PUBACK) and len(body) >= 2:
+                elif kind in (SUBACK, UNSUBACK, PUBACK) and len(body) >= 2:
                     (packet_id,) = struct.unpack_from(">H", body)
                     future = self._acks.pop(packet_id, None)
                     if future is not None and not future.done():
