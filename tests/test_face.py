@@ -583,3 +583,84 @@ def test_автономные_лица_работают_по_второму_по
 
     asyncio.run(scenario())
     assert pipe.faces.task is None
+
+
+def test_трекинг_лиц_пропускает_повторный_эмбеддинг_и_сжатие_кропов(monkeypatch) -> None:
+    buf = io.BytesIO()
+    Image.new("RGB", (320, 240), (90, 110, 130)).save(buf, "JPEG")
+    raw = buf.getvalue()
+    pts = np.array([[130.0, 95.0], [170.0, 95.0], [150.0, 115.0], [135.0, 135.0], [165.0, 135.0]], dtype=np.float32)
+    embed_calls = 0
+    vec_ivan = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    def fake_embed(*_a):
+        nonlocal embed_calls
+        embed_calls += 1
+        return vec_ivan
+
+    monkeypatch.setattr(face, "load_graph", lambda *_a, **_kw: {})
+    monkeypatch.setattr(face, "detect", lambda *_a, **_kw: [(0.92, (110.0, 70.0, 190.0, 160.0), pts)])
+    monkeypatch.setattr(face, "align", lambda _np, rgb, _pts: rgb.resize((112, 112)))
+    monkeypatch.setattr(face, "embed", fake_embed)
+    profiles = ({"id": "p1", "name": "Иван", "vectors": [vec_ivan]},)
+
+    # Первый кадр без tracked — полный MobileFaceNet, есть кроп и снимок.
+    r1 = face.recognize_jpeg(np, raw, profiles, threshold=0.35)
+    assert embed_calls == 1 and r1["match"]["id"] == "p1"
+    assert r1["crop"] and r1["faces"][0].get("shot")
+
+    # Второй кадр с тем же лицом в tracked (recheck_due=False) — MobileFaceNet и JPEG не вызываются.
+    tracked = {
+        "known": [{"id": "p1", "name": "Иван", "box": r1["face"]["box"], "area": 80 * 90, "score": 1.0, "vector": r1["vector"], "recheck_due": False}],
+        "unknown": [],
+        "known_ids": {"p1"},
+        "best_scores": {"p1": 1.0},
+    }
+    r2 = face.recognize_jpeg(np, raw, profiles, threshold=0.35, tracked=tracked)
+    assert embed_calls == 1 and r2["match"]["id"] == "p1"
+    assert r2["faces"][0].get("reused") is True
+    assert r2["crop"] == b"" and "shot" not in r2["faces"][0]
+
+    # Когда настал срок recheck_due=True — MobileFaceNet снова вызывается, но лишние кроп/снимок для уже известного не жмутся.
+    tracked["known"][0]["recheck_due"] = True
+    r3 = face.recognize_jpeg(np, raw, profiles, threshold=0.35, tracked=tracked)
+    assert embed_calls == 2 and r3["match"]["id"] == "p1"
+    assert r3["crop"] == b"" and "shot" not in r3["faces"][0]
+
+
+def test_детекция_лиц_открывает_jpeg_через_draft_и_догружает_полный_кадр_лишь_при_новом_лице(monkeypatch) -> None:
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 360), (80, 100, 120)).save(buf, "JPEG")
+    raw = buf.getvalue()
+    det_sizes: list[tuple[int, int]] = []
+    align_sizes: list[tuple[int, int]] = []
+    vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    monkeypatch.setattr(face, "load_graph", lambda *_a, **_kw: {})
+    monkeypatch.setattr(face, "embed", lambda *_a: vec)
+
+    def fake_detect(_np, _det, rgb, **_kw):
+        det_sizes.append(rgb.size)
+        return []
+
+    monkeypatch.setattr(face, "detect", fake_detect)
+    res_empty = face.recognize_jpeg(np, raw, (), tune=face.FaceTune(detect_max_w=320))
+    assert res_empty["faces"] == []
+    assert det_sizes == [(320, 180)]
+
+    def fake_detect_hit(_np, _det, rgb, **_kw):
+        det_sizes.append(rgb.size)
+        pts = np.array([[100.0, 60.0], [140.0, 60.0], [120.0, 80.0], [105.0, 100.0], [135.0, 100.0]], dtype=np.float32)
+        return [(0.91, (80.0, 40.0, 160.0, 130.0), pts)]
+
+    def fake_align(_np, rgb, pts):
+        align_sizes.append(rgb.size)
+        assert float(pts[0, 0]) == 200.0 and float(pts[0, 1]) == 120.0
+        return rgb.resize((112, 112))
+
+    monkeypatch.setattr(face, "detect", fake_detect_hit)
+    monkeypatch.setattr(face, "align", fake_align)
+    res_hit = face.recognize_jpeg(np, raw, ({"id": "p1", "name": "Иван", "vectors": [vec]},), tune=face.FaceTune(detect_max_w=320))
+    assert res_hit["match"]["id"] == "p1"
+    assert align_sizes == [(640, 360)]
+    assert res_hit["face"]["w"] == 160 and res_hit["face"]["h"] == 180

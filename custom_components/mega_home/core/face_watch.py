@@ -41,6 +41,10 @@ class FaceWatch:
         self.seen: dict[str, float] = {}
         self.seen_at: dict[str, float] = {}
         self.known: dict[str, Any] = {}
+        self._embed_at: dict[str, float] = {}
+        self._areas: dict[str, int] = {}
+        self._scores: dict[str, float] = {}
+        self._vec_lists: dict[str, list[float]] = {}
         self.unknown: list[dict[str, Any]] = []
 
     def _wake(self, now: float) -> None:
@@ -77,6 +81,10 @@ class FaceWatch:
         self.seen.pop(pid, None)
         last_at = self.seen_at.pop(pid, None)
         self.boxes.pop(pid, None)
+        self._embed_at.pop(pid, None)
+        self._areas.pop(pid, None)
+        self._scores.pop(pid, None)
+        self._vec_lists.pop(pid, None)
         if not self.names and self.pipe.record is not None:
             self.pipe.record.events.unidentify(last_at if last_at is not None else time.time())
         remaining = {"name": ", ".join(self.names.values())} if self.names else {"empty": True}
@@ -93,11 +101,45 @@ class FaceWatch:
             self._save(item)
         self.unknown.clear()
         self.known.clear()
+        self._embed_at.clear()
+        self._areas.clear()
+        self._scores.clear()
+        self._vec_lists.clear()
         if self._tracker.clear() or had_names:
             self._notify_live()
 
     def live_boxes(self) -> list[list[float]]:
         return self._tracker.current(time.monotonic())
+
+    def _tracked_state(self, now: float, tune: face.FaceTune) -> dict[str, Any]:
+        return {
+            "known": [
+                {
+                    "id": pid,
+                    "name": self.names[pid],
+                    "box": box,
+                    "area": self._areas.get(pid, 1),
+                    "score": self._scores.get(pid, tune.threshold),
+                    "vector": self._vec_lists.get(pid) or [],
+                    "recheck_due": now - self._embed_at.get(pid, -1e9) >= tune.recheck_s,
+                }
+                for pid, box in self.boxes.items()
+                if pid in self.names and box
+            ],
+            "unknown": [
+                {
+                    "box": u["face"]["box"],
+                    "area": u["_area"],
+                    "bestScore": u.get("bestScore", 0.0),
+                    "vector": u.get("vector") or [],
+                    "recheck_due": now - float(u.get("_embed_at", -1e9)) >= tune.recheck_s,
+                }
+                for u in self.unknown
+                if u.get("face", {}).get("box")
+            ],
+            "known_ids": set(self.known),
+            "best_scores": dict(self._scores),
+        }
 
     async def _run(self, start: float, tune: face.FaceTune) -> None:
         loop = asyncio.get_running_loop()
@@ -106,10 +148,14 @@ class FaceWatch:
             np = await rec.env.run(nn.import_numpy)
             last_stamp = 0.0
             had_face = False
+            checked_after_motion = False
             while loop.time() < self.until or time.monotonic() < self._live_until:
                 began = loop.time()
                 watching = time.monotonic() < self._live_until
                 if began >= self.until and not watching:
+                    break
+                # После затухания движения без найденных лиц не прогоняем YuNet по неподвижному пустому кадру.
+                if not watching and not had_face and not self.names and checked_after_motion and began > self._motion_at + tune.step_s:
                     break
                 # Сетевой запрос к go2rtc — вне семафора CPU, чтобы холодный поток одной камеры не блокировал остальные.
                 shot = await self.pipe.hi_res_jpeg() if self.hi_res else self.pipe.latest()
@@ -117,9 +163,14 @@ class FaceWatch:
                     raw, last_stamp = shot
                     async with rec.face_sem:
                         began = loop.time()
-                        result = await rec.env.run(face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune)
+                        if getattr(face.recognize_jpeg, "_supports_tracked", False):
+                            tracked = self._tracked_state(began, tune)
+                            result = await rec.env.run(face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune, tracked)
+                        else:
+                            result = await rec.env.run(face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune)
                     host_load.spent(f"face:{self.pipe.plan.id}", float(result.get("spent") or 0.0))
                     had_face = self._observe(np, result, last_stamp, began)
+                    checked_after_motion = began >= self._motion_at
                     if had_face:
                         cap = began + tune.tail_s if watching else min(began + tune.tail_s, self._motion_at + max(tune.tail_s * 3.0, 18.0))
                         self.until = max(self.until, cap)
@@ -172,16 +223,23 @@ class FaceWatch:
                 return len(other) == len(vec) and float(np.dot(other, vec)) >= tune.same_score
 
             if match is None:
+                if item.get("reused"):
+                    continue
                 if any(same(v) for v in self.known.values()):
                     continue
                 if min(info["w"], info["h"]) < tune.min_sighting_px:
                     continue
                 item["_vec"] = vec
                 item["_area"] = info["w"] * info["h"]
+                item["_embed_at"] = now
                 for i, prev in enumerate(self.unknown):
                     if same(prev["_vec"]):
                         if item["_area"] > prev["_area"]:
                             self.unknown[i] = item
+                        else:
+                            prev["_embed_at"] = now
+                            if info.get("box"):
+                                prev["face"]["box"] = info["box"]
                         break
                 else:
                     if len(self.unknown) < tune.max_faces:
@@ -195,6 +253,11 @@ class FaceWatch:
             self.known[pid] = vec
             self.seen[pid] = now
             self.seen_at[pid] = at
+            self._areas[pid] = max(int(info.get("w") or 1) * int(info.get("h") or 1), 1)
+            self._scores[pid] = max(self._scores.get(pid, 0.0), float(match["score"]))
+            if not item.get("reused"):
+                self._embed_at[pid] = now
+                self._vec_lists[pid] = list(item.get("vector") or ())
             if info.get("box"):
                 matched_named[pid] = info["box"]
             shot = item.get("shot") or None

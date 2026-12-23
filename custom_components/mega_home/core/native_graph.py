@@ -10,6 +10,7 @@ from typing import Any
 _OP_CODES = {
     "conv": 1, "focus": 2, "maxpool": 3, "upsample2": 4,
     "add": 5, "concat": 6, "flatten": 7, "fc": 8, "act": 9,
+    "conv_wino": 12,
 }
 _GRAPH_OPS = ("conv", "focus", "maxpool", "upsample2", "add", "concat", "flatten", "fc")
 _STANDALONE_ACTS = ("relu", "silu", "sigmoid", "prelu", "relu6")
@@ -94,6 +95,21 @@ def _pack_conv(np: Any, cop: MegaOp, item: dict[str, Any], keep_refs: list[Any])
         kh, kw = item["k"]
         cop.groups, cop.kh, cop.kw = 1, int(kh), int(kw)
         cop.cout, cop.cin_g = w.shape[0], w.shape[1] // (int(kh) * int(kw))
+        # Winograd F(2x2, 3x3) выгоден при cin,cout >= 24 (накладные расходы трансформации окупаются 2.25x экономией MAC).
+        if (
+            cop.kh == 3 and cop.kw == 3 and cop.stride == 1
+            and cop.pt == 1 and cop.pl == 1 and cop.pb == 1 and cop.pr == 1
+            and cop.cin_g >= 24 and cop.cout >= 24
+        ):
+            g_mat = np.array(
+                [[1.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [0.0, 0.0, 1.0]],
+                dtype=np.float32,
+            )
+            w4 = w.reshape(cop.cout, cop.cin_g, 3, 3)
+            # U[16, cout, cin] = G @ w @ G^T
+            u = np.einsum("ai,ocik,bk->aboc", g_mat, w4, g_mat).reshape(16, cop.cout, cop.cin_g)
+            w = np.ascontiguousarray(u, dtype=np.float32)
+            cop.op = _OP_CODES["conv_wino"]
     elif "dw" in item:
         dw = item["dw"]
         if "dk" in item:

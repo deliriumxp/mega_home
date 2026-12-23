@@ -484,3 +484,25 @@ def test_гистерезис_удерживает_рамку_человека_�
     )
     assert found == {}  # Событие не поднимается
     assert people == [(48.0, 48.0, 80.0, 80.0)]  # Удержана только совпавшая рамка
+
+
+def test_детектор_объектов_декодирует_jpeg_с_draft_и_не_подменяет_исходник_для_снимка(monkeypatch) -> None:
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 360), (40, 80, 120)).save(buf, "JPEG", quality=85)
+    raw = buf.getvalue()
+    seen_shape: list[tuple[int, ...]] = []
+
+    def fake_run(_np, _g, inp):
+        seen_shape.append(tuple(inp.shape))
+        return [np.zeros((85, 6, 10), dtype=np.float32)]
+
+    monkeypatch.setattr(person.nn, "run_graph", fake_run)
+    model = {"graph": {"strides": (32,)}, "width": 320, "height": 192}
+    found, full_src = person.detect_objects(np, model, raw, threshold=0.5)
+    assert found == {}
+    assert seen_shape == [(3, 192, 320)]
+    # draft 1/2 уменьшил 640x360 до 320x180 -> возвращается None, чтобы снимок события брался из исходного JPEG.
+    assert full_src is None

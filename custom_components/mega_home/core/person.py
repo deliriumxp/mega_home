@@ -79,15 +79,27 @@ def _scale_box(box: tuple[float, float, float, float], w_px: int, h_px: int, sca
     return box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy
 
 
-def open_frame(frame: Any) -> tuple[Any, int, int, bool]:
-    """Подготовить кадр один раз (байты JPEG → PIL RGB, готовый PIL или numpy) → `(src, width, height, is_pil)`."""
+def open_frame(frame: Any, *, target_size: tuple[int, int] | None = None) -> tuple[Any, int, int, bool]:
+    """Подготовить кадр один раз (байты JPEG → PIL RGB, готовый PIL или numpy) → `(src, width, height, is_pil)`.
+
+    Если передан `target_size` `(mw, mh)` для JPEG-байтов, использует `libjpeg` IDCT-даунсемплинг `draft()`
+    под точный размер вписанного кадра `(nw, nh)`, возвращая исходные `(orig_w, orig_h)` для обратного масштабирования.
+    """
     if isinstance(frame, (bytes, bytearray)):
         from PIL import Image  # noqa: PLC0415
 
         opened = Image.open(io.BytesIO(frame))
+        orig_w, orig_h = opened.size
+        if target_size is not None:
+            mw, mh = target_size
+            sc = min(mw / max(orig_w, 1), mh / max(orig_h, 1))
+            nw = max(1, min(mw, int(round(orig_w * sc))))
+            nh = max(1, min(mh, int(round(orig_h * sc))))
+            if nw < orig_w or nh < orig_h:
+                opened.draft("RGB", (nw, nh))
         rgb = opened if opened.mode == "RGB" else opened.convert("RGB")
         rgb.load()
-        return rgb, rgb.width, rgb.height, True
+        return rgb, orig_w, orig_h, True
     if hasattr(frame, "crop") and hasattr(frame, "width"):
         return frame, frame.width, frame.height, True
     h, w = frame.shape[:2]
@@ -144,10 +156,15 @@ def _prepare_input(np: Any, src: Any, w_px: int, h_px: int, is_pil: bool, mw: in
     nh = max(1, min(mh, int(round(h_px * scale))))
     pad_x = (mw - nw) // 2
     pad_y = (mh - nh) // 2
+    eng = native_nn.get_engine()
     if is_pil:
+        if eng is not None:
+            arr_u8 = np.asarray(src, dtype=np.uint8)
+            if arr_u8.ndim == 3 and arr_u8.shape[2] == 3:
+                return eng.prepare_letterbox(np, arr_u8, mw, mh, nw, nh), scale, pad_x, pad_y
         from PIL import Image  # noqa: PLC0415
 
-        resized = src.resize((nw, nh), getattr(Image, "Resampling", Image).BILINEAR)
+        resized = src if src.size == (nw, nh) else src.resize((nw, nh), getattr(Image, "Resampling", Image).BILINEAR)
         if nw == mw and nh == mh:
             rgb = np.asarray(resized, dtype=np.float32)
         else:
@@ -155,12 +172,7 @@ def _prepare_input(np: Any, src: Any, w_px: int, h_px: int, is_pil: bool, mw: in
             canvas.paste(resized, (pad_x, pad_y))
             rgb = np.asarray(canvas, dtype=np.float32)
     else:
-        if (
-            src.dtype == np.uint8
-            and src.ndim == 3
-            and src.shape[2] == 3
-            and (eng := native_nn.get_engine()) is not None
-        ):
+        if src.dtype == np.uint8 and src.ndim == 3 and src.shape[2] == 3 and eng is not None:
             return eng.prepare_letterbox(np, src, mw, mh, nw, nh), scale, pad_x, pad_y
         resized = _resize_np(np, src, nw, nh)
         if nw == mw and nh == mh:
@@ -232,11 +244,12 @@ def detect_objects(
     """
     if not classes:
         return {}, None
-    src, w_px, h_px, is_pil = open_frame(frame)
     mw, mh = int(model["width"]), int(model["height"])
+    src, w_px, h_px, is_pil = open_frame(frame, target_size=(mw, mh))
     inp, scale, pad_x, pad_y = _prepare_input(np, src, w_px, h_px, is_pil, mw, mh)
     heads = nn.run_graph(np, model["graph"], inp)
     strides = model["graph"].get("strides") or (8, 16, 32)
+    full_src = None if (is_pil and (src.width != w_px or src.height != h_px)) else src
 
     motion_px: list[tuple[float, float, float, float]] | None = None
     if motion_boxes is not None:
@@ -313,7 +326,7 @@ def detect_objects(
 
     if people is not None:
         people.extend(_distinct_people(candidates))
-    return best, src
+    return best, full_src
 
 
 def score(

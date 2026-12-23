@@ -49,6 +49,7 @@ _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "step_s": ("stepSec", 1.0, 0.2, 10.0, False),
     "idle_step_s": ("idleStepSec", 1.5, 0.2, 10.0, False),
     "same_score": ("sameScore", 0.55, 0.2, 0.95, False),
+    "recheck_s": ("recheckSec", 2.5, 0.2, 30.0, False),
     "shot_width": ("shotWidth", 480, 160, 1280, True),
 }
 # Параметры детекции и очереди лиц из конфига менеджера (единая таблица имён, умолчаний и границ).
@@ -67,6 +68,7 @@ def _bound(raw: Any, default: float, lo: float, hi: float, as_int: bool = False)
 def tune_of(cfg: Any) -> Any:
     return FaceTune(**{a: _bound(cfg.get(k), d, lo, hi, i) for a, (k, d, lo, hi, i) in _TUNE_SPEC.items()}) if isinstance(cfg, dict) else FaceTune()
 
+from . import native_nn
 from .nn import import_numpy, limit_blas_threads, load_graph, run_graph  # noqa: F401
 
 
@@ -83,10 +85,14 @@ def detect(np: Any, det_model: dict[str, Any], img_rgb: Any, score_thr: float = 
     orig_w, orig_h = img_rgb.size
     scale = min(1.0, max_w / max(orig_w, orig_h))
     w, h = max(int(round(orig_w * scale)), 1), max(int(round(orig_h * scale)), 1)
-    small = img_rgb.resize((w, h), getattr(Image, "Resampling", Image).BILINEAR) if scale < 1.0 else img_rgb
     pw, ph = (w + 31) // 32 * 32, (h + 31) // 32 * 32
-    arr = np.zeros((3, ph, pw), dtype=np.float32)
-    arr[:, :h, :w] = np.asarray(small, dtype=np.float32)[:, :, ::-1].transpose(2, 0, 1)
+    eng = native_nn.get_engine()
+    if eng is not None and img_rgb.mode == "RGB":
+        arr = eng.prepare_pad_bgr(np, np.asarray(img_rgb, dtype=np.uint8), pw, ph, w, h, 0.0)
+    else:
+        small = img_rgb.resize((w, h), getattr(Image, "Resampling", Image).BILINEAR) if scale < 1.0 else img_rgb
+        arr = np.zeros((3, ph, pw), dtype=np.float32)
+        arr[:, :h, :w] = np.asarray(small, dtype=np.float32)[:, :, ::-1].transpose(2, 0, 1)
     outs = run_graph(np, det_model, arr)
     found = []
     for idx, stride in enumerate((8, 16, 32)):
@@ -326,15 +332,68 @@ def _norm_box(fbox: tuple[float, float, float, float], full_w: int, full_h: int)
     return [nx, ny, nw, nh]
 
 
-def recognize_jpeg(np: Any, raw: bytes, profiles: tuple[dict[str, Any], ...], threshold: float = 0.35, mask: Any = None, tune: Any = None) -> dict[str, Any]:
+def _open_for_detect(raw: bytes, detect_max_w: int) -> tuple[Any, int, int, bool]:
+    """Открыть JPEG под `detect_max_w` через `libjpeg draft()`; полный кадр догружается лишь при новом лице."""
+    from PIL import Image  # noqa: PLC0415
+
+    opened = Image.open(io.BytesIO(raw))
+    opened.draft("RGB", (1280, 1280))
+    full_w, full_h = opened.size
+    shrunk = False
+    if 0 < detect_max_w < max(full_w, full_h):
+        sc = min(1.0, detect_max_w / max(full_w, full_h))
+        tw, th = max(1, int(round(full_w * sc))), max(1, int(round(full_h * sc)))
+        d2 = Image.open(io.BytesIO(raw))
+        d2.draft("RGB", (tw, th))
+        if d2.size != (full_w, full_h):
+            opened, shrunk = d2, True
+    rgb = opened if opened.mode == "RGB" else opened.convert("RGB")
+    rgb.load()
+    return rgb, full_w, full_h, shrunk
+
+
+def _box_iou_n(a: list[float], b: list[float]) -> float:
+    ox = max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]))
+    oy = max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+    inter = ox * oy
+    if inter <= 0.0:
+        return 0.0
+    union = a[2] * a[3] + b[2] * b[3] - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+def _pick_tracked(entries: list[dict[str, Any]], used: set[int], nbox: list[float], area: int, lo: float, hi: float) -> dict[str, Any] | None:
+    best_i, best_u = -1, 0.55
+    for idx, entry in enumerate(entries):
+        if idx in used or entry.get("recheck_due"):
+            continue
+        iou = _box_iou_n(nbox, entry["box"])
+        ratio = area / max(int(entry.get("area") or 1), 1)
+        if iou >= best_u and lo <= ratio <= hi:
+            best_i, best_u = idx, iou
+    if best_i < 0:
+        return None
+    used.add(best_i)
+    return entries[best_i]
+
+
+def recognize_jpeg(
+    np: Any,
+    raw: bytes,
+    profiles: tuple[dict[str, Any], ...],
+    threshold: float = 0.35,
+    mask: Any = None,
+    tune: Any = None,
+    tracked: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Найти до `tune.max_faces` лиц на кадре и сравнить каждое с эталонами дома (в исполнителе)."""
     began = time.thread_time()
     cfg = tune if tune is not None else FaceTune(threshold=threshold)
     if not DET_MODEL.is_file() or not REC_MODEL.is_file():
         return {"match": None, "face": None, "faces": [], "boxOnly": [], "keepBoxes": [], "detMs": 0.0, "recMs": 0.0, "spent": 0.0}
     try:
-        rgb = _open_rgb(raw)
-        full_w, full_h = rgb.size
+        rgb, full_w, full_h, shrunk = _open_for_detect(raw, cfg.detect_max_w)
+        det_w, det_h = rgb.size
         excluded = _exclude(rgb, mask)
     except (OSError, ValueError):
         return {"match": None, "face": None, "faces": [], "boxOnly": [], "keepBoxes": [], "detMs": 0.0, "recMs": 0.0, "spent": time.thread_time() - began}
@@ -343,13 +402,14 @@ def recognize_jpeg(np: Any, raw: bytes, profiles: tuple[dict[str, Any], ...], th
     t0 = time.perf_counter()
     faces = detect(np, det, rgb, score_thr=det_floor, max_w=cfg.detect_max_w)
     if excluded is not None:
-        # Частично видимое лицо на границе исключаем по центру рамки.
-        def allowed(box: tuple[float, float, float, float]) -> bool:
-            x = min(max(int((box[0] + box[2]) / 2), 0), full_w - 1)
-            y = min(max(int((box[1] + box[3]) / 2), 0), full_h - 1)
-            return not excluded.getpixel((x, y))
-
-        faces = [item for item in faces if allowed(item[1])]
+        faces = [
+            it for it in faces
+            if not excluded.getpixel((min(max(int((it[1][0] + it[1][2]) / 2), 0), det_w - 1), min(max(int((it[1][1] + it[1][3]) / 2), 0), det_h - 1)))
+        ]
+    if shrunk and faces:
+        sx, sy = full_w / max(det_w, 1), full_h / max(det_h, 1)
+        scale_pt = np.array([sx, sy], dtype=np.float32)
+        faces = [(sc, (b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy), pts * scale_pt) for sc, b, pts in faces]
     det_ms = (time.perf_counter() - t0) * 1000
     if not faces:
         return {"match": None, "face": None, "faces": [], "boxOnly": [], "keepBoxes": [], "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began}
@@ -383,13 +443,42 @@ def recognize_jpeg(np: Any, raw: bytes, profiles: tuple[dict[str, Any], ...], th
             "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began,
         }
 
-    rec = load_graph(np, REC_MODEL)
+    tracked_known = list(tracked.get("known") or ()) if tracked else []
+    tracked_unk = list(tracked.get("unknown") or ()) if tracked else []
+    known_ids = set(tracked.get("known_ids") or ()) if tracked else set()
+    best_scores = tracked.get("best_scores") or {} if tracked else {}
+    used_tk: set[int] = set()
+    used_tu: set[int] = set()
+    full_rgb: Any = None if shrunk else rgb
+    rec: dict[str, Any] | None = None
     t1 = time.perf_counter()
     items: list[dict[str, Any]] = []
     for fscore, fbox, pts in eligible:
         fw, fh = int(round(fbox[2] - fbox[0])), int(round(fbox[3] - fbox[1]))
-        vec = embed(np, rec, align(np, rgb, pts))
-        crop = _crop_face_jpeg(rgb, fbox, size=cfg.crop_size)
+        nbox = _norm_box(fbox, full_w, full_h)
+        area = fw * fh
+        reused = _pick_tracked(tracked_known, used_tk, nbox, area, 0.75, 1.33) if tracked_known else None
+        if reused is not None:
+            items.append({
+                "match": {"id": reused["id"], "name": reused["name"], "score": reused["score"]},
+                "face": {"w": fw, "h": fh, "score": round(fscore, 3), "box": nbox},
+                "bestScore": reused["score"], "vector": reused["vector"], "crop": b"", "reused": True,
+            })
+            continue
+        reused_unk = _pick_tracked(tracked_unk, used_tu, nbox, area, 0.0, 1.15) if tracked_unk else None
+        if reused_unk is not None:
+            items.append({
+                "match": None, "face": {"w": fw, "h": fh, "score": round(fscore, 3), "box": nbox},
+                "bestScore": reused_unk["bestScore"], "vector": reused_unk["vector"], "crop": b"", "reused": True,
+            })
+            continue
+
+        if full_rgb is None:
+            full_rgb = _open_rgb(raw)
+            _exclude(full_rgb, mask)
+        if rec is None:
+            rec = load_graph(np, REC_MODEL)
+        vec = embed(np, rec, align(np, full_rgb, pts))
         best_sim, best_profile = -1.0, None
         for profile in profiles:
             for ref in profile.get("vectors") or ():
@@ -404,14 +493,17 @@ def recognize_jpeg(np: Any, raw: bytes, profiles: tuple[dict[str, Any], ...], th
             if best_profile is not None and best_sim >= cfg.threshold
             else None
         )
+        need_crop = tracked is None or (
+            (match is not None and match["id"] not in known_ids)
+            or (match is None and min(fw, fh) >= cfg.min_sighting_px)
+        )
+        crop = _crop_face_jpeg(full_rgb, fbox, size=cfg.crop_size) if need_crop else b""
         items.append({
-            "match": match,
-            "face": {"w": fw, "h": fh, "score": round(fscore, 3), "box": _norm_box(fbox, full_w, full_h)},
+            "match": match, "face": {"w": fw, "h": fh, "score": round(fscore, 3), "box": nbox},
             "bestScore": round(best_sim, 3) if best_profile is not None else 0.0,
-            "vector": [round(float(v), 4) for v in vec],
-            "crop": crop,
+            "vector": [round(float(v), 4) for v in vec], "crop": crop,
         })
-    rec_ms = (time.perf_counter() - t1) * 1000
+    rec_ms = (time.perf_counter() - t1) * 1000 if rec is not None else 0.0
 
     # Одно и то же имя на одном кадре не дублируем — оставляем лучшее совпадение.
     best_by_pid: dict[str, tuple[float, int]] = {}
@@ -430,8 +522,14 @@ def recognize_jpeg(np: Any, raw: bytes, profiles: tuple[dict[str, Any], ...], th
             item["match"] = None
 
     for item, (_, fbox, _) in zip(items, eligible):
-        if item["match"] is not None:
-            item["shot"] = _event_shot_jpeg(rgb, fbox, width=cfg.shot_width)
+        m = item["match"]
+        if m is not None and not item.get("reused"):
+            pid = m["id"]
+            if tracked is None or pid not in known_ids or float(m["score"]) > float(best_scores.get(pid, -1.0)) + 0.03:
+                if full_rgb is None:
+                    full_rgb = _open_rgb(raw)
+                    _exclude(full_rgb, mask)
+                item["shot"] = _event_shot_jpeg(full_rgb, fbox, width=cfg.shot_width)
 
     primary = next((it for it in items if it["match"] is not None), items[0])
     return {
@@ -447,3 +545,6 @@ def recognize_jpeg(np: Any, raw: bytes, profiles: tuple[dict[str, Any], ...], th
         "recMs": round(rec_ms, 1),
         "spent": time.thread_time() - began,
     }
+
+
+recognize_jpeg._supports_tracked = True  # type: ignore[attr-defined]
