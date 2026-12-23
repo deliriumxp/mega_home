@@ -709,6 +709,10 @@ def test_размер_ядра_не_растёт_прикладной_логик
     `?pose=1` (`core/pose_watch.py`, подключение в `video_pipeline.py` и `recorder_events_api.py`): отдаёт
     сырые координаты точек без классификации позы в доме (`docs/plan-thin-integration.md`), 0 % фоновой нагрузки.
     Замер — 20 687; планка — +42.
+    ⚠ 20 729 → 20 862 (0.7.47, разовый анализ кадра по запросу `/analyze-frame`), п. 2 закрытого списка —
+    модуль `core/frame_analyze.py` и маршрут `GET/POST /analyze-frame` службы `recorder` для прогона выбранных
+    детекторов (`person`, `face`, `plate`, `pose`) по переданному JPEG-кадру при просмотре записи.
+    Замер — 20 820; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 20729
+    assert total <= 20862

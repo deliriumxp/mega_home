@@ -11,7 +11,18 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from mega_home.core import pose, pose_watch
+from mega_home.core import frame_analyze, pose, pose_watch
+
+
+def test_frame_analyze_прогоняет_выбранные_слои_и_отдаёт_контракт_live_detect() -> None:
+    kinds = frame_analyze.available_kinds()
+    assert "person" in kinds and "pose" in kinds
+    blank = Image.new("RGB", (480, 270), (25, 25, 25))
+    buf = io.BytesIO()
+    blank.save(buf, format="JPEG")
+    res, spent = frame_analyze.analyze_jpeg(np, buf.getvalue(), {"person", "pose"})
+    assert res == {"personBoxes": [], "poses": []}
+    assert spent >= 0.0
 
 
 def test_модель_поз_загружается_и_выдаёт_корректный_формат_на_пустом_кадре() -> None:

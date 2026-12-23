@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 
 from aiohttp import web
 
-from . import recorder_events
+from . import frame_analyze, host_load, nn, recorder_events
 
 if TYPE_CHECKING:
     from .recorder import Recorder
@@ -93,6 +93,38 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
             await pipeline.wait_live(after, wait)
         return web.json_response(pipeline.live_detect(watch=True, pose=pose_on), headers={"Cache-Control": "no-store"})
 
+    async def analyze_kinds(_request: web.Request) -> web.Response:
+        return web.json_response({"kinds": frame_analyze.available_kinds()}, headers={"Cache-Control": "no-store"})
+
+    async def analyze_frame(request: web.Request) -> web.Response:
+        raw = await request.read()
+        if not raw or len(raw) > frame_analyze.MAX_FRAME_BYTES:
+            return web.json_response({"error": "некорректный размер кадра"}, status=400)
+        kinds_raw = request.query.get("kinds", "")
+        kinds = {k.strip() for k in kinds_raw.split(",") if k.strip() in frame_analyze.ALL_KINDS}
+        if not kinds:
+            return web.json_response({}, headers={"Cache-Control": "no-store"})
+        cam = request.query.get("camera", "")
+        pipe = recorder.pipelines.get(cam) if cam else None
+        np = await recorder.env.run(nn.import_numpy)
+        async with recorder.face_sem:
+            data, spent = await recorder.env.run(
+                frame_analyze.analyze_jpeg,
+                np,
+                raw,
+                kinds,
+                face_profiles=recorder.faces,
+                known_plates=recorder.plates,
+                face_tune=pipe.faces.tune if pipe is not None else None,
+                plate_tune=pipe.plates.tune if pipe is not None else None,
+                pose_threshold=pipe.poses.threshold if pipe is not None else 0.30,
+                pose_size=pipe.poses.size if pipe is not None else None,
+            )
+        host_load.spent(f"analyze:{cam or 'frame'}", spent)
+        return web.json_response(data, headers={"Cache-Control": "no-store"})
+
     app.router.add_get("/events", events)
     app.router.add_get("/event-frame", frame)
     app.router.add_get("/live-detect", live_detect)
+    app.router.add_get("/analyze-frame", analyze_kinds)
+    app.router.add_post("/analyze-frame", analyze_frame)
