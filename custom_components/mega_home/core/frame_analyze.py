@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import io
 import time
 from typing import Any
 
@@ -13,6 +15,40 @@ from . import face, person, plate, pose
 
 MAX_FRAME_BYTES = 128 * 1024
 ALL_KINDS = ("person", "face", "plate", "pose")
+
+
+def _jpeg_width(raw: bytes) -> int:
+    try:
+        from PIL import Image  # noqa: PLC0415
+
+        with Image.open(io.BytesIO(raw)) as img:
+            return int(img.size[0])
+    except Exception:
+        return 1280
+
+
+def _scale_face_tune(tune: Any, img_w: int) -> Any:
+    cfg = tune if tune is not None else face.FaceTune()
+    if img_w >= 1280:
+        return cfg
+    ratio = max(0.25, img_w / 1280.0)
+    min_face = max(16, int(round(cfg.min_face_px * ratio)))
+    base_box = cfg.min_box_px if cfg.min_box_px > 0 else cfg.min_face_px
+    min_box = min(min_face - 1, max(10, int(round(base_box * ratio * 0.6))))
+    return dataclasses.replace(cfg, min_face_px=min_face, min_box_px=max(10, min_box))
+
+
+def _scale_plate_tune(tune: Any, img_w: int) -> Any:
+    cfg = tune if tune is not None else plate.PlateTune()
+    if img_w >= 1280:
+        return cfg
+    ratio = max(0.25, img_w / 1280.0)
+    return dataclasses.replace(
+        cfg,
+        min_plate_w=max(20, int(round(cfg.min_plate_w * ratio))),
+        min_plate_h=max(8, int(round(cfg.min_plate_h * ratio))),
+        min_box_w=max(10, int(round(cfg.min_box_w * ratio))),
+    )
 
 
 def available_kinds() -> list[str]:
@@ -54,6 +90,7 @@ def analyze_jpeg(
     """Прогнать запрошенные детекторы по одному JPEG-кадру (в исполнителе)."""
     t0 = time.process_time()
     out: dict[str, Any] = {}
+    img_w = _jpeg_width(raw) if ("face" in kinds or "plate" in kinds) else 1280
 
     if "person" in kinds and person.MODEL.is_file():
         pmodel = person.load(np)
@@ -76,7 +113,7 @@ def analyze_jpeg(
         ]
 
     if "face" in kinds and face.DET_MODEL.is_file() and face.REC_MODEL.is_file():
-        res = face.recognize_jpeg(np, raw, face_profiles, tune=face_tune)
+        res = face.recognize_jpeg(np, raw, face_profiles, tune=_scale_face_tune(face_tune, img_w))
         fboxes: list[list[float]] = []
         fnames: list[dict[str, Any]] = []
         for item in res.get("faces") or ():
@@ -95,7 +132,7 @@ def analyze_jpeg(
         out["faces"] = fnames
 
     if "plate" in kinds and plate.DET_MODEL.is_file() and plate.OCR_MODEL.is_file():
-        res = plate.recognize_jpeg(np, raw, known_plates or {}, tune=plate_tune)
+        res = plate.recognize_jpeg(np, raw, known_plates or {}, tune=_scale_plate_tune(plate_tune, img_w))
         pboxes: list[list[float]] = []
         pitems: list[dict[str, Any]] = []
         for item in res.get("plates") or ():
@@ -109,7 +146,7 @@ def analyze_jpeg(
                     "label": str(item.get("label") or ""),
                     "box": nbox,
                 })
-        for extra in res.get("boxOnly") or ():
+        for extra in (res.get("boxOnly") or ()) + (res.get("parkedBoxes") or ()):
             nbox = _norm_box(extra)
             if nbox:
                 pboxes.append(nbox)

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING
 
 from aiohttp import web
@@ -109,16 +110,18 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
         np = await recorder.env.run(nn.import_numpy)
         async with recorder.face_sem:
             data, spent = await recorder.env.run(
-                frame_analyze.analyze_jpeg,
-                np,
-                raw,
-                kinds,
-                face_profiles=recorder.faces,
-                known_plates=recorder.plates,
-                face_tune=pipe.faces.tune if pipe is not None else None,
-                plate_tune=pipe.plates.tune if pipe is not None else None,
-                pose_threshold=pipe.poses.threshold if pipe is not None else 0.30,
-                pose_size=pipe.poses.size if pipe is not None else None,
+                functools.partial(
+                    frame_analyze.analyze_jpeg,
+                    np,
+                    raw,
+                    kinds,
+                    face_profiles=recorder.faces,
+                    known_plates=recorder.plates,
+                    face_tune=pipe.faces.tune if pipe is not None else None,
+                    plate_tune=pipe.plates.tune if pipe is not None else None,
+                    pose_threshold=pipe.poses.threshold if pipe is not None else 0.30,
+                    pose_size=pipe.poses.size if pipe is not None else None,
+                )
             )
         host_load.spent(f"analyze:{cam or 'frame'}", spent)
         return web.json_response(data, headers={"Cache-Control": "no-store"})

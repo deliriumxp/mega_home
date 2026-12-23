@@ -8,21 +8,75 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 import numpy as np
 from PIL import Image
 
-from mega_home.core import frame_analyze, pose, pose_watch
+from mega_home.core import frame_analyze, pose, pose_watch, recorder_events_api
 
 
 def test_frame_analyze_прогоняет_выбранные_слои_и_отдаёт_контракт_live_detect() -> None:
     kinds = frame_analyze.available_kinds()
-    assert "person" in kinds and "pose" in kinds
+    assert set(kinds) >= {"person", "face", "plate", "pose"}
     blank = Image.new("RGB", (480, 270), (25, 25, 25))
     buf = io.BytesIO()
     blank.save(buf, format="JPEG")
-    res, spent = frame_analyze.analyze_jpeg(np, buf.getvalue(), {"person", "pose"})
-    assert res == {"personBoxes": [], "poses": []}
+    res, spent = frame_analyze.analyze_jpeg(np, buf.getvalue(), {"person", "face", "plate", "pose"})
+    assert res == {
+        "personBoxes": [],
+        "faceBoxes": [],
+        "faces": [],
+        "plateBoxes": [],
+        "plates": [],
+        "poses": [],
+    }
     assert spent >= 0.0
+
+
+def test_маршруты_analyze_frame_работают_через_host_run_без_kwargs() -> None:
+    async def run() -> None:
+        class _StrictEnv:
+            async def run(self, fn: Any, *args: Any) -> Any:
+                return fn(*args)
+
+        recorder = SimpleNamespace(
+            env=_StrictEnv(),
+            pipelines={},
+            faces=(),
+            plates={},
+            face_sem=asyncio.Semaphore(1),
+        )
+        app = web.Application()
+        recorder_events_api.add_routes(app, recorder)  # type: ignore[arg-type]
+
+        blank = Image.new("RGB", (480, 270), (30, 30, 30))
+        buf = io.BytesIO()
+        blank.save(buf, format="JPEG")
+
+        async with TestClient(TestServer(app)) as client:
+            r_get = await client.get("/analyze-frame")
+            assert r_get.status == 200
+            body_get = await r_get.json()
+            assert set(body_get["kinds"]) >= {"person", "face", "plate", "pose"}
+
+            r_post = await client.post(
+                "/analyze-frame?kinds=person,face,plate,pose",
+                data=buf.getvalue(),
+                headers={"Content-Type": "image/jpeg"},
+            )
+            assert r_post.status == 200
+            body_post = await r_post.json()
+            assert body_post == {
+                "personBoxes": [],
+                "faceBoxes": [],
+                "faces": [],
+                "plateBoxes": [],
+                "plates": [],
+                "poses": [],
+            }
+
+    asyncio.run(run())
 
 
 def test_модель_поз_загружается_и_выдаёт_корректный_формат_на_пустом_кадре() -> None:
