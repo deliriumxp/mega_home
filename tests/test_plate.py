@@ -257,3 +257,60 @@ def test_plate_recognize_jpeg_draft_decode_and_lazy_shot(monkeypatch):
     assert r_skip["plates"][0]["shot"] is None
     r_better = plate.recognize_jpeg(np, raw, {}, active_scores={"А123ВС77": 0.70})
     assert r_better["plates"][0]["shot"]
+
+
+def test_plate_relative_size_and_motion_filter(monkeypatch):
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1920, 1080), (40, 50, 60)).save(buf, "JPEG")
+    raw = buf.getvalue()
+    ocr_calls: list[tuple[float, float, float, float]] = []
+    monkeypatch.setattr(plate, "load_graph", lambda *_a, **_kw: {})
+    monkeypatch.setattr(plate, "read_plate", lambda _np, _m, _img, box: (ocr_calls.append(box), ("А123ВС77", 0.88, 0.75))[1])
+
+    # 1. Мелкая табличка (42x20 на 1080p → 2.2% ширины < minBoxFrac 2.4%) полностью игнорируется до декода 1080p и OCR.
+    monkeypatch.setattr(plate, "detect_plates", lambda *_a, **_kw: [(0.75, (300.0, 250.0, 321.0, 260.0))])
+    r_tiny = plate.recognize_jpeg(np, raw, {})
+    assert r_tiny["plates"] == [] and r_tiny["boxOnly"] == [] and r_tiny["parkedBoxes"] == []
+    assert ocr_calls == []
+
+    # 2. Средняя табличка (52x16 на 1080p → между minBoxFrac 2.4% и minPlateFrac 3.2%) не вызывает OCR, уходит в parkedBoxes.
+    monkeypatch.setattr(plate, "detect_plates", lambda *_a, **_kw: [(0.75, (300.0, 250.0, 326.0, 258.0))])
+    r_mid = plate.recognize_jpeg(np, raw, {})
+    assert r_mid["plates"] == [] and r_mid["boxOnly"] == [] and len(r_mid["parkedBoxes"]) == 1
+    assert ocr_calls == []
+
+    # 3. Крупная табличка (120x40 на 1080p = 6.25% ширины) вне зоны движения не запускает OCR.
+    monkeypatch.setattr(plate, "detect_plates", lambda *_a, **_kw: [(0.85, (400.0, 250.0, 460.0, 270.0))])
+    r_static = plate.recognize_jpeg(np, raw, {}, motion_boxes=[[0.0, 0.0, 0.1, 0.1]])
+    assert r_static["plates"] == [] and len(r_static["parkedBoxes"]) == 1
+    assert ocr_calls == []
+
+    # 4. Та же табличка в зоне движения — проходит в OCR; при skip_ocr_boxes — пропускается.
+    r_moving = plate.recognize_jpeg(np, raw, {}, motion_boxes=[[0.38, 0.42, 0.18, 0.2]])
+    assert len(r_moving["plates"]) == 1 and len(ocr_calls) == 1
+    nbox = r_moving["plates"][0]["box"]
+    r_cooldown = plate.recognize_jpeg(np, raw, {}, motion_boxes=[[0.38, 0.42, 0.18, 0.2]], skip_ocr_boxes=[nbox])
+    assert r_cooldown["plates"] == [] and len(r_cooldown["parkedBoxes"]) == 1 and len(ocr_calls) == 1
+
+
+def test_plate_watch_suppresses_stationary_failed_box_and_keeps_live_view():
+    pipe = SimpleNamespace(
+        plan=SimpleNamespace(id="cam1", detect=SimpleNamespace(params={"plate": {"parkedHits": 2, "parkedRecheckSec": 10.0}})),
+        record=None,
+        rec=SimpleNamespace(plates={}),
+        emit=lambda *_a: None,
+        note_live_change=lambda: None,
+    )
+    watch = plate_watch.PlateWatch(pipe)  # type: ignore[arg-type]
+    box = [0.6, 0.5, 0.05, 0.025]
+    # Первая неудачная попытка OCR — ещё считается движущейся; вторая на том же месте — уходит в _parked.
+    assert watch._observe({"plates": [], "boxOnly": [box], "parkedBoxes": []}, at=1.0, now=1.0) is True
+    assert watch._observe({"plates": [], "boxOnly": [box], "parkedBoxes": []}, at=2.0, now=2.0) is False
+    assert len(watch._parked) == 1
+    # В фоне parkedBoxes не держат цикл активным и не рисуют живые рамки; при просмотре живьём — рамка видна.
+    assert watch._observe({"plates": [], "boxOnly": [], "parkedBoxes": [box]}, at=3.0, now=3.0, watching=False) is False
+    assert watch._observe({"plates": [], "boxOnly": [], "parkedBoxes": [box]}, at=4.0, now=4.0, watching=True) is False
+    assert len(watch.live_boxes()) == 1

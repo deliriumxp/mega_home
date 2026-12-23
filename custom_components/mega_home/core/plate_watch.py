@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import host_load, nn, plate
 from .const import LOGGER
-from .live_boxes import BoxTracker
+from .live_boxes import BoxTracker, box_iou
 
 if TYPE_CHECKING:
     from .video_pipeline import CameraPipeline
@@ -35,11 +35,16 @@ class PlateWatch:
         self.until = 0.0
         self._live_until = 0.0
         self._motion_at = -1e9
+        self._motion_started = -1e9
+        self._motion_boxes: list[tuple[float, list[list[float]]]] = []
         self._tracker = BoxTracker()
         # Кандидаты на подтверждение: {номер: (число_попаданий, время_последнего, лучший_score)}.
         self._pending: dict[str, tuple[int, float, float]] = {}
-        # Подтверждённые активные номера в кадре: {номер: {id, label, score, box, seen, seen_at}}.
+        # Подтверждённые активные номера в кадре: {номер: {id, label, score, box, seen, seen_at, moved_at}}.
         self.active: dict[str, dict[str, Any]] = {}
+        # Неподвижные нечитаемые рамки `boxOnly`: [(box, hits, seen_at)] и отложенные на повтор [(box, until)].
+        self._failed_boxes: list[tuple[list[float], int, float]] = []
+        self._parked: list[tuple[list[float], float]] = []
 
     @property
     def enabled(self) -> bool:
@@ -52,11 +57,17 @@ class PlateWatch:
         if self.task is None:
             self.task = asyncio.create_task(self._run(now, self.tune))
 
-    def pulse(self) -> None:
+    def pulse(self, boxes: list[list[float]] | None = None) -> None:
         if self.tune is None:
             return
         now = asyncio.get_running_loop().time()
+        if now - self._motion_at >= self.tune.tail_s:
+            self._motion_started = now
         self._motion_at = now
+        if boxes:
+            cutoff = now - self.tune.motion_win_s
+            self._motion_boxes = [(t, bs) for t, bs in self._motion_boxes if t >= cutoff]
+            self._motion_boxes.append((now, boxes))
         self._wake(now)
 
     def watch(self, live_until: float) -> None:
@@ -98,6 +109,9 @@ class PlateWatch:
         for num in list(self.active):
             self._leave(num)
         self._pending.clear()
+        self._motion_boxes.clear()
+        self._failed_boxes.clear()
+        self._parked.clear()
         if self._tracker.clear() or had:
             self._notify_live()
 
@@ -115,6 +129,33 @@ class PlateWatch:
             for num, item in self.active.items()
         ]
 
+    def _recent_motion(self, now: float, tune: plate.PlateTune) -> list[list[float]] | None:
+        if not self._motion_boxes:
+            return None
+        cutoff = now - tune.motion_win_s
+        self._motion_boxes = [(t, bs) for t, bs in self._motion_boxes if t >= cutoff]
+        out: list[list[float]] = []
+        for _, bs in self._motion_boxes:
+            out.extend(bs)
+        return out
+
+    def _has_external_motion(self, mboxes: list[list[float]] | None, tune: plate.PlateTune) -> bool:
+        if not mboxes:
+            return False
+        active_boxes = [item["box"] for item in self.active.values() if item.get("box")]
+        if not active_boxes:
+            return True
+        margin = tune.motion_margin
+        for mb in mboxes:
+            if not any(plate._overlaps_motion(ab, [mb], margin) for ab in active_boxes):  # noqa: SLF001
+                return True
+        return False
+
+    def _all_active_stationary(self, now: float, tune: plate.PlateTune) -> bool:
+        if not self.active or self._pending:
+            return False
+        return all(now - float(item.get("moved_at") or 0.0) >= tune.burst_s for item in self.active.values())
+
     async def _run(self, start: float, tune: plate.PlateTune) -> None:
         loop = asyncio.get_running_loop()
         rec = self.pipe.rec
@@ -122,37 +163,47 @@ class PlateWatch:
             np = await rec.env.run(nn.import_numpy)
             last_stamp = 0.0
             last_full_scan = -1e9
-            had_plate = False
+            had_moving = False
             checked_after_motion = False
             while loop.time() < self.until or time.monotonic() < self._live_until:
                 began = loop.time()
                 watching = time.monotonic() < self._live_until
                 if began >= self.until and not watching:
                     break
-                # Если движение стихло, номеров и кандидатов нет, а контрольный прогон после движения сделан — не жжём CPU впустую.
-                if not watching and not had_plate and not self.active and not self._pending and checked_after_motion and began >= self._motion_at + tune.step_s:
+                # Если движение стихло, активных/движущихся номеров нет и контрольный прогон сделан — выходим.
+                if not watching and not had_moving and not self.active and not self._pending and checked_after_motion and began >= self._motion_at + tune.step_s:
                     break
                 # Сетевой запрос к go2rtc — вне семафора CPU, чтобы холодный поток одной камеры не блокировал остальные.
                 shot = await self.pipe.hi_res_jpeg() if self.hi_res else self.pipe.latest()
                 if shot and shot[1] != last_stamp and time.time() - shot[1] < max(tune.tail_s, 5.0):
                     raw, last_stamp = shot
-                    # Пока номер уже в кадре, до 4 с проверяем его быстрым OCR без полного детектора.
-                    prev_plates = [
-                        (num, item["box"]) for num, item in self.active.items() if item.get("box")
-                    ] if (self.active and began - last_full_scan < 4.0) else None
+                    mboxes = None if (watching or self._pending) else self._recent_motion(began, tune)
+                    stationary_active = not watching and self._all_active_stationary(began, tune)
+                    # Пока стоящий номер в кадре и нового движения вне него нет, проверяем его быстрым OCR без YOLOv9-t.
+                    hold_ocr = bool(self.active) and (
+                        (began - last_full_scan < 4.0)
+                        or (stationary_active and not self._has_external_motion(mboxes, tune))
+                    )
+                    prev_plates = [(num, item["box"]) for num, item in self.active.items() if item.get("box")] if hold_ocr else None
                     active_scores = {num: float(item.get("score") or 0.0) for num, item in self.active.items()} if self.active else None
+                    self._parked = [(b, until) for b, until in self._parked if until > began]
+                    skip_ocr = [b for b, _ in self._parked] or None
                     async with rec.plate_sem:
                         began = loop.time()
-                        if getattr(plate.recognize_jpeg, "_supports_active_scores", False):
+                        if getattr(plate.recognize_jpeg, "_supports_motion_filter", False):
+                            result = await rec.env.run(
+                                plate.recognize_jpeg, np, raw, rec.plates, self.mask, tune, prev_plates, active_scores, mboxes, skip_ocr,
+                            )
+                        elif getattr(plate.recognize_jpeg, "_supports_active_scores", False):
                             result = await rec.env.run(plate.recognize_jpeg, np, raw, rec.plates, self.mask, tune, prev_plates, active_scores)
                         else:
                             result = await rec.env.run(plate.recognize_jpeg, np, raw, rec.plates, self.mask, tune, prev_plates)
                     if float(result.get("detMs") or 0.0) > 0.0:
                         last_full_scan = began
                     host_load.spent(f"plate:{self.pipe.plan.id}", float(result.get("spent") or 0.0))
-                    had_plate = self._observe(result, last_stamp, began)
+                    had_moving = self._observe(result, last_stamp, began, watching=watching)
                     checked_after_motion = began >= self._motion_at
-                    if had_plate:
+                    if had_moving or self.active:
                         cap = began + tune.tail_s if watching else min(began + tune.tail_s, self._motion_at + max(tune.tail_s * 3.0, 20.0))
                         self.until = max(self.until, cap)
                 left_any = False
@@ -165,9 +216,13 @@ class PlateWatch:
                         self._pending.pop(num, None)
                 if left_any:
                     self._notify_live()
-                if watching and not had_plate and began - self._motion_at >= tune.tail_s:
+                stationary_active = self._all_active_stationary(began, tune)
+                long_noise = not watching and not had_moving and not self._pending and not self.active and (began - self._motion_started >= tune.long_motion_s)
+                if watching and not had_moving and not self.active and began - self._motion_at >= tune.tail_s:
                     step = tune.idle_step_s
-                elif had_plate or began - start < tune.burst_s:
+                elif (stationary_active and not watching) or long_noise:
+                    step = max(tune.step_s, tune.present_step_s)
+                elif had_moving or self._pending or began - max(start, self._motion_started) < tune.burst_s:
                     step = tune.burst_step_s
                 else:
                     step = tune.step_s
@@ -180,11 +235,27 @@ class PlateWatch:
                 self.task = None
                 self.close()
 
-    def _observe(self, result: dict[str, Any], at: float, now: float) -> bool:
+    def _track_failed_box(self, box: list[float], now: float, tune: plate.PlateTune) -> bool:
+        """Вернуть True, если нечитаемая табличка ещё новая/движется; после `parked_hits` на месте — в `_parked`."""
+        self._failed_boxes = [(b, h, t) for b, h, t in self._failed_boxes if now - t < tune.tail_s]
+        for idx, (prev, hits, _) in enumerate(self._failed_boxes):
+            if box_iou(prev, box) >= 0.70:
+                nhits = hits + 1
+                if nhits >= tune.parked_hits:
+                    self._failed_boxes.pop(idx)
+                    self._parked.append((box, now + tune.parked_recheck_s))
+                    return False
+                self._failed_boxes[idx] = (box, nhits, now)
+                return True
+        self._failed_boxes.append((box, 1, now))
+        return True
+
+    def _observe(self, result: dict[str, Any], at: float, now: float, *, watching: bool = False) -> bool:
         tune = self.tune or plate.PlateTune()
         now_mono = time.monotonic()
         prev_sig = tuple((k, v.get("box"), v.get("label")) for k, v in self.active.items())
         visible_new: list[list[float]] = []
+        moving_hit = False
 
         for item in result.get("plates") or ():
             box = item.get("box")
@@ -197,6 +268,7 @@ class PlateWatch:
             known_id, label, shot = str(item.get("id") or ""), str(item.get("label") or ""), item.get("shot") or None
 
             if number not in self.active:
+                moving_hit = True
                 match = number if number in self._pending else next(
                     (k for k in self._pending if len(k) == len(number) and sum(a != b for a, b in zip(k, number)) <= 1),
                     None,
@@ -214,7 +286,7 @@ class PlateWatch:
                 if hits < tune.confirm_hits and not (fast_known or fast_clear):
                     continue
                 self._pending.pop(number, None)
-                self.active[number] = {"id": known_id, "label": label, "score": score, "box": box, "seen": now, "seen_at": at}
+                self.active[number] = {"id": known_id, "label": label, "score": score, "box": box, "seen": now, "seen_at": at, "moved_at": now}
                 if self.pipe.record is not None:
                     self.pipe.record.events.mark_plate(number, at, label=label or None, picture=shot, score=score)
                 payload: dict[str, Any] = {"plate": "start", "number": number, "text": self._active_text(), "score": score}
@@ -228,6 +300,9 @@ class PlateWatch:
                 cur["seen"] = now
                 cur["seen_at"] = at
                 if box:
+                    if not cur.get("box") or box_iou(cur["box"], box) < 0.80:
+                        cur["moved_at"] = now
+                        moving_hit = True
                     cur["box"] = box
                 if score > float(cur.get("score") or 0.0):
                     cur["score"] = score
@@ -236,9 +311,14 @@ class PlateWatch:
 
         for box in result.get("boxOnly") or ():
             visible_new.append(box)
+            if self._track_failed_box(box, now, tune):
+                moving_hit = True
+        if watching:
+            for box in result.get("parkedBoxes") or ():
+                visible_new.append(box)
 
         boxes_changed = self._tracker.update(visible_new, now_mono, tune.box_hold_s, tune.tail_s)
         new_sig = tuple((k, v.get("box"), v.get("label")) for k, v in self.active.items())
         if boxes_changed or new_sig != prev_sig:
             self._notify_live()
-        return bool(visible_new)
+        return moving_hit

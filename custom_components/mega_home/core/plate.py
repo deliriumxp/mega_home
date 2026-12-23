@@ -40,7 +40,10 @@ _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "det_width": ("detWidth", _DET_WIDTH, 256, 1280, True),
     "det_height": ("detHeight", _DET_HEIGHT, 160, 768, True),
     "min_plate_w": ("minPlateW", 36, 16, 300, True),
+    "min_plate_h": ("minPlateH", 14, 6, 200, True),
+    "min_plate_frac": ("minPlateFrac", 0.032, 0.0, 0.30, False),
     "min_box_w": ("minBoxW", 16, 8, 200, True),
+    "min_box_frac": ("minBoxFrac", 0.024, 0.0, 0.30, False),
     "max_plates": ("maxPlates", 4, 1, 12, True),
     "confirm_hits": ("confirmHits", 2, 1, 5, True),
     "fast_threshold": ("fastThreshold", 0.85, 0.5, 0.99, False),
@@ -50,7 +53,13 @@ _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "burst_s": ("burstSec", 3.0, 0.0, 10.0, False),
     "burst_step_s": ("burstStepSec", 0.5, 0.2, 5.0, False),
     "step_s": ("stepSec", 0.8, 0.2, 10.0, False),
+    "present_step_s": ("presentStepSec", 2.5, 0.5, 15.0, False),
     "idle_step_s": ("idleStepSec", 2.5, 0.3, 10.0, False),
+    "long_motion_s": ("longMotionSec", 8.0, 2.0, 60.0, False),
+    "motion_margin": ("motionMargin", 0.10, 0.0, 0.40, False),
+    "motion_win_s": ("motionWinSec", 3.0, 0.5, 15.0, False),
+    "parked_hits": ("parkedHits", 3, 1, 10, True),
+    "parked_recheck_s": ("parkedRecheckSec", 12.0, 2.0, 120.0, False),
     "shot_width": ("shotWidth", 480, 160, 1280, True),
 }
 PlateTune: Any = make_dataclass("PlateTune", [(a, int if s[4] else float, s[1]) for a, s in _TUNE_SPEC.items()], frozen=True)
@@ -294,6 +303,24 @@ def _open_for_detect(raw_jpeg: bytes, det_w: int, det_h: int) -> tuple[Any, int,
     return img, full_w, full_h, shrunk
 
 
+def _norm_iou(a: list[float], b: list[float]) -> float:
+    ox = max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]))
+    oy = max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+    inter = ox * oy
+    if inter <= 0.0:
+        return 0.0
+    union = a[2] * a[3] + b[2] * b[3] - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+def _overlaps_motion(box: list[float], motion_boxes: list[list[float]], margin: float) -> bool:
+    x0, y0, x1, y1 = box[0], box[1], box[0] + box[2], box[1] + box[3]
+    for mb in motion_boxes:
+        if x0 < mb[0] + mb[2] + margin and x1 > mb[0] - margin and y0 < mb[1] + mb[3] + margin and y1 > mb[1] - margin:
+            return True
+    return False
+
+
 def recognize_jpeg(
     np: Any,
     raw_jpeg: bytes,
@@ -302,6 +329,8 @@ def recognize_jpeg(
     tune: Any = None,
     prev_plates: list[tuple[str, list[float]]] | None = None,
     active_scores: dict[str, float] | None = None,
+    motion_boxes: list[list[float]] | None = None,
+    skip_ocr_boxes: list[list[float]] | None = None,
 ) -> dict[str, Any]:
     """Полный шаг распознавания номеров по одному JPEG кадру (вызывается в исполнителе).
 
@@ -331,7 +360,7 @@ def recognize_jpeg(
                     "score": round(mean_sc, 3), "minChar": round(min_sc, 3), "detScore": 1.0, "box": nbox, "shot": None,
                 })
         if len(kept_out) == len(prev_plates):
-            return {"plates": kept_out, "boxOnly": [], "detMs": 0.0, "ocrMs": round((time.perf_counter() - t_ocr) * 1000.0, 1), "spent": time.thread_time() - began}
+            return {"plates": kept_out, "boxOnly": [], "parkedBoxes": [], "detMs": 0.0, "ocrMs": round((time.perf_counter() - t_ocr) * 1000.0, 1), "spent": time.thread_time() - began}
         det_img, shrunk = full_img, False
     else:
         det_img, w, h, shrunk = _open_for_detect(raw_jpeg, cfg.det_width, cfg.det_height)
@@ -348,16 +377,27 @@ def recognize_jpeg(
 
     plates_out: list[dict[str, Any]] = []
     box_only: list[list[float]] = []
+    parked_only: list[list[float]] = []
     ocr_ms = 0.0
     ocr_model: dict[str, Any] | None = None
+    # Пороги читаемого размера относительно разрешения камеры: мелкие дальние таблички отсекаем до 1080p-декода и OCR.
+    box_min_w = max(float(cfg.min_box_w), w * float(cfg.min_box_frac))
+    ocr_min_w = max(float(cfg.min_plate_w), w * float(cfg.min_plate_frac))
+    box_min_h = max(4.0, float(cfg.min_plate_h) * 0.65)
 
     for det_score, box in found[: cfg.max_plates]:
-        bw = box[2] - box[0]
-        if bw < cfg.min_box_w:
+        bw, bh = box[2] - box[0], box[3] - box[1]
+        if bw < box_min_w or bh < box_min_h:
             continue
-        norm_box = [round(box[0] / w, 4), round(box[1] / h, 4), round((box[2] - box[0]) / w, 4), round((box[3] - box[1]) / h, 4)]
-        if bw < cfg.min_plate_w or not OCR_MODEL.is_file():
-            box_only.append(norm_box)
+        norm_box = [round(box[0] / w, 4), round(box[1] / h, 4), round(bw / w, 4), round(bh / h, 4)]
+        if bw < ocr_min_w or bh < float(cfg.min_plate_h) or not OCR_MODEL.is_file():
+            parked_only.append(norm_box)
+            continue
+        if motion_boxes is not None and not _overlaps_motion(norm_box, motion_boxes, float(cfg.motion_margin)):
+            parked_only.append(norm_box)
+            continue
+        if skip_ocr_boxes and any(_norm_iou(norm_box, sb) >= 0.70 for sb in skip_ocr_boxes):
+            parked_only.append(norm_box)
             continue
         if full_img is None:
             full_img = _open_full(raw_jpeg)
@@ -378,7 +418,8 @@ def recognize_jpeg(
             "box": norm_box, "shot": _plate_shot(full_img, box, cfg.shot_width) if need_shot else None,
         })
 
-    return {"plates": plates_out, "boxOnly": box_only, "detMs": round(det_ms, 1), "ocrMs": round(ocr_ms, 1), "spent": time.thread_time() - began}
+    return {"plates": plates_out, "boxOnly": box_only, "parkedBoxes": parked_only, "detMs": round(det_ms, 1), "ocrMs": round(ocr_ms, 1), "spent": time.thread_time() - began}
 
 
 recognize_jpeg._supports_active_scores = True  # type: ignore[attr-defined]
+recognize_jpeg._supports_motion_filter = True  # type: ignore[attr-defined]

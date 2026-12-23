@@ -47,6 +47,7 @@ class MotionLoop:
         on_person_shot: Callable[[bytes], None] | None = None,
         on_person_score: Callable[[float], None] | None = None,
         on_person_boxes: Callable[[list[Box]], None] | None = None,
+        on_motion_boxes: Callable[[list[tuple[int, int, int, int]]], None] | None = None,
         on_object_best: Callable[[str, float, bytes | None], None] | None = None,
         live_watch: Callable[[], bool] | None = None,
         detect_sem: asyncio.Semaphore | None = None,
@@ -54,8 +55,8 @@ class MotionLoop:
         person_load_key: str = "",
         person: tuple[Any, Any, PersonTune] | None = None,
     ) -> None:
-        self.np, self.emit, self.on_motion, self.on_share, self.on_person_shot, self.on_person_score, self.on_person_boxes, self.on_object_best, self.live_watch, self.detect_sem, self.load_key = (
-            np, emit, on_motion, on_share, on_person_shot, on_person_score, on_person_boxes, on_object_best, live_watch, detect_sem, load_key,
+        self.np, self.emit, self.on_motion, self.on_share, self.on_person_shot, self.on_person_score, self.on_person_boxes, self.on_motion_boxes, self.on_object_best, self.live_watch, self.detect_sem, self.load_key = (
+            np, emit, on_motion, on_share, on_person_shot, on_person_score, on_person_boxes, on_motion_boxes, on_object_best, live_watch, detect_sem, load_key,
         )
         self.person_load_key = person_load_key or load_key
         self.detector = Detector(
@@ -65,7 +66,7 @@ class MotionLoop:
             lightning=_number(spec, "lightning", 0.8, 0.1, 1.0),
             alpha=_number(spec, "alpha", 0.01, 0.001, 0.5),
             mask=spec.get("mask"),
-            need_boxes=person is not None,
+            need_boxes=person is not None or on_motion_boxes is not None,
         )
         fps, self.need, self.off_s = _number(spec, "fps", 5, 1, 10), int(_number(spec, "frames", 2, 1, 50)), _number(spec, "offDelay", 30, 1, 600)
         self.publish = spec.get("motionEvents") is not False
@@ -148,8 +149,11 @@ class MotionLoop:
                 self._changed(True, {"state": "start", "share": round(share, 4)})
         if self.active and now - self.last_motion >= self.off_s:
             self._stop(now)
-        if self.active and share and self.on_share is not None:
-            self.on_share(time.time(), share)
+        if self.active and share:
+            if self.on_motion_boxes is not None and self.detector.boxes:
+                self.on_motion_boxes(list(self.detector.boxes))
+            if self.on_share is not None:
+                self.on_share(time.time(), share)
         pairs = _person_pairs(self.big, self.boxes, self.ratio, self.index) if self.watches else ()
         chosen = next(((f, b) for f, b in reversed(pairs) if b), None) if (self.watches and self.active and pairs) else None
         if chosen is not None:

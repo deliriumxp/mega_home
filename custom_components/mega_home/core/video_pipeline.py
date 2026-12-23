@@ -133,6 +133,17 @@ class CameraPipeline:
         if self.record is not None:
             self.record.motion(on, at)
 
+    def motion_boxes(self, boxes: list[tuple[int, int, int, int]]) -> None:
+        if not self.plates.enabled or not boxes:
+            return
+        norm = [
+            [round(x / motion.WIDTH, 4), round(y / motion.HEIGHT, 4),
+             round((r - x) / motion.WIDTH, 4), round((b - y) / motion.HEIGHT, 4)]
+            for x, y, r, b in boxes if r > x and b > y
+        ]
+        if norm:
+            self.plates.pulse(norm)
+
     def share(self, at: float, value: float) -> None:
         self.activity.note(at, value)
         self.faces.pulse()
@@ -405,6 +416,7 @@ class CameraPipeline:
         run = motion.MotionLoop(
             np, params, emit=self.emit, on_motion=self.motion_changed if drives_marks else None, on_share=self.share,
             on_person_shot=self.person_shot, on_person_score=self.person_score, on_person_boxes=self.person_boxes,
+            on_motion_boxes=self.motion_boxes if self.plates.enabled else None,
             on_object_best=self.object_best, live_watch=lambda: time.monotonic() < self._live_until,
             detect_sem=getattr(self.rec, "detect_sem", None), load_key=f"cam:{self.plan.id}:{spec.key}",
             person_load_key=f"person:{self.plan.id}", person=(watch, model, tune) if watch is not None else None,
