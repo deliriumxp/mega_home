@@ -19,6 +19,7 @@ from dataclasses import make_dataclass
 from pathlib import Path
 from typing import Any
 
+from . import native_nn
 from .nn import load_graph, run_graph
 
 DET_MODEL = Path(__file__).with_name("plate_det.npz")
@@ -139,10 +140,15 @@ def detect_plates(
     scale = min(mw / max(orig_w, 1), mh / max(orig_h, 1))
     nw, nh = max(1, min(mw, round(orig_w * scale))), max(1, min(mh, round(orig_h * scale)))
     dw, dh = (mw - nw) // 2, (mh - nh) // 2
-    resized = img_rgb.resize((nw, nh), getattr(Image, "Resampling", Image).BILINEAR)
-    arr = np.full((3, mh, mw), np.float32(114.0 / 255.0), dtype=np.float32)
-    arr[:, dh : dh + nh, dw : dw + nw] = np.asarray(resized, dtype=np.float32).transpose(2, 0, 1) * np.float32(1.0 / 255.0)
-    outs = run_graph(np, det_model, np.ascontiguousarray(arr))
+    eng = native_nn.get_engine()
+    if eng is not None and img_rgb.mode == "RGB":
+        arr = eng.prepare_letterbox_rgb_norm(np, np.asarray(img_rgb, dtype=np.uint8), mw, mh, nw, nh)
+    else:
+        resized = img_rgb.resize((nw, nh), getattr(Image, "Resampling", Image).BILINEAR)
+        arr = np.full((3, mh, mw), np.float32(114.0 / 255.0), dtype=np.float32)
+        arr[:, dh : dh + nh, dw : dw + nw] = np.asarray(resized, dtype=np.float32).transpose(2, 0, 1) * np.float32(1.0 / 255.0)
+        arr = np.ascontiguousarray(arr)
+    outs = run_graph(np, det_model, arr)
     strides = det_model.get("strides") or (8, 16, 32)
     thr = min(max(float(score_thr), 1e-4), 1.0 - 1e-4)
     logit_thr = math.log(thr / (1.0 - thr))
@@ -197,9 +203,10 @@ def _run_cct(np: Any, cct: dict[str, Any], feat: Any) -> Any:
         h = np.tanh(tok * cct[f"{p}a2"]) * cct[f"{p}g2"] + cct[f"{p}bt2"]
         tok = tok + np.maximum(np.maximum(h @ cct[f"{p}f1_w"] + cct[f"{p}f1_b"], 0.0) @ cct[f"{p}f2_w"] + cct[f"{p}f2_b"], 0.0)
     k_raw, v_raw = np.split(tok @ cct["tr_kv_w"] + cct["tr_kv_b"], 2, axis=-1)
-    k, v = k_raw.reshape(-1, 4, 64), v_raw.reshape(-1, 4, 64)
-    attn = _softmax(np, np.einsum("hnd,thd->hnt", cct["tr_q"], k) * np.float32(0.125))
-    ctx = np.einsum("hnt,thd->nhd", attn, v).reshape(9, 256)
+    k = k_raw.reshape(-1, 4, 64).transpose(1, 2, 0)
+    v = v_raw.reshape(-1, 4, 64).transpose(1, 0, 2)
+    attn = _softmax(np, (cct["tr_q"] @ k) * np.float32(0.125))
+    ctx = (attn @ v).transpose(1, 0, 2).reshape(9, 256)
     return _softmax(np, (ctx @ cct["tr_o_w"] + cct["tr_o_b"]) @ cct["hd_w"] + cct["hd_b"])
 
 
@@ -255,6 +262,38 @@ def _plate_shot(img_rgb: Any, box: tuple[float, float, float, float], width: int
     return buf.getvalue()
 
 
+def _open_full(raw_jpeg: bytes) -> Any:
+    from PIL import Image  # noqa: PLC0415
+
+    opened = Image.open(io.BytesIO(raw_jpeg))
+    # Быстрый IDCT-даунсемплинг libjpeg на 4K кадрах: 3840×2160 → 1920×1080 без лишнего декода 8 Мп.
+    opened.draft("RGB", (1280, 720))
+    img = opened if opened.mode == "RGB" else opened.convert("RGB")
+    img.load()
+    return img
+
+
+def _open_for_detect(raw_jpeg: bytes, det_w: int, det_h: int) -> tuple[Any, int, int, bool]:
+    """Открыть JPEG под вход `YOLOv9-t` через `libjpeg draft()`; полный кадр догружается лишь при найденной табличке."""
+    from PIL import Image  # noqa: PLC0415
+
+    opened = Image.open(io.BytesIO(raw_jpeg))
+    opened.draft("RGB", (1280, 720))
+    full_w, full_h = opened.size
+    mw, mh = _align32(det_w, 256), _align32(det_h, 160)
+    sc = min(mw / max(full_w, 1), mh / max(full_h, 1))
+    nw, nh = max(1, min(mw, round(full_w * sc))), max(1, min(mh, round(full_h * sc)))
+    shrunk = False
+    if nw < full_w or nh < full_h:
+        d2 = Image.open(io.BytesIO(raw_jpeg))
+        d2.draft("RGB", (nw, nh))
+        if d2.size != (full_w, full_h):
+            opened, shrunk = d2, True
+    img = opened if opened.mode == "RGB" else opened.convert("RGB")
+    img.load()
+    return img, full_w, full_h, shrunk
+
+
 def recognize_jpeg(
     np: Any,
     raw_jpeg: bytes,
@@ -262,25 +301,21 @@ def recognize_jpeg(
     mask: Any = None,
     tune: Any = None,
     prev_plates: list[tuple[str, list[float]]] | None = None,
+    active_scores: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Полный шаг распознавания номеров по одному JPEG кадру (вызывается в исполнителе).
 
     Если переданы `prev_plates` (активные номера и их нормализованные рамки с прошлого кадра),
     сначала проверяет их одним быстрым OCR (~24 мс на ARM) без запуска детектора табличек.
     """
-    from PIL import Image  # noqa: PLC0415
-
     cfg = tune or PlateTune()
-    t0 = time.perf_counter()
-    opened = Image.open(io.BytesIO(raw_jpeg))
-    # Быстрый IDCT-даунсемплинг libjpeg на 4K кадрах: 3840×2160 → 1920×1080 без лишнего декода 8 Мп.
-    opened.draft("RGB", (1280, 720))
-    img = opened if opened.mode == "RGB" else opened.convert("RGB")
-    img.load()
-    w, h = img.size
+    began = time.thread_time()
+    full_img: Any = None
 
     # Быстрый путь удержания: пока машина стоит в кадре, проверяем прежние рамки одним OCR без детектора.
     if prev_plates and OCR_MODEL.is_file():
+        full_img = _open_full(raw_jpeg)
+        w, h = full_img.size
         ocr_model = load_graph(np, OCR_MODEL)
         t_ocr = time.perf_counter()
         kept_out: list[dict[str, Any]] = []
@@ -288,7 +323,7 @@ def recognize_jpeg(
             if not nbox or len(nbox) != 4:
                 continue
             pbox = (nbox[0] * w, nbox[1] * h, (nbox[0] + nbox[2]) * w, (nbox[1] + nbox[3]) * h)
-            number, mean_sc, min_sc = read_plate(np, ocr_model, img, pbox)
+            number, mean_sc, min_sc = read_plate(np, ocr_model, full_img, pbox)
             if number == prev_num and mean_sc >= cfg.ocr_threshold and min_sc >= cfg.min_char_score:
                 known = known_plates.get(number)
                 kept_out.append({
@@ -296,11 +331,19 @@ def recognize_jpeg(
                     "score": round(mean_sc, 3), "minChar": round(min_sc, 3), "detScore": 1.0, "box": nbox, "shot": None,
                 })
         if len(kept_out) == len(prev_plates):
-            return {"plates": kept_out, "boxOnly": [], "detMs": 0.0, "ocrMs": round((time.perf_counter() - t_ocr) * 1000.0, 1), "spent": time.perf_counter() - t0}
+            return {"plates": kept_out, "boxOnly": [], "detMs": 0.0, "ocrMs": round((time.perf_counter() - t_ocr) * 1000.0, 1), "spent": time.thread_time() - began}
+        det_img, shrunk = full_img, False
+    else:
+        det_img, w, h, shrunk = _open_for_detect(raw_jpeg, cfg.det_width, cfg.det_height)
+        if not shrunk:
+            full_img = det_img
 
     det_model = load_graph(np, DET_MODEL)
     t_det = time.perf_counter()
-    found = detect_plates(np, det_model, img, score_thr=cfg.threshold, mask=mask, det_w=cfg.det_width, det_h=cfg.det_height)
+    found = detect_plates(np, det_model, det_img, score_thr=cfg.threshold, mask=mask, det_w=cfg.det_width, det_h=cfg.det_height)
+    if shrunk and found:
+        sx, sy = w / max(det_img.width, 1), h / max(det_img.height, 1)
+        found = [(sc, (b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy)) for sc, b in found]
     det_ms = (time.perf_counter() - t_det) * 1000.0
 
     plates_out: list[dict[str, Any]] = []
@@ -316,19 +359,26 @@ def recognize_jpeg(
         if bw < cfg.min_plate_w or not OCR_MODEL.is_file():
             box_only.append(norm_box)
             continue
+        if full_img is None:
+            full_img = _open_full(raw_jpeg)
         if ocr_model is None:
             ocr_model = load_graph(np, OCR_MODEL)
         t_ocr = time.perf_counter()
-        number, mean_sc, min_sc = read_plate(np, ocr_model, img, box)
+        number, mean_sc, min_sc = read_plate(np, ocr_model, full_img, box)
         ocr_ms += (time.perf_counter() - t_ocr) * 1000.0
         if not number or mean_sc < cfg.ocr_threshold or min_sc < cfg.min_char_score:
             box_only.append(norm_box)
             continue
         known = known_plates.get(number)
+        sc_r = round(mean_sc, 3)
+        need_shot = active_scores is None or number not in active_scores or sc_r > active_scores[number]
         plates_out.append({
             "number": number, "id": known["id"] if known else "", "label": known["label"] if known else "",
-            "score": round(mean_sc, 3), "minChar": round(min_sc, 3), "detScore": round(det_score, 3),
-            "box": norm_box, "shot": _plate_shot(img, box, cfg.shot_width),
+            "score": sc_r, "minChar": round(min_sc, 3), "detScore": round(det_score, 3),
+            "box": norm_box, "shot": _plate_shot(full_img, box, cfg.shot_width) if need_shot else None,
         })
 
-    return {"plates": plates_out, "boxOnly": box_only, "detMs": round(det_ms, 1), "ocrMs": round(ocr_ms, 1), "spent": time.perf_counter() - t0}
+    return {"plates": plates_out, "boxOnly": box_only, "detMs": round(det_ms, 1), "ocrMs": round(ocr_ms, 1), "spent": time.thread_time() - began}
+
+
+recognize_jpeg._supports_active_scores = True  # type: ignore[attr-defined]

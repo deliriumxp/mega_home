@@ -209,3 +209,51 @@ def test_video_reader_enables_fast_latest_for_plate():
     assert len(specs) == 1
     assert specs[0].latest_fps == 2.0
     assert specs[0].latest_width == 960
+
+
+def test_plate_recognize_jpeg_draft_decode_and_lazy_shot(monkeypatch):
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1920, 1080), (40, 50, 60)).save(buf, "JPEG")
+    raw = buf.getvalue()
+    det_sizes: list[tuple[int, int]] = []
+    ocr_sizes: list[tuple[int, int]] = []
+    ocr_boxes: list[tuple[float, float, float, float]] = []
+
+    monkeypatch.setattr(plate, "load_graph", lambda *_a, **_kw: {})
+
+    # 1. Пустой кадр 1080p — libjpeg draft 1/2 (960x540), полный 1080p не догружается.
+    def fake_det_empty(_np, _m, img, **_kw):
+        det_sizes.append(img.size)
+        return []
+
+    monkeypatch.setattr(plate, "detect_plates", fake_det_empty)
+    r_empty = plate.recognize_jpeg(np, raw, {})
+    assert r_empty["plates"] == []
+    assert det_sizes == [(960, 540)]
+
+    # 2. Табличка найдена — координаты пересчитываются в 1920x1080, OCR получает полный 1920x1080.
+    def fake_det_hit(_np, _m, img, **_kw):
+        det_sizes.append(img.size)
+        return [(0.88, (400.0, 250.0, 460.0, 270.0))]
+
+    def fake_ocr(_np, _m, img, box):
+        ocr_sizes.append(img.size)
+        ocr_boxes.append(box)
+        return "А123ВС77", 0.85, 0.72
+
+    monkeypatch.setattr(plate, "detect_plates", fake_det_hit)
+    monkeypatch.setattr(plate, "read_plate", fake_ocr)
+    r_hit = plate.recognize_jpeg(np, raw, {})
+    assert len(r_hit["plates"]) == 1
+    assert ocr_sizes == [(1920, 1080)]
+    assert ocr_boxes == [(800.0, 500.0, 920.0, 540.0)]
+    assert r_hit["plates"][0]["shot"]
+
+    # 3. Уже активный номер с нелучшей уверенностью — снимок события не сжимается.
+    r_skip = plate.recognize_jpeg(np, raw, {}, active_scores={"А123ВС77": 0.90})
+    assert r_skip["plates"][0]["shot"] is None
+    r_better = plate.recognize_jpeg(np, raw, {}, active_scores={"А123ВС77": 0.70})
+    assert r_better["plates"][0]["shot"]

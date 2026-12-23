@@ -685,11 +685,12 @@ def test_размер_ядра_не_растёт_прикладной_логик
     для номеров и дальних лиц (`video_pipeline.hi_res_jpeg`, `video_reader`, `plate_watch`, `face_watch`),
     повтор WS-Security при смене часов камеры (`connect.py`, `wsse.py`), наблюдение за усыновлённым Asterisk
     и фоновая уборка зависших вызовов (`sip_bridge.py`, `sip_calls.py`). Замер — 19 578; планка — +42.
-    ⚠ 19 620 → 19 815 (оптимизация движка видеоаналитики после 0.7.38), п. 2 закрытого списка —
-    быстрый декод JPEG через `libjpeg draft()` под вход сети (`person.py`, `face.py`), нативная подготовка
-    входа YuNet (`native_nn.prepare_pad_bgr`) и Winograd F(2×2,3×3) (`native_graph.py`), переиспользование
-    эмбеддингов стабильных отслеживаемых лиц и ленивое сжатие кропов/снимков (`face.py`, `face_watch.py`,
-    параметр конфига `recheckSec`), ранний выход из пустого `tailSec`. Замер — 19 773; планка — +42.
+    ⚠ 19 620 → 19 888 (оптимизация движка видеоаналитики после 0.7.39), п. 2 закрытого списка —
+    быстрый двухступенчатый декод JPEG через `libjpeg draft()` под вход сети (`person.py`, `face.py`, `plate.py`),
+    нативная подготовка входа YuNet и YOLOv9-t (`native_nn.prepare_pad_bgr`, `prepare_letterbox_rgb_norm`),
+    SIMD Winograd F(2×2,3×3) (`native_graph.py`), переиспользование эмбеддингов стабильных лиц и ленивое
+    сжатие кропов/снимков (`face.py`, `face_watch.py`, `plate.py`, `plate_watch.py`, параметр `recheckSec`),
+    ранний выход из пустого `tailSec`. Замер — 19 846; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 19815
+    assert total <= 19888
