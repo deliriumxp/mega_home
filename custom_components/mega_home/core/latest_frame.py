@@ -42,22 +42,44 @@ class LatestFrame:
     def __init__(self) -> None:
         self._buffer = bytearray()
         self._last: tuple[bytes, float] | None = None
+        self._lazy: tuple[Callable[[], bytes], float] | None = None
 
     def put(self, jpeg: bytes) -> None:
         """Записать готовый кадр без повторного поиска маркеров."""
+        self._lazy = None
         self._last = (jpeg, time.time())
+
+    def put_lazy(self, encode: Callable[[], bytes]) -> None:
+        """Записать ленивый кадр: сжимается в JPEG только при реальном чтении `jpeg()`."""
+        self._lazy = (encode, time.time())
+
+    def at(self) -> float | None:
+        """Время последнего кадра без принудительного сжатия JPEG (для `state()`)."""
+        if self._lazy is not None:
+            return self._lazy[1]
+        return self._last[1] if self._last is not None else None
 
     def feed(self, chunk: bytes) -> bool:
         """Дописать байты трубы; True — собран хотя бы один новый кадр."""
         self._buffer += chunk
         found = False
         while (frame := pop_frame(self._buffer)) is not None:
+            self._lazy = None
             self._last = (frame, time.time())
             found = True
         return found
 
     def jpeg(self) -> tuple[bytes, float] | None:
         """Последний кадр и его время (`time.time()`); None — кадра ещё не было."""
+        if self._lazy is not None:
+            encode, ts = self._lazy
+            self._lazy = None
+            try:
+                raw = encode()
+            except Exception:  # noqa: BLE001
+                return self._last
+            if raw:
+                self._last = (raw, ts)
         return self._last
 
 

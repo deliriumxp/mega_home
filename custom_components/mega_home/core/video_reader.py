@@ -20,7 +20,7 @@ from pathlib import Path
 from .go2rtc_embed import RTSP_PORT
 from .motion import HEIGHT, PERSON_WIDTH, WIDTH
 from .person import has_pillow
-from .recorder_preview import PREVIEW_DIR, PreviewTune, preview_output_args
+from .recorder_preview import PREVIEW_DIR, PREVIEW_FPS, PreviewTune, preview_output_args
 from .video_spec import CameraPlan
 
 SEGMENT_S = 10
@@ -28,8 +28,6 @@ SEGMENT_LIST = "segments.csv"
 # Последний кадр камеры (плитка, кадр события, редактор маски): раз в 2 с, шириной плитки во весь экран.
 LATEST_FPS = 0.5
 LATEST_WIDTH = 640
-# Превью при полном декоде — кадр раз в 2 с, как у превью по ключевым кадрам камер объекта (2–3 с).
-PREVIEW_FPS = 0.5
 
 
 @dataclass(frozen=True)

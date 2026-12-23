@@ -2710,6 +2710,56 @@ void megann_prepare_pad_bgr(
 #define M_W 176
 #define M_H 96
 #define M_N (M_W * M_H)
+
+void megann_y_to_motion(const uint8_t * restrict y_plane, int32_t w, int32_t h, int32_t stride, uint8_t * restrict out) {
+    if (!y_plane || !out || w <= 0 || h <= 0 || stride < w) return;
+    uint8_t tmp[M_N];
+    int32_t x0_a[M_W], x1_a[M_W], fx_a[M_W];
+    for (int32_t ox = 0; ox < M_W; ox++) {
+        int32_t num = (2 * ox + 1) * w - M_W;
+        if (num < 0) num = 0;
+        int32_t max_num = (w - 1) * (2 * M_W);
+        if (num > max_num) num = max_num;
+        int32_t x0 = num / (2 * M_W);
+        int32_t rem = num - x0 * (2 * M_W);
+        x0_a[ox] = x0;
+        x1_a[ox] = x0 + 1 < w ? x0 + 1 : x0;
+        fx_a[ox] = (rem * 256 + M_W) / (2 * M_W);
+    }
+    for (int32_t oy = 0; oy < M_H; oy++) {
+        int32_t num = (2 * oy + 1) * h - M_H;
+        if (num < 0) num = 0;
+        int32_t max_num = (h - 1) * (2 * M_H);
+        if (num > max_num) num = max_num;
+        int32_t y0 = num / (2 * M_H);
+        int32_t rem = num - y0 * (2 * M_H);
+        int32_t y1 = y0 + 1 < h ? y0 + 1 : y0;
+        int32_t fy = (rem * 256 + M_H) / (2 * M_H);
+        int32_t omy = 256 - fy;
+        const uint8_t *r0 = y_plane + (size_t)y0 * stride;
+        const uint8_t *r1 = y_plane + (size_t)y1 * stride;
+        uint8_t *dst = tmp + (size_t)oy * M_W;
+        for (int32_t ox = 0; ox < M_W; ox++) {
+            int32_t ix0 = x0_a[ox], ix1 = x1_a[ox], fx = fx_a[ox], omx = 256 - fx;
+            int32_t v0 = r0[ix0] * omx + r0[ix1] * fx;
+            int32_t v1 = r1[ix0] * omx + r1[ix1] * fx;
+            dst[ox] = (uint8_t)((v0 * omy + v1 * fy + 32768) >> 16);
+        }
+    }
+    // 3x3 boxblur (аналог ffmpeg boxblur=1:1) подавляет шум матрицы до сравнения с фоном.
+    for (int32_t y = 0; y < M_H; y++) {
+        int32_t y0 = y > 0 ? y - 1 : 0, y2 = y + 1 < M_H ? y + 1 : M_H - 1;
+        const uint8_t *a = tmp + y0 * M_W, *b = tmp + y * M_W, *c = tmp + y2 * M_W;
+        uint8_t *d = out + y * M_W;
+        d[0] = (uint8_t)((a[0]*2 + a[1] + b[0]*2 + b[1] + c[0]*2 + c[1] + 4) / 9);
+        for (int32_t x = 1; x + 1 < M_W; x++) {
+            int32_t s = a[x-1] + a[x] + a[x+1] + b[x-1] + b[x] + b[x+1] + c[x-1] + c[x] + c[x+1];
+            d[x] = (uint8_t)((s + 4) / 9);
+        }
+        int32_t e = M_W - 1;
+        d[e] = (uint8_t)((a[e-1] + a[e]*2 + b[e-1] + b[e]*2 + c[e-1] + c[e]*2 + 4) / 9);
+    }
+}
 #define M_CELL 8
 #define M_CR (M_H / M_CELL)
 #define M_CC (M_W / M_CELL)

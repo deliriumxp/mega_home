@@ -29,6 +29,7 @@ _C_SIGNATURES: tuple[tuple[str, Any, list[Any]], ...] = (
     ("megann_prepare_letterbox_bgr", None, [_vp, _i32, _i32, _i32, _i32, _i32, _i32, _f32, _vp, _vp, _vp]),
     ("megann_prepare_letterbox_rgb_norm", None, [_vp, _i32, _i32, _i32, _i32, _i32, _i32, _f32, _vp, _vp, _vp]),
     ("megann_prepare_pad_bgr", None, [_vp, _i32, _i32, _i32, _i32, _i32, _i32, _f32, _vp, _vp, _vp]),
+    ("megann_y_to_motion", None, [_vp, _i32, _i32, _i32, _vp]),
     ("megann_motion_state_size", _i32, []),
     ("megann_motion_init", None, [_vp, _f32, _i32, _f32, _f32, _i32, _vp]),
     ("megann_motion_detect", _f32, [_vp, _vp, _vp, _vp, _vp, _vp, _vp]),
@@ -149,6 +150,13 @@ class _Engine:
         out = np.empty((3, mh, mw), dtype=np.float32)
         self.lib.megann_prepare_letterbox_rgb_norm(rgb.ctypes.data, w_px, h_px, mw, mh, nw, nh, float(pad_val), si.ctypes.data, sf.ctypes.data, out.ctypes.data)
         return out
+
+    def y_to_motion(self, np: Any, y_buf: Any, w: int, h: int, stride: int) -> bytes:
+        """Сжать Y-плоскость кадра в 176×96 gray + boxblur 3×3 для детектора движения (без swscale/ffmpeg)."""
+        arr = np.frombuffer(y_buf, dtype=np.uint8) if not isinstance(y_buf, np.ndarray) else y_buf
+        out = np.empty(176 * 96, dtype=np.uint8)
+        self.lib.megann_y_to_motion(arr.ctypes.data, int(w), int(h), int(stride), out.ctypes.data)
+        return out.tobytes()
 
     def prepare_pad_bgr(self, np: Any, rgb_hwc: Any, pw: int, ph: int, nw: int, nh: int, pad_val: float = 0.0) -> Any:
         """Масштабировать uint8 RGB → (3, ph, pw) BGR float32 с выравниванием в верхний левый угол (для YuNet)."""

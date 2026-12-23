@@ -1,0 +1,399 @@
+"""Адаптивный декодер видеопотока на системном PyAV (`libavformat`/`libavcodec`): ~3% CPU в покое.
+
+Зачем. Штатный `ffmpeg`-читатель декодирует все 25 к/с субпотока и кодирует MJPEG 24/7 (~18–27% ядра и
+8–10 потоков на камеру). Здесь один поток на камеру:
+  * в покое (`IDLE`) декодирует только ключевые кадры и складывает сжатые пакеты текущего GOP в кольцо
+    в памяти (~150 КБ), отслеживая размер P-пакетов без их декода;
+  * при всплеске размера P-пакетов (даже посреди длинного GOP 10–20 с), изменении на I-кадре или
+    живом просмотре прокручивает кольцо текущего GOP (I-кадр уже в DPB декодера) и переходит в `ACTIVE`;
+  * на камерах с длинным GOP (> 3 с) и плоским CBR (размер P-кадров не меняется) автоматически
+    остаётся в `ACTIVE`, чтобы не пропускать движение;
+  * кадр движения (`176×96` + boxblur) готовится напрямую из Y-плоскости `AVFrame` в `_megann`,
+    кадр объекта — сырым RGB 16:9 без MJPEG и Pillow, `LatestFrame` — ленивым сжатием по запросу,
+    превью при перемотке (`preview.mp4`) — `PreviewMuxer` (`recorder_preview.py`).
+
+Если `av` (PyAV) не установлен, конвейер откатывается на `ffmpeg`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import io
+import math
+import threading
+import time
+from collections import deque
+from dataclasses import make_dataclass
+from typing import Any, Awaitable, Callable
+
+from . import host_load, native_nn
+from .const import LOGGER
+from .go2rtc_embed import RTSP_PORT
+from .motion import HEIGHT, WIDTH
+from .proc_runner import HEALTHY_S, Refused
+from .recorder_preview import PreviewMuxer, PreviewTune
+from .video_reader import ReaderSpec, _height_16x9
+
+_AV_OK: bool | None = None
+_MAX_QUEUE = 12
+
+_TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
+    "idle_after_s": ("idleAfterSec", 8.0, 2.0, 60.0, False),
+    "warmup_s": ("warmupSec", 4.0, 1.0, 30.0, False),
+    "wake_hold_s": ("wakeHoldSec", 4.0, 1.0, 30.0, False),
+    "spike_ratio": ("pSpikeRatio", 2.5, 1.3, 10.0, False),
+    "spike_min_bytes": ("pSpikeMinBytes", 600, 100, 20_000, True),
+    "spike_hits": ("pSpikeHits", 2, 1, 6, True),
+    "max_gop_bytes": ("maxGopBytes", 4_000_000, 512_000, 16_000_000, True),
+    "cbr_gop_s": ("cbrGopSec", 3.0, 1.0, 15.0, False),
+}
+AdaptiveTune: Any = make_dataclass(
+    "AdaptiveTune",
+    [("enabled", bool, True), *((a, int if s[4] else float, s[1]) for a, s in _TUNE_SPEC.items())],
+    frozen=True,
+)
+
+
+def _bound(raw: Any, default: float, lo: float, hi: float, as_int: bool = False) -> Any:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        val = default
+    clamped = min(max(val, lo), hi) if math.isfinite(val) else default
+    return int(round(clamped)) if as_int else clamped
+
+
+def tune_of(params: dict[str, Any] | None) -> Any:
+    raw = params.get("adaptive") if isinstance(params, dict) else None
+    if raw is False:
+        return AdaptiveTune(enabled=False)
+    if not isinstance(raw, dict):
+        return AdaptiveTune()
+    return AdaptiveTune(
+        enabled=raw.get("enabled") is not False,
+        **{a: _bound(raw.get(k), d, lo, hi, i) for a, (k, d, lo, hi, i) in _TUNE_SPEC.items()},
+    )
+
+
+def available() -> bool:
+    """Доступен ли системный PyAV (`av`) в текущем окружении."""
+    global _AV_OK
+    if _AV_OK is None:
+        _AV_OK = importlib.util.find_spec("av") is not None
+    return _AV_OK
+
+
+class AdaptiveGate:
+    """Конечный автомат переключения `ACTIVE` ↔ `IDLE` по движению, GOP и всплеску размера P-пакетов."""
+
+    def __init__(self, tune: Any, *, keyframes_only: bool = False, start_at: float = 0.0) -> None:
+        self.tune, self.keyframes_only, self.start_at = tune, keyframes_only, start_at
+        self.active = not keyframes_only
+        self._active_until = start_at + tune.warmup_s
+        self._key_at, self.gop_s = -1.0, 0.0
+        self._p_win: deque[int] = deque(maxlen=64)
+        self._p_base, self.cbr_flat, self._spike_hits = 0.0, False, 0
+
+    def _update_p_stats(self, size: int) -> None:
+        self._p_win.append(size)
+        n = len(self._p_win)
+        if n >= 8:
+            self._p_base = float(sorted(self._p_win)[n // 2])
+        if n >= 40 and self._p_base > 0.0:
+            mean = sum(self._p_win) / n
+            var = sum((x - mean) ** 2 for x in self._p_win) / n
+            # Плоский CBR (padding до фиксированного размера пакета): разброс < 8% от среднего.
+            self.cbr_flat = (math.sqrt(var) / max(mean, 1.0)) < 0.08
+
+    def _can_sleep(self, now: float) -> bool:
+        if self.keyframes_only or not self.tune.enabled:
+            return False
+        if now < self.start_at + self.tune.warmup_s or now < self._active_until:
+            return False
+        # Ждём хотя бы один измеренный интервал GOP, чтобы отличить длинный плоский CBR.
+        if self.gop_s <= 0.0:
+            return False
+        return not (self.gop_s > self.tune.cbr_gop_s and self.cbr_flat)
+
+    def on_packet(
+        self,
+        is_key: bool,
+        size: int,
+        now: float,
+        *,
+        motion_active: bool = False,
+        watching: bool = False,
+        present: bool = False,
+    ) -> str:
+        """Решение по пакету: `decode` | `decode_key` | `wake_gop` | `skip`."""
+        busy = motion_active or watching or present
+        if is_key:
+            if self._key_at >= 0.0 and now > self._key_at:
+                dt = now - self._key_at
+                self.gop_s = dt if self.gop_s <= 0.0 else (self.gop_s * 0.7 + dt * 0.3)
+            self._key_at, self._spike_hits = now, 0
+            if self.keyframes_only:
+                return "decode_key"
+            if busy:
+                self.active = True
+                self._active_until = max(self._active_until, now + self.tune.idle_after_s)
+                return "decode"
+            if self.active and self._can_sleep(now):
+                self.active = False
+            elif not self.active and not self._can_sleep(now):
+                self.active = True
+            return "decode" if self.active else "decode_key"
+
+        if self.keyframes_only:
+            return "skip"
+        if busy:
+            was_idle = not self.active
+            self.active, self._spike_hits = True, 0
+            self._active_until = max(self._active_until, now + self.tune.idle_after_s)
+            return "wake_gop" if was_idle else "decode"
+        if self.active:
+            self._update_p_stats(size)
+            if self._can_sleep(now):
+                self.active, self._spike_hits = False, 0
+                return "skip"
+            return "decode"
+
+        thr = max(self._p_base * self.tune.spike_ratio, self._p_base + self.tune.spike_min_bytes)
+        if self._p_base > 0.0 and size >= thr:
+            self._spike_hits += 1
+            if self._spike_hits >= self.tune.spike_hits:
+                self._spike_hits, self.active = 0, True
+                self._active_until = max(self._active_until, now + self.tune.wake_hold_s)
+                return "wake_gop"
+            return "skip"
+        self._spike_hits = 0
+        self._update_p_stats(size)
+        return "skip"
+
+
+def _y_plane_to_motion(np: Any, frame: Any) -> bytes:
+    """Y-плоскость `AVFrame` → `176×96` gray + boxblur 3×3 через `_megann` (или Pillow fallback)."""
+    plane = frame.planes[0]
+    w, h, stride = int(frame.width), int(frame.height), int(plane.line_size)
+    eng = native_nn.get_engine()
+    if eng is not None:
+        try:
+            buf: Any = np.frombuffer(plane, dtype=np.uint8)
+        except TypeError:
+            buf = np.ascontiguousarray(plane, dtype=np.uint8)
+        return eng.y_to_motion(np, buf, w, h, stride)
+    from PIL import Image, ImageFilter  # noqa: PLC0415
+
+    arr = np.frombuffer(plane, dtype=np.uint8).reshape(h, stride)[:, :w]
+    img = Image.fromarray(arr, mode="L").resize((WIDTH, HEIGHT), getattr(Image, "Resampling", Image).BILINEAR)
+    return img.filter(ImageFilter.BoxBlur(1)).tobytes()
+
+
+def _encode_jpeg(src: Any, width: int, height: int, quality: int = 82) -> bytes:
+    from PIL import Image  # noqa: PLC0415
+
+    rgb = src.reformat(width=width, height=height, format="rgb24").to_ndarray() if hasattr(src, "reformat") else src
+    img = Image.fromarray(rgb, mode="RGB")
+    if img.width != width or img.height != height:
+        img = img.resize((width, height), getattr(Image, "Resampling", Image).BILINEAR)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
+class AvReader:
+    """Один поток чтения RTSP и адаптивного декодирования камеры через PyAV."""
+
+    def __init__(
+        self, spec: ReaderSpec, tune: PreviewTune, adaptive: Any, *, load_key: str, loop: asyncio.AbstractEventLoop, np: Any,
+        on_motion_frame: Callable[[bytes, Any | None], None] | None, on_latest: Callable[[Callable[[], bytes]], None] | None,
+        on_progress: Callable[[], None], can_enqueue: Callable[[], bool] = lambda: True,
+        is_motion_active: Callable[[], bool] = lambda: False, is_watching: Callable[[], bool] = lambda: False,
+        is_present: Callable[[], bool] = lambda: False,
+    ) -> None:
+        self.spec, self.tune, self.adaptive = spec, tune, adaptive
+        self.load_key, self._loop, self._np = load_key, loop, np
+        self._on_motion, self._on_latest, self._on_progress, self._can_enqueue = on_motion_frame, on_latest, on_progress, can_enqueue
+        self._is_motion_active, self._is_watching, self._is_present = is_motion_active, is_watching, is_present
+        self.stop_ev, self.done, self.error = threading.Event(), asyncio.Event(), ""
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name=f"av-{self.spec.stream[:20]}", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.stop_ev.set()
+
+    def join(self, timeout: float = 5.0) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+
+    def _run(self) -> None:
+        import av  # noqa: PLC0415
+
+        url = f"rtsp://127.0.0.1:{RTSP_PORT}/{self.spec.stream}"
+        container = None
+        muxer = PreviewMuxer(av, self.spec.preview_dir, self.tune) if self.spec.preview_dir is not None else None
+        try:
+            container = av.open(url, options={"rtsp_transport": "tcp", "stimeout": "10000000"})
+            st = container.streams.video[0]
+            cc = st.codec_context
+            cc.thread_count = 1
+            cc.options = {"skip_loop_filter": "all", "flags2": "+fast"}
+            # Всегда `NONREF`: в `IDLE` мы просто не зовём `cc.decode(pkt)` на P-пакетах, поэтому опорный
+            # I-кадр остаётся в DPB декодера и прокрутка `gop_buf[1:]` при `wake_gop` проходит без ошибок.
+            cc.skip_frame = "NONREF"
+            gate = AdaptiveGate(self.adaptive, keyframes_only=self.spec.keyframes_only, start_at=time.monotonic())
+            gop_buf: list[Any] = []
+            gop_bytes, det_count = 0, 0
+            det_step = (1.0 / self.spec.detect_fps) if self.spec.detect_fps else 0.0
+            last_det_at = last_latest_at = last_prog_at = -1e9
+            last_cpu, last_report = time.thread_time(), time.monotonic()
+            big_w = self.spec.person_width or self.spec.latest_width
+            big_h, lf_h = _height_16x9(big_w), _height_16x9(self.spec.latest_width)
+
+            def note_progress(now_m: float) -> None:
+                nonlocal last_prog_at
+                if now_m - last_prog_at >= 1.0:
+                    last_prog_at = now_m
+                    self._loop.call_soon_threadsafe(self._on_progress)
+
+            def handle_frame(fr: Any, now_m: float, *, force_det: bool) -> None:
+                nonlocal last_det_at, last_latest_at, det_count
+                note_progress(now_m)
+                if muxer is not None:
+                    muxer.push(fr, time.time())
+                need_det = self._on_motion is not None and (force_det or (now_m - last_det_at >= det_step * 0.85)) and self._can_enqueue()
+                need_big = need_det and self.spec.person_width is not None and (det_count % self.spec.person_ratio == 0)
+                need_lf = self._on_latest is not None and (now_m - last_latest_at >= 0.95 / self.spec.latest_fps)
+                rgb: Any = None
+                if need_big:
+                    # Приводим к 16:9 до детекции и кропа: субпотоки D1 (704×576) сжаты по ширине.
+                    rgb = fr.reformat(width=big_w, height=big_h, format="rgb24").to_ndarray()
+                if need_lf and self._on_latest is not None:
+                    last_latest_at = now_m
+                    lw, lh = self.spec.latest_width, lf_h
+                    # Держим лёгкую ссылку на `AVFrame` (или готовый `rgb`): в покое 0% затрат на YUV→RGB и JPEG.
+                    src = rgb if rgb is not None else fr
+                    self._loop.call_soon_threadsafe(self._on_latest, lambda s=src, w=lw, h=lh: _encode_jpeg(s, w, h))
+                if need_det and self._on_motion is not None:
+                    last_det_at = now_m
+                    gray = _y_plane_to_motion(self._np, fr)
+                    det_count += 1
+                    self._loop.call_soon_threadsafe(self._on_motion, gray, rgb if need_big else None)
+
+            for pkt in container.demux(st):
+                if self.stop_ev.is_set():
+                    break
+                if pkt.dts is None:
+                    continue
+                now_m = time.monotonic()
+                if now_m - last_report >= 1.0:
+                    cur = time.thread_time()
+                    host_load.spent(self.load_key, cur - last_cpu)
+                    last_cpu, last_report = cur, now_m
+                is_key, psize = bool(pkt.is_keyframe), int(pkt.size or 0)
+                if is_key:
+                    gop_buf.clear()
+                    gop_bytes = 0
+                action = gate.on_packet(
+                    is_key, psize, now_m, motion_active=self._is_motion_active(), watching=self._is_watching(), present=self._is_present(),
+                )
+                if action == "skip":
+                    if not self.spec.keyframes_only and gop_bytes + psize <= self.adaptive.max_gop_bytes:
+                        gop_buf.append(pkt)
+                        gop_bytes += psize
+                    elif not self.spec.keyframes_only and gop_buf:
+                        action, gate.active = "wake_gop", True
+                    if action == "skip":
+                        note_progress(now_m)
+                        if muxer is not None:
+                            muxer.push(None, time.time())
+                        continue
+                if action == "decode_key":
+                    gop_buf, gop_bytes = [pkt], psize
+                    for fr in cc.decode(pkt):
+                        handle_frame(fr, now_m, force_det=True)
+                elif action == "wake_gop":
+                    replay = gop_buf[1:] if len(gop_buf) > 1 else []
+                    gop_buf.clear()
+                    gop_bytes, last_fr = 0, None
+                    for old_pkt in (*replay, pkt):
+                        for fr in cc.decode(old_pkt):
+                            last_fr = fr
+                    if last_fr is not None:
+                        handle_frame(last_fr, time.monotonic(), force_det=True)
+                else:
+                    gop_buf.clear()
+                    gop_bytes = 0
+                    for fr in cc.decode(pkt):
+                        handle_frame(fr, now_m, force_det=False)
+            host_load.spent(self.load_key, time.thread_time() - last_cpu)
+        except Exception as err:  # noqa: BLE001
+            if not self.stop_ev.is_set():
+                self.error = str(err)
+                LOGGER.debug("Камера %s: PyAV декодер остановлен: %s", self.spec.stream, err)
+        finally:
+            if muxer is not None:
+                muxer.close()
+            if container is not None:
+                try:
+                    container.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                self._loop.call_soon_threadsafe(self.done.set)
+            except RuntimeError:
+                pass
+
+
+class AvRunner:
+    """Цикл жизни `AvReader` с теми же правилами пауз, отказа и «поток встал», что у `ProcessRunner`."""
+
+    def __init__(self, key: str, *, stall_s: float, restart_s: float = 10.0, scan_s: float = 2.0, max_restart_s: float = 120.0) -> None:
+        self.key, self.stall_s, self.restart_s, self.scan_s, self.max_restart_s = key, stall_s, restart_s, scan_s, max_restart_s
+        self.why = self._reported = ""
+        self._progressed = 0.0
+
+    async def run(self, spawn: Callable[[], Awaitable[AvReader]], tick: Callable[[], Awaitable[float]]) -> None:
+        pause = self.restart_s
+        while True:
+            self._progressed = 0.0
+            wait: float | None = None
+            try:
+                await self._once(await spawn(), tick)
+            except asyncio.CancelledError:
+                raise
+            except Refused as err:
+                self.why, wait = str(err), err.retry_s
+            except Exception as err:  # noqa: BLE001
+                self.why = str(err)
+            if self.why != self._reported:
+                self._reported = self.why
+                LOGGER.warning("%s: %s", self.key, self.why)
+            pause = self.restart_s if self._progressed >= HEALTHY_S else min(pause * 2, self.max_restart_s)
+            await asyncio.sleep(wait if wait is not None else pause)
+
+    async def _once(self, reader: AvReader, tick: Callable[[], Awaitable[float]]) -> None:
+        loop = asyncio.get_running_loop()
+        started = time.monotonic()
+        reader.start()
+        try:
+            while True:
+                try:
+                    await asyncio.wait_for(reader.done.wait(), timeout=self.scan_s)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+                last = max(await tick(), started)
+                self._progressed = max(self._progressed, last - started)
+                if time.monotonic() - last > self.stall_s:
+                    self.why = f"нет данных дольше {self.stall_s:g} с — поток встал"
+                    return
+                self.why = self._reported = ""
+            self.why = f"декодер остановился: {reader.error or 'конец потока'}"
+        finally:
+            reader.stop()
+            await loop.run_in_executor(None, reader.join, 5.0)

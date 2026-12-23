@@ -25,7 +25,7 @@ from urllib.parse import quote, urlsplit
 
 import aiohttp
 
-from . import go2rtc_streams, motion, nn
+from . import go2rtc_streams, motion, nn, video_av
 from .activity import ActivityBuckets
 from .const import LOGGER
 from .face_watch import FaceWatch
@@ -81,7 +81,7 @@ class CameraPipeline:
         # Пишет ли конвейер сейчас (хранилище годно); детекция и кадр идут и без него.
         self.record_on = False
         self.task: asyncio.Task[None] | None = None
-        self.runners: dict[str, ProcessRunner] = {}
+        self.runners: dict[str, Any] = {}
         self._progress: dict[str, float] = {}
         self._loops: dict[str, motion.MotionLoop] = {}
         self._consumers: dict[str, list[Any]] = {}
@@ -302,9 +302,23 @@ class CameraPipeline:
     async def _reader(self, spec: ReaderSpec) -> None:
         # Ключ записи — `record:<камера>`: так её процесс подписан в нагрузке контроллера у менеджера.
         key = f"record:{self.plan.id}" if spec.record_dir is not None else f"cam:{self.plan.id}:{spec.key}"
+        params = self.plan.detect.params if self.plan.detect else None
+        if spec.record_dir is None and video_av.available() and (not params or params.get("decoder") != "ffmpeg"):
+            av_runner = video_av.AvRunner(key, stall_s=STALL_S)
+            self.runners[spec.key] = av_runner
+            await av_runner.run(lambda: self._spawn_av(spec, key), lambda: self._tick(spec))
+            return
         runner = ProcessRunner(self.rec.env, key, stall_s=STALL_S)
         self.runners[spec.key] = runner
         await runner.run(lambda: self._spawn(spec), lambda: self._tick(spec))
+
+    async def _check_rtsp_lock(self, spec: ReaderSpec) -> None:
+        runner = self.runners.get(spec.key)
+        if runner is not None and runner.why:
+            # Прошлый запуск отказал — сперва спросить камеру, пускает ли она вообще (`rtsp_locked`).
+            source = next((s.source for s in self.plan.streams.values() if s.name == spec.stream), "")
+            if await rtsp_locked(source):
+                raise Refused(f"камера заблокировала вход по RTSP (защита от подбора пароля) — повтор через {LOCKED_RETRY_S // 60:g} мин", LOCKED_RETRY_S)
 
     async def _settle(self, spec: ReaderSpec) -> None:
         """Перед новым ffmpeg — разобрать всё, что оставил прежний (и прошлый запуск HA): иначе новый список
@@ -328,12 +342,7 @@ class CameraPipeline:
 
     async def _spawn(self, spec: ReaderSpec) -> asyncio.subprocess.Process:
         self._retire(spec.key)
-        runner = self.runners.get(spec.key)
-        if runner is not None and runner.why:
-            # Прошлый запуск отказал — сперва спросить камеру, пускает ли она вообще (`rtsp_locked`).
-            source = next((s.source for s in self.plan.streams.values() if s.name == spec.stream), "")
-            if await rtsp_locked(source):
-                raise Refused(f"камера заблокировала вход по RTSP (защита от подбора пароля) — повтор через {LOCKED_RETRY_S // 60:g} мин", LOCKED_RETRY_S)
+        await self._check_rtsp_lock(spec)
         await self._settle(spec)
         await self._restore()
         loop = asyncio.get_running_loop()
@@ -386,29 +395,64 @@ class CameraPipeline:
             raise
         return proc
 
-    async def _detection(self, spec: ReaderSpec, proc: asyncio.subprocess.Process, loop: Any, person_r: int | None) -> list[Any]:
+    async def _build_motion_loop(self, spec: ReaderSpec, loop: Any, np: Any) -> tuple[motion.MotionLoop, Any]:
         assert self.plan.detect is not None
         params = self.plan.detect.params
-        np = await loop.run_in_executor(None, nn.import_numpy)
         watch, model, tune = await motion._person_setup(loop, np, params)  # noqa: SLF001
         # Окно метки записи открывается собственной детекцией, если у камеры нет своей подписки на движение
         # (`camera_motion`), даже когда `motionEvents: false` (постоянная запись + распознавание объектов).
         drives_marks = params.get("motionEvents") is not False or (self.plan.record is not None and self.plan.record.camera_motion is None)
         run = motion.MotionLoop(
             np, params, emit=self.emit, on_motion=self.motion_changed if drives_marks else None, on_share=self.share,
-            on_person_shot=self.person_shot,
-            on_person_score=self.person_score,
-            on_person_boxes=self.person_boxes,
-            on_object_best=self.object_best,
-            live_watch=lambda: time.monotonic() < self._live_until,
-            detect_sem=getattr(self.rec, "detect_sem", None),
-            load_key=f"cam:{self.plan.id}:{spec.key}",
-            person_load_key=f"person:{self.plan.id}",
-            person=(watch, model, tune) if watch is not None else None,
+            on_person_shot=self.person_shot, on_person_score=self.person_score, on_person_boxes=self.person_boxes,
+            on_object_best=self.object_best, live_watch=lambda: time.monotonic() < self._live_until,
+            detect_sem=getattr(self.rec, "detect_sem", None), load_key=f"cam:{self.plan.id}:{spec.key}",
+            person_load_key=f"person:{self.plan.id}", person=(watch, model, tune) if watch is not None else None,
         )
         self._loops[spec.key] = run
         # Детекция идёт — её события значимы и их молчание тоже (`event_sensors.py`); снимает `_retire`.
         self.rec.running(self.plan.id, SOURCE, True)
+        return run, watch
+
+    async def _spawn_av(self, spec: ReaderSpec, load_key: str) -> video_av.AvReader:
+        self._retire(spec.key)
+        await self._check_rtsp_lock(spec)
+        await self._settle(spec)
+        await self._restore()
+        loop = asyncio.get_running_loop()
+        np = await loop.run_in_executor(None, nn.import_numpy) if spec.detect_fps is not None else None
+        run: motion.MotionLoop | None = None
+        queue: asyncio.Queue[tuple[bytes, Any | None]] | None = None
+        if spec.detect_fps is not None:
+            run, _watch = await self._build_motion_loop(spec, loop, np)
+            queue = asyncio.Queue()
+            self._consumers[spec.key] = [asyncio.ensure_future(self._av_frames(queue, run, spec.key))]
+        self._progress[spec.key] = time.monotonic()
+        params = self.plan.detect.params if self.plan.detect else None
+        return video_av.AvReader(
+            spec, self.rec.preview, video_av.tune_of(params), load_key=load_key, loop=loop, np=np,
+            on_motion_frame=(lambda g, b, q=queue: q.put_nowait((g, b))) if queue is not None else None,
+            on_latest=self.frame.put_lazy if spec.latest else None,
+            on_progress=lambda: self._mark(spec.key),
+            can_enqueue=(lambda q=queue: q.qsize() < video_av._MAX_QUEUE) if queue is not None else (lambda: True),
+            is_motion_active=(lambda r=run: r.active or r.moving > 0) if run is not None else (lambda: False),
+            is_watching=lambda: time.monotonic() < self._live_until,
+            is_present=(lambda r=run: any(w.present for w in r.watches.values())) if run is not None else (lambda: False),
+        )
+
+    async def _av_frames(self, queue: asyncio.Queue[tuple[bytes, Any | None]], run: motion.MotionLoop, key: str) -> None:
+        big_idx = 0
+        while True:
+            gray, big = await queue.get()
+            self._mark(key)
+            if big is not None and run.watches:
+                run.big.append((big_idx, big))
+                big_idx += 1
+            await run.frame(gray)
+
+    async def _detection(self, spec: ReaderSpec, proc: asyncio.subprocess.Process, loop: Any, person_r: int | None) -> list[Any]:
+        np = await loop.run_in_executor(None, nn.import_numpy)
+        run, watch = await self._build_motion_loop(spec, loop, np)
         tasks: list[Any] = [asyncio.ensure_future(self._frames(proc, run, spec.key))]
         if person_r is not None:
             on_latest = None
@@ -478,10 +522,10 @@ class CameraPipeline:
             (item.close if hasattr(item, "is_closing") else item.cancel)()
 
     def state(self) -> dict[str, Any]:
-        shot = self.frame.jpeg()
+        frame_at = self.frame.at()
         out: dict[str, Any] = self.record.state() if self.record is not None else {"mode": None}
         why = "; ".join([self.why] * bool(self.why) + [f"{key}: {runner.why}" for key, runner in self.runners.items() if runner.why])
-        return {**out, "readers": why, "frameAt": round(shot[1], 3) if shot else None, "recording": self.record_on}
+        return {**out, "readers": why, "frameAt": round(frame_at, 3) if frame_at is not None else None, "recording": self.record_on}
 
 
 async def rtsp_locked(source: str) -> bool:

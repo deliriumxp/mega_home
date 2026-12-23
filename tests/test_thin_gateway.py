@@ -691,6 +691,13 @@ def test_размер_ядра_не_растёт_прикладной_логик
     SIMD Winograd F(2×2,3×3) (`native_graph.py`), переиспользование эмбеддингов стабильных лиц и ленивое
     сжатие кропов/снимков (`face.py`, `face_watch.py`, `plate.py`, `plate_watch.py`, параметр `recheckSec`),
     ранний выход из пустого `tailSec`. Замер — 19 846; планка — +42.
+    ⚠ 19 888 → 20 377 (адаптивный PyAV-декодер видеопотоков после 0.7.39), п. 2 закрытого списка и транспорт —
+    один поток чтения на камеру поверх системного PyAV (`core/video_av.py`: `AdaptiveGate`, `AvReader`, `AvRunner`)
+    с декодом только ключевых кадров в покое, кольцом сжатых пакетов текущего GOP и пробуждением по всплеску
+    размера P-пакетов (авто-откат в полный декод при длинном плоском CBR и на `ffmpeg` без PyAV),
+    фрагментированное превью `PreviewMuxer` (`recorder_preview.py`), ленивый `LatestFrame.put_lazy`/`at()`
+    (`latest_frame.py`) и нативная подготовка кадра движения `megann_y_to_motion` (`native_nn.py`).
+    Замер — 20 335; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 19888
+    assert total <= 20377

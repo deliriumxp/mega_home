@@ -20,6 +20,7 @@ import re
 import threading
 import time
 from bisect import bisect_right
+from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from .recorder_sink import RecordSink
 
 PREVIEW_S = 600
+PREVIEW_FPS = 0.5
 PREVIEW_DIR = "preview"
 PREVIEW_LIST = "preview.csv"
 RAM_DIR = Path("/dev/shm")
@@ -288,3 +290,98 @@ class PreviewSink:
 
     def state(self) -> dict[str, Any]:
         return {"why": self.why}
+
+
+class PreviewMuxer:
+    """Запись фрагментированных кусков превью (`preview.csv` + `YYYYMMDDTHHMMSS.mp4`) через PyAV `libx264`.
+
+    Формат и имя файлов совпадают с `preview_output_args` — `PreviewSink` и `whole_fragments` работают одинаково."""
+
+    def __init__(self, av: Any, preview_dir: Path, tune: PreviewTune, *, fps: float = PREVIEW_FPS) -> None:
+        self._av, self._dir, self._tune, self._fps = av, preview_dir, tune, fps
+        self._list = preview_dir.parent / PREVIEW_LIST
+        self._h = int(tune.height) // 2 * 2
+        self._w = max(2, round(self._h * 16 / 9 / 2) * 2)
+        self._container: Any = None
+        self._stream: Any = None
+        self._seg_start = 0.0
+        self._seg_bucket = -1
+        self._seg_path: Path | None = None
+        self._last_pts = -1
+        self._last_at = 0.0
+        self._last_yuv: Any = None
+        self._reset_list = True
+
+    def _open_segment(self, now_wall: float) -> None:
+        self._dir.mkdir(parents=True, exist_ok=True)
+        if self._reset_list:
+            self._reset_list = False
+            try:
+                self._list.write_text("", encoding="utf-8")
+            except OSError:
+                pass
+        path = self._dir / time.strftime("%Y%m%dT%H%M%S.mp4", time.gmtime(now_wall))
+        c = self._av.open(
+            str(path),
+            mode="w",
+            format="mp4",
+            options={"movflags": "+frag_keyframe+empty_moov+default_base_moof", "flush_packets": "1"},
+        )
+        st = c.add_stream("libx264", rate=1)
+        st.width, st.height, st.pix_fmt = self._w, self._h, "yuv420p"
+        st.time_base = Fraction(1, 1000)
+        st.options = {
+            "preset": "ultrafast",
+            "tune": "zerolatency",
+            "crf": str(self._tune.crf),
+            "g": str(self._tune.gop),
+            "bf": "0",
+            "threads": "1",
+        }
+        self._container, self._stream = c, st
+        self._seg_start, self._seg_bucket, self._seg_path = now_wall, int(now_wall) // PREVIEW_S, path
+        self._last_pts = -1
+
+    def _close_segment(self, now_wall: float, *, record_list: bool) -> None:
+        if self._container is None:
+            return
+        try:
+            for pkt in self._stream.encode():
+                self._container.mux(pkt)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._container.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if record_list and self._seg_path is not None and now_wall > self._seg_start:
+            try:
+                with self._list.open("a", encoding="utf-8") as fh:
+                    fh.write(f"{self._seg_path.name},{self._seg_start:.6f},{now_wall:.6f}\n")
+            except OSError:
+                pass
+        self._container = self._stream = self._seg_path = None
+
+    def push(self, frame: Any | None, now_wall: float) -> None:
+        """Записать кадр превью не чаще `fps`; при `frame=None` в длинном GOP дублирует последний I-кадр."""
+        if self._last_at > 0.0 and now_wall - self._last_at < (1.0 / self._fps) * 0.95:
+            return
+        if frame is not None:
+            yuv = frame.reformat(width=self._w, height=self._h, format="yuv420p")
+            self._last_yuv = yuv
+        elif self._last_yuv is not None:
+            yuv = self._last_yuv
+        else:
+            return
+        bucket = int(now_wall) // PREVIEW_S
+        if self._container is None or bucket != self._seg_bucket:
+            self._close_segment(now_wall, record_list=True)
+            self._open_segment(now_wall)
+        pts = max(int((now_wall - self._seg_start) * 1000), self._last_pts + 1)
+        yuv.pts, yuv.time_base = pts, Fraction(1, 1000)
+        for pkt in self._stream.encode(yuv):
+            self._container.mux(pkt)
+        self._last_pts, self._last_at = pts, now_wall
+
+    def close(self) -> None:
+        self._close_segment(time.time(), record_list=True)
