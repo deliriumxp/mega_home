@@ -389,7 +389,7 @@ def recognize_jpeg(
         bw, bh = box[2] - box[0], box[3] - box[1]
         if bw < box_min_w or bh < box_min_h:
             continue
-        norm_box = [round(box[0] / w, 4), round(box[1] / h, 4), round(bw / w, 4), round(bh / h, 4)]
+        norm_box = [round(float(box[0]) / w, 4), round(float(box[1]) / h, 4), round(float(bw) / w, 4), round(float(bh) / h, 4)]
         if bw < ocr_min_w or bh < float(cfg.min_plate_h) or not OCR_MODEL.is_file():
             parked_only.append(norm_box)
             continue

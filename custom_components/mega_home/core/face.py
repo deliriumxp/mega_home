@@ -104,8 +104,8 @@ def detect(np: Any, det_model: dict[str, Any], img_rgb: Any, score_thr: float = 
         cols = pw // stride
         for k in np.where(scores >= score_thr)[0]:
             r, c = divmod(int(k), cols)
-            cx = (c + bbox[k, 0]) * stride / scale
-            cy = (r + bbox[k, 1]) * stride / scale
+            cx = (c + float(bbox[k, 0])) * stride / scale
+            cy = (r + float(bbox[k, 1])) * stride / scale
             bw = float(np.exp(bbox[k, 2])) * stride / scale
             bh = float(np.exp(bbox[k, 3])) * stride / scale
             pts = np.zeros((5, 2), dtype=np.float32)
@@ -325,10 +325,10 @@ def prepare_profiles(profiles: tuple[dict[str, Any], ...]) -> tuple[dict[str, An
 
 
 def _norm_box(fbox: tuple[float, float, float, float], full_w: int, full_h: int) -> list[float]:
-    nx = round(min(max(fbox[0] / max(full_w, 1), 0.0), 1.0), 4)
-    ny = round(min(max(fbox[1] / max(full_h, 1), 0.0), 1.0), 4)
-    nw = round(min(max((fbox[2] - fbox[0]) / max(full_w, 1), 0.0), 1.0), 4)
-    nh = round(min(max((fbox[3] - fbox[1]) / max(full_h, 1), 0.0), 1.0), 4)
+    nx = round(min(max(float(fbox[0]) / max(full_w, 1), 0.0), 1.0), 4)
+    ny = round(min(max(float(fbox[1]) / max(full_h, 1), 0.0), 1.0), 4)
+    nw = round(min(max(float(fbox[2] - fbox[0]) / max(full_w, 1), 0.0), 1.0), 4)
+    nh = round(min(max(float(fbox[3] - fbox[1]) / max(full_h, 1), 0.0), 1.0), 4)
     return [nx, ny, nw, nh]
 
 

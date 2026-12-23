@@ -664,3 +664,49 @@ def test_детекция_лиц_открывает_jpeg_через_draft_и_д�
     assert res_hit["match"]["id"] == "p1"
     assert align_sizes == [(640, 360)]
     assert res_hit["face"]["w"] == 160 and res_hit["face"]["h"] == 180
+
+
+def test_face_boxes_are_plain_python_floats_json_serializable(monkeypatch):
+    """Замок против numpy.float32 в координатах лиц: в NumPy 2 `round(np.float32, 4)` возвращает `np.float32`,
+    из-за чего `/live-detect` падал с 500 `not JSON serializable` при любом найденном лице."""
+    import json
+    from PIL import Image
+
+    # Проверяем реальный разбор выхода YuNet (с float32-тензорами) и `_norm_box`.
+    def fake_run(_np, _m, arr):
+        _, ph, pw = arr.shape
+        outs = []
+        for stride in (8, 16, 32):
+            gh, gw = ph // stride, pw // stride
+            cls = np.zeros((1, gh, gw), dtype=np.float32)
+            if stride == 16:
+                cls[0, 1, 2] = np.float32(0.95)
+            outs.append(cls)
+        for stride in (8, 16, 32):
+            gh, gw = ph // stride, pw // stride
+            obj = np.zeros((1, gh, gw), dtype=np.float32)
+            if stride == 16:
+                obj[0, 1, 2] = np.float32(0.95)
+            outs.append(obj)
+        for stride in (8, 16, 32):
+            gh, gw = ph // stride, pw // stride
+            bbox = np.zeros((4, gh, gw), dtype=np.float32)
+            bbox[0] = np.float32(0.25)
+            bbox[1] = np.float32(0.35)
+            bbox[2] = np.float32(1.1)
+            bbox[3] = np.float32(1.2)
+            outs.append(bbox)
+        for stride in (8, 16, 32):
+            gh, gw = ph // stride, pw // stride
+            outs.append(np.zeros((10, gh, gw), dtype=np.float32))
+        return outs
+
+    monkeypatch.setattr(face, "run_graph", fake_run)
+    img = Image.new("RGB", (640, 360), (80, 90, 100))
+    found = face.detect(np, {}, img, score_thr=0.5, max_w=320)
+    assert len(found) == 1
+    _score, fbox, _pts = found[0]
+    assert all(type(v) is float for v in fbox)
+    norm = face._norm_box(tuple(np.float32(v) for v in fbox), 640, 360)  # noqa: SLF001
+    assert all(type(v) is float for v in norm)
+    assert json.loads(json.dumps({"faceBoxes": [norm]})) == {"faceBoxes": [norm]}

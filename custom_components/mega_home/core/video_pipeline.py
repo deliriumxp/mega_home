@@ -137,8 +137,8 @@ class CameraPipeline:
         if not self.plates.enabled or not boxes:
             return
         norm = [
-            [round(x / motion.WIDTH, 4), round(y / motion.HEIGHT, 4),
-             round((r - x) / motion.WIDTH, 4), round((b - y) / motion.HEIGHT, 4)]
+            [round(float(x) / motion.WIDTH, 4), round(float(y) / motion.HEIGHT, 4),
+             round(float(r - x) / motion.WIDTH, 4), round(float(b - y) / motion.HEIGHT, 4)]
             for x, y, r, b in boxes if r > x and b > y
         ]
         if norm:
@@ -227,8 +227,8 @@ class CameraPipeline:
     def person_boxes(self, boxes: list[tuple[float, float, float, float]]) -> None:
         # Удержание датчика длится десятки секунд. У координат на видео свой срок и удержание пропусков.
         norm = [
-            [round(x / motion.WIDTH, 4), round(y / motion.HEIGHT, 4),
-             round((r - x) / motion.WIDTH, 4), round((b - y) / motion.HEIGHT, 4)]
+            [round(float(x) / motion.WIDTH, 4), round(float(y) / motion.HEIGHT, 4),
+             round(float(r - x) / motion.WIDTH, 4), round(float(b - y) / motion.HEIGHT, 4)]
             for x, y, r, b in boxes if r > x and b > y
         ]
         if self._person_tracker.update(norm, time.monotonic(), self._box_hold_s, self._box_ttl_s):
