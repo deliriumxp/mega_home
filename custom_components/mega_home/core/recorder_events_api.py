@@ -87,10 +87,11 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
             wait = min(max(float(wait_raw or 0.0), 0.0), 3.0)
         except ValueError:
             after, wait = None, 0.0
+        pose_on = request.query.get("pose") in ("1", "true")
         if after is not None and wait > 0.0 and after == pipeline.live_seq:
-            pipeline.touch_live_watch()
+            pipeline.touch_live_watch(pose=pose_on)
             await pipeline.wait_live(after, wait)
-        return web.json_response(pipeline.live_detect(watch=True), headers={"Cache-Control": "no-store"})
+        return web.json_response(pipeline.live_detect(watch=True, pose=pose_on), headers={"Cache-Control": "no-store"})
 
     app.router.add_get("/events", events)
     app.router.add_get("/event-frame", frame)
