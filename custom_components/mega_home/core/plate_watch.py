@@ -36,8 +36,8 @@ class PlateWatch:
         self._live_until = 0.0
         self._motion_at = -1e9
         self._tracker = BoxTracker()
-        # Кандидаты на подтверждение: {номер: (число_попаданий, время_последнего)}.
-        self._pending: dict[str, tuple[int, float]] = {}
+        # Кандидаты на подтверждение: {номер: (число_попаданий, время_последнего, лучший_score)}.
+        self._pending: dict[str, tuple[int, float, float]] = {}
         # Подтверждённые активные номера в кадре: {номер: {id, label, score, box, seen, seen_at}}.
         self.active: dict[str, dict[str, Any]] = {}
 
@@ -151,15 +151,17 @@ class PlateWatch:
                     if began - float(info.get("seen") or 0.0) >= tune.tail_s:
                         self._leave(num)
                         left_any = True
-                for num, (_, seen_at) in list(self._pending.items()):
+                for num, (_, seen_at, _) in list(self._pending.items()):
                     if began - seen_at >= tune.tail_s:
                         self._pending.pop(num, None)
                 if left_any:
                     self._notify_live()
                 if watching and not had_plate and began - self._motion_at >= tune.tail_s:
                     step = tune.idle_step_s
+                elif had_plate or began - start < tune.burst_s:
+                    step = tune.burst_step_s
                 else:
-                    step = tune.burst_step_s if began - start < tune.burst_s else tune.step_s
+                    step = tune.step_s
                 deadline = began + step if watching else min(self.until, began + step)
                 await asyncio.sleep(max(0.0, deadline - loop.time()))
         except Exception as err:  # noqa: BLE001
@@ -182,36 +184,31 @@ class PlateWatch:
             number = str(item.get("number") or "")
             if not number:
                 continue
-            score = float(item.get("score") or 0.0)
-            known_id = str(item.get("id") or "")
-            label = str(item.get("label") or "")
-            shot = item.get("shot") or None
+            score, min_char, det_score = float(item.get("score") or 0.0), float(item.get("minChar") or 0.0), float(item.get("detScore") or 0.0)
+            known_id, label, shot = str(item.get("id") or ""), str(item.get("label") or ""), item.get("shot") or None
 
             if number not in self.active:
-                hits, _ = self._pending.get(number, (0, now))
-                hits += 1
-                self._pending[number] = (hits, now)
-                # Известный номер с высокой уверенностью подтверждаем сразу; остальные — за confirm_hits кадров.
+                match = number if number in self._pending else next(
+                    (k for k in self._pending if len(k) == len(number) and sum(a != b for a, b in zip(k, number)) <= 1),
+                    None,
+                )
+                prev_hits, _, prev_score = self._pending.pop(match, (0, now, 0.0)) if match else (0, now, 0.0)
+                if match and prev_score > score:
+                    number, score = match, prev_score
+                    known = self.pipe.rec.plates.get(number) if getattr(self.pipe, "rec", None) else None
+                    known_id, label = (known["id"], known["label"]) if known else ("", "")
+                hits = prev_hits + 1
+                self._pending[number] = (hits, now, score)
+                # Известный или предельно чёткий кадр подтверждаем сразу; остальные — за confirm_hits кадров.
                 fast_known = bool(known_id) and score >= min(0.95, tune.ocr_threshold + 0.15)
-                if hits < tune.confirm_hits and not fast_known:
+                fast_clear = score >= tune.fast_threshold and min_char >= tune.fast_min_char and det_score >= 0.50
+                if hits < tune.confirm_hits and not (fast_known or fast_clear):
                     continue
                 self._pending.pop(number, None)
-                self.active[number] = {
-                    "id": known_id,
-                    "label": label,
-                    "score": score,
-                    "box": box,
-                    "seen": now,
-                    "seen_at": at,
-                }
+                self.active[number] = {"id": known_id, "label": label, "score": score, "box": box, "seen": now, "seen_at": at}
                 if self.pipe.record is not None:
                     self.pipe.record.events.mark_plate(number, at, label=label or None, picture=shot, score=score)
-                payload: dict[str, Any] = {
-                    "plate": "start",
-                    "number": number,
-                    "text": self._active_text(),
-                    "score": score,
-                }
+                payload: dict[str, Any] = {"plate": "start", "number": number, "text": self._active_text(), "score": score}
                 if known_id:
                     payload["plateId"] = known_id
                 if label:
