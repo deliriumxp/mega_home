@@ -10,8 +10,9 @@ from typing import Any
 _OP_CODES = {
     "conv": 1, "focus": 2, "maxpool": 3, "upsample2": 4,
     "add": 5, "concat": 6, "flatten": 7, "fc": 8, "act": 9,
+    "slice": 10, "avgpool": 11,
 }
-_GRAPH_OPS = ("conv", "focus", "maxpool", "upsample2", "add", "concat", "flatten", "fc")
+_GRAPH_OPS = ("conv", "focus", "maxpool", "upsample2", "add", "concat", "flatten", "fc", "slice", "avgpool")
 _STANDALONE_ACTS = ("relu", "silu", "sigmoid", "prelu", "relu6")
 _ACT_CODES = {"none": 0, "relu": 1, "silu": 2, "sigmoid": 3, "prelu": 4, "relu6": 5}
 
@@ -129,10 +130,12 @@ def _pack_op(np: Any, cop: MegaOp, op_name: str, item: dict[str, Any], keep_refs
         cop.act_w, cop.prelu_size = _bind_vec(np, item["act_w"], keep_refs)
     if op_name == "conv":
         _pack_conv(np, cop, item, keep_refs)
-    elif op_name == "maxpool":
+    elif op_name == "maxpool" or op_name == "avgpool":
         cop.kh = cop.kw = int(item.get("k", 2))
         cop.stride = int(item["s"])
         cop.pt, cop.pl, cop.pb, cop.pr = [int(v) for v in (item.get("p") or (0, 0, 0, 0))]
+    elif op_name == "slice":
+        cop.kh, cop.kw = int(item["c0"]), int(item["c1"])
     elif op_name == "fc":
         w = np.ascontiguousarray(item["wt"].T, dtype=np.float32)
         keep_refs.append(w)
@@ -169,7 +172,7 @@ def build_plan(np: Any, graph: dict[str, Any]) -> dict[str, Any] | None:
         op_name, in_tids, out_tid = item["op"], item["in"], item["out"]
         if op_name in ("flatten", "fc"):
             is_1d[out_tid] = True
-        elif op_name in ("conv", "focus", "maxpool", "upsample2", "concat"):
+        elif op_name in ("conv", "focus", "maxpool", "avgpool", "upsample2", "concat", "slice"):
             is_1d[out_tid] = False
         else:
             is_1d[out_tid] = is_1d[in_tids[0]]

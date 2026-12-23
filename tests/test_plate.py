@@ -28,20 +28,27 @@ def test_prepare_known_indexes_by_canonical_plate():
 
 
 def test_tune_of_clamps_bounds():
-    t = plate.tune_of({"threshold": 0.01, "ocrThreshold": 2.0, "confirmHits": 99, "minPlateW": 4})
+    t = plate.tune_of({"threshold": 0.01, "ocrThreshold": 2.0, "confirmHits": 99, "minPlateW": 4, "detWidth": 64, "detHeight": 9999})
     assert t.threshold == 0.15
     assert t.ocr_threshold == 0.98
     assert t.confirm_hits == 5
     assert t.min_plate_w == 16
+    assert t.det_width == 256
+    assert t.det_height == 768
 
 
 def test_plate_det_model_loads_native_and_runs():
     assert plate.DET_MODEL.is_file()
     graph = nn.load_graph(np, plate.DET_MODEL)
-    assert "priors" in graph
+    assert graph.get("strides") == (8, 16, 32)
     assert "_native" in graph
-    outs = nn.run_graph(np, graph, np.zeros((3, 300, 300), dtype=np.float32))
-    assert len(outs) == 6
+    x = np.zeros((3, 384, 640), dtype=np.float32)
+    outs = nn.run_graph(np, graph, x)
+    assert [o.shape for o in outs] == [(65, 48, 80), (65, 24, 40), (65, 12, 20)]
+    np_graph = {k: v for k, v in graph.items() if k != "_native"}
+    outs_np = nn.run_graph(np, np_graph, x)
+    for a, b in zip(outs, outs_np):
+        assert float(np.abs(a - b).max()) < 1e-3
 
 
 def test_plate_watch_confirm_and_leave():

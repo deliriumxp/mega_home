@@ -1,9 +1,9 @@
 """Распознавание автомобильных номерных знаков РФ (ГОСТ Р 50577 тип 1) на контроллере.
 
 Связка:
-  * `plate_det.npz` — Intel OpenVINO `vehicle-license-plate-detection-barrier-0106` (MobileNetV2-SSD,
-    Apache-2.0, 300×300, ~653 КБ в int8): локализация табличек номеров;
-  * `plate_ocr.npz` — сверхлёгкая CNN под ГОСТ Р 50577 тип 1 (1×32×128 grayscale, ~320 КБ в int8):
+  * `plate_det.npz` — `YOLOv9-t` (`open-image-models`, ~1.75 МБ в int8): локализация табличек номеров
+    на прямоугольном входе 16:9 (по умолчанию `640×384`) без искажения пропорций;
+  * `plate_ocr.npz` — сверхлёгкая CNN под ГОСТ Р 50577 тип 1 (1×32×128 grayscale, ~300 КБ в int8):
     9 слотов `[буква][3 цифры][2 буквы][2–3 цифры региона]`.
 
 Исполнитель — `core/nn.py` (нативный SIMD `_megann` с откатом на numpy) + Pillow, без `homeassistant.*`.
@@ -30,13 +30,17 @@ _CYR_LETTERS = "АВЕКМНОРСТУХ"
 _DIGITS = "0123456789"
 _SLOTS = (_CYR_LETTERS, _DIGITS, _DIGITS, _DIGITS, _CYR_LETTERS, _CYR_LETTERS, _DIGITS, _DIGITS, _DIGITS + "_")
 _SLOT_SIZES = tuple(len(s) for s in _SLOTS)
-_DET_SIZE = 300
+_DET_WIDTH = 640
+_DET_HEIGHT = 384
+_DFL_BINS = 16
 _OCR_W, _OCR_H = 128, 32
 
 _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
-    "threshold": ("threshold", 0.45, 0.15, 0.95, False),
+    "threshold": ("threshold", 0.40, 0.15, 0.95, False),
     "ocr_threshold": ("ocrThreshold", 0.55, 0.2, 0.98, False),
     "min_char_score": ("minCharScore", 0.35, 0.1, 0.95, False),
+    "det_width": ("detWidth", _DET_WIDTH, 256, 1280, True),
+    "det_height": ("detHeight", _DET_HEIGHT, 160, 768, True),
     "min_plate_w": ("minPlateW", 36, 16, 300, True),
     "min_box_w": ("minBoxW", 16, 8, 200, True),
     "max_plates": ("maxPlates", 4, 1, 12, True),
@@ -115,58 +119,66 @@ def _masked(box: tuple[float, float, float, float], w: int, h: int, mask: Any) -
     return any(isinstance(poly, list) and _point_in_poly(cx, cy, poly) for poly in mask)
 
 
+def _align32(val: int, lo: int) -> int:
+    return max(lo, ((int(val) + 16) // 32) * 32)
+
+
 def detect_plates(
     np: Any,
     det_model: dict[str, Any],
     img_rgb: Any,
-    score_thr: float = 0.45,
+    score_thr: float = 0.40,
     mask: Any = None,
+    det_w: int = _DET_WIDTH,
+    det_h: int = _DET_HEIGHT,
 ) -> list[tuple[float, tuple[float, float, float, float]]]:
-    """Найти таблички номеров через MobileNetV2-SSD; возвращает `[(score, (x0, y0, x1, y1))]` в пикселях."""
+    """Найти таблички номеров через `YOLOv9-t` на 16:9 letterbox; возвращает `[(score, (x0, y0, x1, y1))]` в пикселях."""
     from PIL import Image  # noqa: PLC0415
 
     orig_w, orig_h = img_rgb.size
-    small = img_rgb.resize((_DET_SIZE, _DET_SIZE), getattr(Image, "Resampling", Image).BILINEAR)
-    arr = np.ascontiguousarray(np.asarray(small, dtype=np.float32)[:, :, ::-1].transpose(2, 0, 1) - np.float32(127.5))
-    outs = run_graph(np, det_model, arr)
-    priors = det_model["priors"]
-    half = len(outs) // 2
-    locs = np.concatenate([o.transpose(1, 2, 0).reshape(-1, 4) for o in outs[:half]], axis=0)
-    confs = np.concatenate([o.transpose(1, 2, 0).reshape(-1, 3) for o in outs[half:]], axis=0)
-    confs = confs - confs.max(axis=1, keepdims=True)
-    np.exp(confs, out=confs)
-    confs /= confs.sum(axis=1, keepdims=True)
-    # Класс 2 у barrier-0106 — табличка номерного знака.
-    plate_scores = confs[:, 2]
-    idxs = np.where(plate_scores >= score_thr)[0]
-    if idxs.size == 0:
-        return []
-    pr = priors[0, 0].reshape(-1, 4)[idxs]
-    var = priors[0, 1].reshape(-1, 4)[idxs]
-    loc = locs[idxs]
-    pw = pr[:, 2] - pr[:, 0]
-    ph = pr[:, 3] - pr[:, 1]
-    pcx = pr[:, 0] + 0.5 * pw
-    pcy = pr[:, 1] + 0.5 * ph
-    cx = loc[:, 0] * var[:, 0] * pw + pcx
-    cy = loc[:, 1] * var[:, 1] * ph + pcy
-    bw = np.exp(np.clip(loc[:, 2] * var[:, 2], -10.0, 10.0)) * pw
-    bh = np.exp(np.clip(loc[:, 3] * var[:, 3], -10.0, 10.0)) * ph
+    mw, mh = _align32(det_w, 256), _align32(det_h, 160)
+    scale = min(mw / max(orig_w, 1), mh / max(orig_h, 1))
+    nw, nh = max(1, min(mw, round(orig_w * scale))), max(1, min(mh, round(orig_h * scale)))
+    dw, dh = (mw - nw) // 2, (mh - nh) // 2
+    resized = img_rgb.resize((nw, nh), getattr(Image, "Resampling", Image).BILINEAR)
+    arr = np.full((3, mh, mw), np.float32(114.0 / 255.0), dtype=np.float32)
+    arr[:, dh : dh + nh, dw : dw + nw] = np.asarray(resized, dtype=np.float32).transpose(2, 0, 1) * np.float32(1.0 / 255.0)
+    outs = run_graph(np, det_model, np.ascontiguousarray(arr))
+    strides = det_model.get("strides") or (8, 16, 32)
+    thr = min(max(float(score_thr), 1e-4), 1.0 - 1e-4)
+    logit_thr = math.log(thr / (1.0 - thr))
+    bins = np.arange(_DFL_BINS, dtype=np.float32)
     found: list[tuple[float, tuple[float, float, float, float]]] = []
-    for k in range(idxs.size):
-        x0 = max(0.0, min(float(cx[k] - bw[k] * 0.5) * orig_w, float(orig_w)))
-        y0 = max(0.0, min(float(cy[k] - bh[k] * 0.5) * orig_h, float(orig_h)))
-        x1 = max(0.0, min(float(cx[k] + bw[k] * 0.5) * orig_w, float(orig_w)))
-        y1 = max(0.0, min(float(cy[k] + bh[k] * 0.5) * orig_h, float(orig_h)))
-        if x1 - x0 < 4.0 or y1 - y0 < 2.0:
+    for stride, out in zip(strides, outs):
+        cls_logits = out[64]
+        ys, xs = np.where(cls_logits >= logit_thr)
+        if ys.size == 0:
             continue
-        box = (x0, y0, x1, y1)
-        if not _masked(box, orig_w, orig_h, mask):
-            found.append((float(plate_scores[idxs[k]]), box))
+        scores = 1.0 / (1.0 + np.exp(-np.clip(cls_logits[ys, xs], -50.0, 50.0)))
+        dfl = out[:64, ys, xs].reshape(4, _DFL_BINS, -1)
+        dfl = dfl - dfl.max(axis=1, keepdims=True)
+        np.exp(dfl, out=dfl)
+        dfl /= dfl.sum(axis=1, keepdims=True)
+        dist = (dfl * bins[None, :, None]).sum(axis=1)
+        st = float(stride)
+        x0s = ((xs + 0.5 - dist[0]) * st - dw) / scale
+        y0s = ((ys + 0.5 - dist[1]) * st - dh) / scale
+        x1s = ((xs + 0.5 + dist[2]) * st - dw) / scale
+        y1s = ((ys + 0.5 + dist[3]) * st - dh) / scale
+        for k in range(ys.size):
+            x0 = max(0.0, min(float(x0s[k]), float(orig_w)))
+            y0 = max(0.0, min(float(y0s[k]), float(orig_h)))
+            x1 = max(0.0, min(float(x1s[k]), float(orig_w)))
+            y1 = max(0.0, min(float(y1s[k]), float(orig_h)))
+            if x1 - x0 < 4.0 or y1 - y0 < 2.0:
+                continue
+            box = (x0, y0, x1, y1)
+            if not _masked(box, orig_w, orig_h, mask):
+                found.append((float(scores[k]), box))
     found.sort(key=lambda item: -item[0])
     kept: list[tuple[float, tuple[float, float, float, float]]] = []
     for item in found:
-        if all(_iou(item[1], other[1]) < 0.4 for other in kept):
+        if all(_iou(item[1], other[1]) < 0.45 for other in kept):
             kept.append(item)
     return kept
 
@@ -286,7 +298,7 @@ def recognize_jpeg(
 
     det_model = load_graph(np, DET_MODEL)
     t_det = time.perf_counter()
-    found = detect_plates(np, det_model, img, score_thr=cfg.threshold, mask=mask)
+    found = detect_plates(np, det_model, img, score_thr=cfg.threshold, mask=mask, det_w=cfg.det_width, det_h=cfg.det_height)
     det_ms = (time.perf_counter() - t_det) * 1000.0
 
     plates_out: list[dict[str, Any]] = []

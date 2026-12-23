@@ -64,6 +64,8 @@ enum {
     OP_FLATTEN = 7,
     OP_FC = 8,
     OP_ACT = 9,
+    OP_SLICE = 10,
+    OP_AVGPOOL = 11,
 };
 
 enum {
@@ -1055,6 +1057,48 @@ static void op_maxpool(const float * restrict inp, float * restrict out, float *
 }
 
 __attribute__((noinline))
+static void op_avgpool(const float * restrict inp, float * restrict out, int32_t C, int32_t H, int32_t W, int32_t k, int32_t s, int32_t pt, int32_t pl, int32_t pb, int32_t pr) {
+    if (pt == 0 && pl == 0 && pb == 0 && pr == 0 && k == 2 && s == 1) {
+        int32_t oh = H - 1, ow = W - 1, HW = H * W, OHW = oh * ow;
+        for (int32_t c = 0; c < C; c++) {
+            const float *ic = inp + (size_t)c * HW;
+            float *oc = out + (size_t)c * OHW;
+            for (int32_t oy = 0; oy < oh; oy++) {
+                const float *r0 = ic + (size_t)oy * W, *r1 = r0 + W;
+                float *dst = oc + (size_t)oy * ow;
+                for (int32_t ox = 0; ox < ow; ox++) {
+                    dst[ox] = 0.25f * (r0[ox] + r0[ox + 1] + r1[ox] + r1[ox + 1]);
+                }
+            }
+        }
+        return;
+    }
+    int32_t sh = H + pt + pb, sw = W + pl + pr;
+    int32_t oh = (sh - k) / s + 1, ow = (sw - k) / s + 1, HW = H * W, OHW = oh * ow;
+    float inv = 1.0f / (float)(k * k);
+    for (int32_t c = 0; c < C; c++) {
+        const float *ic = inp + (size_t)c * HW;
+        float *oc = out + (size_t)c * OHW;
+        for (int32_t oy = 0; oy < oh; oy++) {
+            float *dst = oc + (size_t)oy * ow;
+            for (int32_t ox = 0; ox < ow; ox++) {
+                float sum = 0.0f;
+                for (int32_t dy = 0; dy < k; dy++) {
+                    int32_t iy = oy * s - pt + dy;
+                    if (iy < 0 || iy >= H) continue;
+                    const float *row = ic + (size_t)iy * W;
+                    for (int32_t dx = 0; dx < k; dx++) {
+                        int32_t ix = ox * s - pl + dx;
+                        if (ix >= 0 && ix < W) sum += row[ix];
+                    }
+                }
+                dst[ox] = sum * inv;
+            }
+        }
+    }
+}
+
+__attribute__((noinline))
 static void op_upsample2(const float * restrict inp, float * restrict out, int32_t C, int32_t H, int32_t W) {
     int32_t ow = W * 2;
     for (int32_t c = 0; c < C; c++) {
@@ -1244,6 +1288,18 @@ int64_t megann_run_graph(
             out.c = op->cout;
             out.h = 1;
             out.w = 1;
+        } else if (op->op == OP_SLICE) {
+            if (op->kh < 0 || op->kw <= op->kh || op->kw > in0.c) return -3;
+            out.c = op->kw - op->kh;
+            out.h = in0.h;
+            out.w = in0.w;
+        } else if (op->op == OP_AVGPOOL) {
+            int32_t sh = in0.h + op->pt + op->pb, sw = in0.w + op->pl + op->pr;
+            if (op->kh <= 0 || op->stride <= 0 || op->pt < 0 || op->pl < 0 || op->pb < 0 || op->pr < 0) return -3;
+            if (sh < op->kh || sw < op->kh) return -3;
+            out.c = in0.c;
+            out.h = (sh - op->kh) / op->stride + 1;
+            out.w = (sw - op->kw) / op->stride + 1;
         } else if (op->op != OP_ACT) {
             return -3;
         }
@@ -1347,6 +1403,11 @@ int64_t megann_run_graph(
             int64_t K = (int64_t)in0.c * in0.h * in0.w;
             do_sgemm(sgemm_mode, sgemm_ptr, op->cout, 1, K, op->w, K, inp, 1, out, 1);
             if (op->has_bias) for (int32_t c = 0; c < op->cout; c++) out[c] += op->b[c];
+        } else if (op->op == OP_SLICE) {
+            size_t plane = (size_t)in0.h * in0.w;
+            memcpy(out, inp + (size_t)op->kh * plane, (size_t)(op->kw - op->kh) * plane * sizeof(float));
+        } else if (op->op == OP_AVGPOOL) {
+            op_avgpool(inp, out, in0.c, in0.h, in0.w, op->kh, op->stride, op->pt, op->pl, op->pb, op->pr);
         } else if (op->op == OP_ACT) {
             apply_bias_act_range(inp, out, NULL, op->act_w, in0.c, in0.h * in0.w, op->act, op->prelu_size, cpu_flags);
         }

@@ -303,6 +303,17 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
                 for dy in range(1, k):
                     np.maximum(y, rows[:, dy : dy + oh * s : s, :], out=y)
                 del rows
+        elif op == "slice":
+            y = np.ascontiguousarray(inp[item["c0"] : item["c1"]])
+        elif op == "avgpool":
+            k, s = item.get("k", 2), item["s"]
+            pt, pl, pb, pr = item.get("p") or (0, 0, 0, 0)
+            if not (pt or pl or pb or pr) and k == 2 and s == 1:
+                y = (inp[:, :-1, :-1] + inp[:, :-1, 1:] + inp[:, 1:, :-1] + inp[:, 1:, 1:]) * np.float32(0.25)
+            else:
+                src = np.pad(inp, ((0, 0), (pt, pb), (pl, pr))) if (pt or pb or pl or pr) else inp
+                oh, ow = (src.shape[1] - k) // s + 1, (src.shape[2] - k) // s + 1
+                y = sum(src[:, dy : dy + oh * s : s, dx : dx + ow * s : s] for dy in range(k) for dx in range(k)) * np.float32(1.0 / (k * k))
         elif op == "upsample2":
             y = np.repeat(np.repeat(inp, 2, axis=1), 2, axis=2)
         elif op == "add":

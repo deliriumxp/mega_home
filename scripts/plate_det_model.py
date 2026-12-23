@@ -1,177 +1,288 @@
-"""Конвертер OpenVINO IR `vehicle-license-plate-detection-barrier-0106` (Apache-2.0) → `.npz`.
+"""Конвертер ONNX `YOLOv9-t` (детектор автомобильных номеров) → `.npz` для `_megann`.
 
-Модель: Intel Open Model Zoo `vehicle-license-plate-detection-barrier-0106` (MobileNetV2-SSD, 300×300,
-Apache-2.0, 3 рабочие головы 19×19 / 10×10 / 5×5 = 1097 якорей, ~511 КБ в int8 + fp16-шкалы).
+Модель: `open-image-models` `yolo-v9-t-640-license-plates-end2end` (1.9M параметров, ~1.8 МБ в int8 + fp16-шкалы).
+Хвост `Reshape/DFL/NMS` отбрасывается; экспортируются 3 сырые головы обнаружения (шаги 8, 16, 32, по 65 каналов:
+4×16 DFL-координат + 1 логит номера), благодаря чему один файл работает на любом прямоугольном входе кратном 32
+(например, 640×384 или 512×288 под 16:9 без искажения пропорций).
 
-    python3 scripts/plate_det_model.py barrier0106.xml barrier0106.bin custom_components/mega_home/core/plate_det.npz
+    python3 scripts/plate_det_model.py yolov9t_640.onnx custom_components/mega_home/core/plate_det.npz
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import xml.etree.ElementTree as ET
+import struct
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
-# Первые 3 головы SSD (19×19×2 + 10×10×3 + 5×5×3 = 1097 якорей) покрывают таблички от 3 % до 60 % кадра.
-_KEEP_HEADS = 3
-_KEEP_ANCHORS = 19 * 19 * 2 + 10 * 10 * 3 + 5 * 5 * 3
+HEAD_STRIDES = (8, 16, 32)
 
 
-def export(xml_path: Path, bin_path: Path, out_npz: Path) -> None:
-    root = ET.parse(xml_path).getroot()
-    bin_data = bin_path.read_bytes()
-    layers = {layer.attrib["id"]: layer for layer in root.find("layers")}
-    in_edges: dict[str, list[tuple[int, str, int]]] = {}
-    for edge in root.find("edges"):
-        in_edges.setdefault(edge.attrib["to-layer"], []).append(
-            (int(edge.attrib["to-port"]), edge.attrib["from-layer"], int(edge.attrib["from-port"]))
-        )
+def _rv(buf: bytes, pos: int) -> tuple[int, int]:
+    val = shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
 
-    def read_const(lid: str) -> np.ndarray:
-        layer = layers[lid]
-        if layer.attrib["type"] == "Convert":
-            return read_const(in_edges[lid][0][1])
-        data = layer.find("data").attrib
-        off, sz = int(data["offset"]), int(data["size"])
-        shape = [int(x) for x in data["shape"].split(",")] if data.get("shape") else []
-        dt = {"f16": np.float16, "f32": np.float32, "i64": np.int64, "i32": np.int32}[data["element_type"]]
-        return np.frombuffer(bin_data, dtype=dt, count=sz // np.dtype(dt).itemsize, offset=off).reshape(shape).astype(np.float32)
 
-    def out_shape(lid: str) -> list[int]:
-        return [int(d.text) for d in layers[lid].find("output").find("port").findall("dim")]
+def _fields(buf: bytes, start: int, end: int):
+    pos = start
+    while pos < end:
+        tag, pos = _rv(buf, pos)
+        field, wt = tag >> 3, tag & 7
+        if wt == 0:
+            val, pos = _rv(buf, pos)
+            yield field, wt, val
+        elif wt == 1:
+            yield field, wt, (pos, pos + 8)
+            pos += 8
+        elif wt == 2:
+            ln, pos = _rv(buf, pos)
+            yield field, wt, (pos, pos + ln)
+            pos += ln
+        elif wt == 5:
+            yield field, wt, (pos, pos + 4)
+            pos += 4
+        else:
+            raise ValueError(f"неподдерживаемый тип поля protobuf: {wt}")
 
-    def in_shape(lid: str, port: int = 0) -> list[int]:
-        return [int(d.text) for d in layers[lid].find("input").findall("port")[port].findall("dim")]
 
-    def trace_head_conv(lid: str) -> str:
-        cur = lid
-        while layers[cur].attrib["type"] in ("Reshape", "Transpose"):
-            cur = in_edges[cur][0][1]
-        return cur
+def _s64(v: int) -> int:
+    return v - (1 << 64) if v >= (1 << 63) else v
 
-    sub_lid = next(lid for lid, l in layers.items() if l.attrib["type"] == "Subtract")
-    det_lid = next(lid for lid, l in layers.items() if l.attrib["type"] == "DetectionOutput")
-    loc_concat = next(lid for lid, l in layers.items() if l.attrib["type"] == "Concat" and "mbox_loc" in l.attrib["name"])
-    conf_concat = next(lid for lid, l in layers.items() if l.attrib["type"] == "Concat" and "mbox_conf" in l.attrib["name"])
 
-    loc_heads = [trace_head_conv(fl) for _, fl, _ in sorted(in_edges[loc_concat])][:_KEEP_HEADS]
-    conf_heads = [trace_head_conv(fl) for _, fl, _ in sorted(in_edges[conf_concat])][:_KEEP_HEADS]
+def _parse_tensor(buf: bytes, start: int, end: int) -> tuple[str, np.ndarray]:
+    name = ""
+    dims: list[int] = []
+    dtype = 0
+    raw = b""
+    i64s: list[int] = []
+    f32s: list[float] = []
+    for f, wt, v in _fields(buf, start, end):
+        if f == 1:
+            dims.append(v)
+        elif f == 2:
+            dtype = v
+        elif f == 8:
+            name = buf[v[0] : v[1]].decode("utf-8")
+        elif f == 9:
+            raw = buf[v[0] : v[1]]
+        elif f == 7:
+            if wt == 2:
+                p = v[0]
+                while p < v[1]:
+                    x, p = _rv(buf, p)
+                    i64s.append(_s64(x))
+            else:
+                i64s.append(_s64(v))
+        elif f == 4:
+            if wt == 2:
+                f32s.extend(struct.unpack(f"<{(v[1] - v[0]) // 4}f", buf[v[0] : v[1]]))
+            else:
+                f32s.append(struct.unpack_from("<f", buf, v[0])[0])
+    if raw:
+        np_dt = {1: np.float32, 7: np.int64, 10: np.float16, 6: np.int32}.get(dtype)
+        if np_dt is None:
+            return name, np.empty(0, dtype=np.float32)
+        arr = np.frombuffer(raw, dtype=np_dt).copy()
+    elif f32s:
+        arr = np.array(f32s, dtype=np.float32)
+    elif i64s:
+        arr = np.array(i64s, dtype=np.int64)
+    else:
+        arr = np.empty(0, dtype=np.float32)
+    return name, (arr.reshape(dims) if dims else arr)
 
-    needed: set[str] = set()
-    stack = list(loc_heads) + list(conf_heads)
-    while stack:
-        lid = stack.pop()
-        if lid in needed or lid == sub_lid:
+
+def _parse_attr(buf: bytes, start: int, end: int) -> tuple[str, Any]:
+    name = ""
+    atype = 0
+    i_val: int | None = None
+    ints: list[int] = []
+    for f, wt, v in _fields(buf, start, end):
+        if f == 1:
+            name = buf[v[0] : v[1]].decode("utf-8")
+        elif f == 20:
+            atype = v
+        elif f == 3:
+            i_val = _s64(v)
+        elif f == 8:
+            if wt == 2:
+                p = v[0]
+                while p < v[1]:
+                    x, p = _rv(buf, p)
+                    ints.append(_s64(x))
+            else:
+                ints.append(_s64(v))
+    if atype == 2:
+        return name, i_val
+    if atype == 7:
+        return name, ints
+    return name, None
+
+
+def _read_onnx(path: Path) -> tuple[str, list[dict[str, Any]], dict[str, np.ndarray]]:
+    buf = path.read_bytes()
+    nodes: list[dict[str, Any]] = []
+    inits: dict[str, np.ndarray] = {}
+    in_name = ""
+    for f, wt, val in _fields(buf, 0, len(buf)):
+        if f != 7 or wt != 2:
             continue
-        needed.add(lid)
-        for _, fl, _ in in_edges.get(lid, []):
-            if layers[fl].attrib["type"] not in ("Const", "Convert"):
-                stack.append(fl)
+        for gf, gwt, gval in _fields(buf, val[0], val[1]):
+            if gf == 1 and gwt == 2:
+                ins: list[str] = []
+                outs: list[str] = []
+                op = ""
+                attrs: dict[str, Any] = {}
+                for nf, nwt, nval in _fields(buf, gval[0], gval[1]):
+                    if nf == 1:
+                        ins.append(buf[nval[0] : nval[1]].decode("utf-8"))
+                    elif nf == 2:
+                        outs.append(buf[nval[0] : nval[1]].decode("utf-8"))
+                    elif nf == 4:
+                        op = buf[nval[0] : nval[1]].decode("utf-8")
+                    elif nf == 5:
+                        an, av = _parse_attr(buf, nval[0], nval[1])
+                        attrs[an] = av
+                nodes.append({"op": op, "in": ins, "out": outs, "attrs": attrs})
+            elif gf == 5 and gwt == 2:
+                tname, arr = _parse_tensor(buf, gval[0], gval[1])
+                if tname:
+                    inits[tname] = arr
+            elif gf == 11 and gwt == 2 and not in_name:
+                for vf, _, vval in _fields(buf, gval[0], gval[1]):
+                    if vf == 1:
+                        in_name = buf[vval[0] : vval[1]].decode("utf-8")
+                        break
+    return in_name, nodes, inits
 
-    order: list[str] = []
-    visited = {sub_lid}
 
-    def dfs(lid: str) -> None:
-        if lid in visited:
-            return
-        for _, fl, _ in in_edges.get(lid, []):
-            if fl in needed:
-                dfs(fl)
-        visited.add(lid)
-        order.append(lid)
+def export(onnx_path: Path, out_npz: Path, quant_int8: bool = True) -> None:
+    in_name, nodes, inits = _read_onnx(onnx_path)
+    cut = next((idx for idx, n in enumerate(nodes) if n["op"] == "Reshape"), len(nodes))
+    # 3 сырые головы обнаружения — входы первых 3 Reshape после последнего блока головы.
+    head_outputs = [n["in"][0] for n in nodes[cut : cut + len(HEAD_STRIDES)] if n["op"] == "Reshape"]
+    if len(head_outputs) != len(HEAD_STRIDES):
+        raise SystemExit(f"ожидалось {len(HEAD_STRIDES)} голов, найдено {len(head_outputs)}")
 
-    for h in loc_heads + conf_heads:
-        dfs(h)
-
-    bias_for: dict[str, str] = {}
-    for lid in order:
-        if layers[lid].attrib["type"] == "Add":
-            ins = sorted(in_edges[lid])
-            if len(ins) == 2 and layers[ins[1][1]].attrib["type"] in ("Const", "Convert"):
-                bias_for[ins[0][1]] = lid
-
-    ops_meta: list[dict] = []
+    ops_meta: list[dict[str, Any]] = []
     arrays: dict[str, np.ndarray] = {}
-    tid_map: dict[str, int] = {sub_lid: 0}
-    next_tid = 1
+    tensor_id = {in_name: 0}
+    next_id = 1
 
-    def tid(lid: str) -> int:
-        nonlocal next_tid
-        if lid not in tid_map:
-            tid_map[lid] = next_tid
-            next_tid += 1
-        return tid_map[lid]
+    def tid(name: str) -> int:
+        nonlocal next_id
+        if name not in tensor_id:
+            tensor_id[name] = next_id
+            next_id += 1
+        return tensor_id[name]
 
     def store_w(key: str, w: np.ndarray) -> None:
-        if w.size >= 64:
-            flat = w.reshape(w.shape[0], -1)
+        wf = w.astype(np.float32)
+        if quant_int8 and wf.size >= 64:
+            flat = wf.reshape(wf.shape[0], -1)
             mx = np.maximum(np.abs(flat).max(axis=1), 1e-6)
             scale = np.maximum(mx / 127.0, 1e-5).astype(np.float16)
-            arrays[key] = np.clip(np.round(flat / scale.astype(np.float32)[:, None]), -127, 127).astype(np.int8).reshape(w.shape)
+            q = np.clip(np.round(flat / scale.astype(np.float32)[:, None]), -127, 127).astype(np.int8).reshape(wf.shape)
+            arrays[key] = q
             arrays[f"{key}_s"] = scale
         else:
-            arrays[key] = w.astype(np.float16)
+            arrays[key] = wf.astype(np.float16)
 
-    for lid in order:
-        layer = layers[lid]
-        op_type = layer.attrib["type"]
-        if lid in bias_for.values():
+    i = 0
+    while i < cut:
+        node = nodes[i]
+        op = node["op"]
+        attrs = node["attrs"]
+        if op == "Constant":
+            i += 1
             continue
         idx = len(ops_meta)
-        if op_type in ("Convolution", "GroupConvolution"):
-            ins = sorted(in_edges[lid])
-            src_lid = ins[0][1]
-            w = read_const(ins[1][1])
-            data = layer.find("data").attrib
-            stride = int(data["strides"].split(",")[0])
-            if op_type == "GroupConvolution":
-                g, cout_g, cin_g, kh, kw = w.shape
-                w = w.reshape(g * cout_g, cin_g, kh, kw)
-            else:
-                g = 1
-                _, _, kh, kw = w.shape
-            ih, iw = in_shape(lid, 0)[2], in_shape(lid, 0)[3]
-            oh, ow = out_shape(lid)[2], out_shape(lid)[3]
-            if data.get("auto_pad") == "same_upper":
-                ph = max((oh - 1) * stride + kh - ih, 0)
-                pw = max((ow - 1) * stride + kw - iw, 0)
-                pt, pb, pl, pr = ph // 2, ph - ph // 2, pw // 2, pw - pw // 2
-            else:
-                pbeg = [int(x) for x in data.get("pads_begin", "0,0").split(",")]
-                pend = [int(x) for x in data.get("pads_end", "0,0").split(",")]
-                pt, pl, pb, pr = pbeg[0], pbeg[1], pend[0], pend[1]
+        if op == "Conv":
+            w = inits[node["in"][1]]
+            b = inits[node["in"][2]] if len(node["in"]) > 2 else None
             store_w(f"w{idx}", np.ascontiguousarray(w.transpose(0, 2, 3, 1)))
-            out_lid = lid
-            if lid in bias_for:
-                blid = bias_for[lid]
-                arrays[f"b{idx}"] = read_const(sorted(in_edges[blid])[1][1]).reshape(-1).astype(np.float16)
-                out_lid = blid
-            ops_meta.append({"op": "conv", "in": [tid(src_lid)], "out": tid(out_lid), "s": stride, "p": [pt, pl, pb, pr], "g": g})
-        elif op_type == "Clamp":
-            ops_meta.append({"op": "relu6", "in": [tid(in_edges[lid][0][1])], "out": tid(lid)})
-        elif op_type == "ReLU":
-            ops_meta.append({"op": "relu", "in": [tid(in_edges[lid][0][1])], "out": tid(lid)})
-        elif op_type == "Add":
-            ins = sorted(in_edges[lid])
-            ops_meta.append({"op": "add", "in": [tid(ins[0][1]), tid(ins[1][1])], "out": tid(lid)})
+            if b is not None:
+                arrays[f"b{idx}"] = b.astype(np.float16)
+            ops_meta.append({
+                "op": "conv",
+                "in": [tid(node["in"][0])],
+                "out": tid(node["out"][0]),
+                "s": int((attrs.get("strides") or [1, 1])[0]),
+                "p": [int(v) for v in (attrs.get("pads") or [0, 0, 0, 0])],
+                "g": int(attrs.get("group") or 1),
+            })
+        elif op == "Sigmoid":
+            if (
+                i + 1 < cut
+                and nodes[i + 1]["op"] == "Mul"
+                and node["out"][0] in nodes[i + 1]["in"]
+                and node["in"][0] in nodes[i + 1]["in"]
+            ):
+                out_name = nodes[i + 1]["out"][0]
+                ops_meta.append({"op": "silu", "in": [tid(node["in"][0])], "out": tid(out_name)})
+                i += 2
+                continue
+            ops_meta.append({"op": "sigmoid", "in": [tid(node["in"][0])], "out": tid(node["out"][0])})
+        elif op == "Add":
+            ops_meta.append({"op": "add", "in": [tid(node["in"][0]), tid(node["in"][1])], "out": tid(node["out"][0])})
+        elif op == "Concat":
+            ops_meta.append({"op": "concat", "in": [tid(inp) for inp in node["in"]], "out": tid(node["out"][0])})
+        elif op == "Resize":
+            ops_meta.append({"op": "upsample2", "in": [tid(node["in"][0])], "out": tid(node["out"][0])})
+        elif op == "MaxPool":
+            ops_meta.append({
+                "op": "maxpool",
+                "in": [tid(node["in"][0])],
+                "out": tid(node["out"][0]),
+                "k": int((attrs.get("kernel_shape") or [2, 2])[0]),
+                "s": int((attrs.get("strides") or [1, 1])[0]),
+                "p": [int(v) for v in (attrs.get("pads") or [0, 0, 0, 0])],
+            })
+        elif op == "AveragePool":
+            ops_meta.append({
+                "op": "avgpool",
+                "in": [tid(node["in"][0])],
+                "out": tid(node["out"][0]),
+                "k": int((attrs.get("kernel_shape") or [2, 2])[0]),
+                "s": int((attrs.get("strides") or [1, 1])[0]),
+                "p": [int(v) for v in (attrs.get("pads") or [0, 0, 0, 0])],
+            })
+        elif op == "Slice":
+            starts = inits[node["in"][1]].reshape(-1)
+            ends = inits[node["in"][2]].reshape(-1)
+            axes = inits[node["in"][3]].reshape(-1) if len(node["in"]) > 3 else np.array([1])
+            if len(axes) != 1 or int(axes[0]) != 1:
+                raise SystemExit(f"поддерживается только срез по каналам (axis=1), получено {axes.tolist()}")
+            ops_meta.append({
+                "op": "slice",
+                "in": [tid(node["in"][0])],
+                "out": tid(node["out"][0]),
+                "c0": int(starts[0]),
+                "c1": int(ends[0]),
+            })
         else:
-            raise SystemExit(f"неподдерживаемый слой OpenVINO IR: {op_type}")
+            raise SystemExit(f"неподдерживаемая операция ONNX: {op}")
+        i += 1
 
-    priors = read_const(sorted(in_edges[det_lid])[2][1])[:, :, : _KEEP_ANCHORS * 4].astype(np.float16)
-    arrays["priors"] = priors
-    out_ids = [tid(h) for h in loc_heads + conf_heads]
-    meta = json.dumps({"ops": ops_meta, "outputs": out_ids}).encode("utf-8")
+    out_ids = [tid(name) for name in head_outputs]
+    meta = json.dumps({"ops": ops_meta, "outputs": out_ids, "strides": list(HEAD_STRIDES)}).encode("utf-8")
     np.savez_compressed(out_npz, meta=np.frombuffer(meta, np.uint8), **arrays)
-    print(f"{out_npz}: {out_npz.stat().st_size / 1024:.1f} КБ ({len(ops_meta)} операций, {len(out_ids)} выходов)")
+    print(f"{out_npz}: {out_npz.stat().st_size / 1024:.1f} КБ ({len(ops_meta)} операций, выходы {out_ids})")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("xml", type=Path)
-    parser.add_argument("bin", type=Path)
+    parser.add_argument("onnx", type=Path)
     parser.add_argument("target", type=Path)
+    parser.add_argument("--fp16", action="store_true")
     args = parser.parse_args()
-    export(args.xml, args.bin, args.target)
+    export(args.onnx, args.target, quant_int8=not args.fp16)

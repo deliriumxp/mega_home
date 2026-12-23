@@ -253,6 +253,28 @@ def test_синтетический_граф_без_groups_и_высокие_id_
         native_nn.run_graph(np, yolox_plan, np.zeros((3, 2, 2), dtype=np.float32))
 
 
+def test_slice_и_avgpool_нативно_совпадают_с_numpy() -> None:
+    rng = np.random.default_rng(42)
+    graph = {
+        "ops": [
+            {"op": "slice", "in": [0], "out": 1, "c0": 0, "c1": 3},
+            {"op": "slice", "in": [0], "out": 2, "c0": 3, "c1": 6},
+            {"op": "avgpool", "in": [1], "out": 3, "k": 2, "s": 1, "p": [0, 0, 0, 0]},
+            {"op": "avgpool", "in": [2], "out": 4, "k": 3, "s": 2, "p": [1, 1, 1, 1]},
+        ],
+        "outputs": [3, 4],
+    }
+    plan = native_nn.compile_graph(np, graph)
+    assert plan is not None
+    graph["_native"] = plan
+    x = rng.normal(size=(6, 12, 16)).astype(np.float32)
+    got = nn.run_graph(np, graph, x)
+    ref = nn.run_graph(np, {k: v for k, v in graph.items() if k != "_native"}, x)
+    assert [o.shape for o in got] == [(3, 11, 15), (3, 6, 8)]
+    for a, b in zip(got, ref):
+        assert np.allclose(a, b, atol=1e-5)
+
+
 def _reset_engine(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(native_nn, "_engine", None)
     monkeypatch.setattr(native_nn, "_engine_done", False)
