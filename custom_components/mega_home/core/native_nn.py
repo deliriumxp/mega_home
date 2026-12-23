@@ -27,6 +27,7 @@ _C_SIGNATURES: tuple[tuple[str, Any, list[Any]], ...] = (
     ("megann_cpu_features", _i32, []),
     ("megann_run_graph", _i64, [ctypes.POINTER(MegaOp), _i32, _pi32, _pi32, _i32, _vp, _i32, _i32, _i32, _i32, _vp, _i64, _i32, _vp, _i32, _pi64, _pi32]),
     ("megann_prepare_letterbox_bgr", None, [_vp, _i32, _i32, _i32, _i32, _i32, _i32, _f32, _vp, _vp, _vp]),
+    ("megann_prepare_letterbox_rgb_norm", None, [_vp, _i32, _i32, _i32, _i32, _i32, _i32, _f32, _vp, _vp, _vp]),
     ("megann_prepare_pad_bgr", None, [_vp, _i32, _i32, _i32, _i32, _i32, _i32, _f32, _vp, _vp, _vp]),
     ("megann_motion_state_size", _i32, []),
     ("megann_motion_init", None, [_vp, _f32, _i32, _f32, _f32, _i32, _vp]),
@@ -136,6 +137,17 @@ class _Engine:
         si, sf = np.empty(mw * 2, dtype=np.int32), np.empty(mw * 2, dtype=np.float32)
         out = np.empty((3, mh, mw), dtype=np.float32)
         self.lib.megann_prepare_letterbox_bgr(rgb.ctypes.data, w_px, h_px, mw, mh, nw, nh, 114.0, si.ctypes.data, sf.ctypes.data, out.ctypes.data)
+        return out
+
+    def prepare_letterbox_rgb_norm(self, np: Any, rgb_hwc: Any, mw: int, mh: int, nw: int | None = None, nh: int | None = None, pad_val: float = 114.0 / 255.0) -> Any:
+        rgb = np.ascontiguousarray(rgb_hwc, dtype=np.uint8)
+        h_px, w_px = rgb.shape[:2]
+        if nw is None or nh is None:
+            sc = min(mw / max(w_px, 1), mh / max(h_px, 1))
+            nw, nh = max(1, min(mw, int(round(w_px * sc)))), max(1, min(mh, int(round(h_px * sc))))
+        si, sf = np.empty(mw * 2, dtype=np.int32), np.empty(mw * 2, dtype=np.float32)
+        out = np.empty((3, mh, mw), dtype=np.float32)
+        self.lib.megann_prepare_letterbox_rgb_norm(rgb.ctypes.data, w_px, h_px, mw, mh, nw, nh, float(pad_val), si.ctypes.data, sf.ctypes.data, out.ctypes.data)
         return out
 
     def prepare_pad_bgr(self, np: Any, rgb_hwc: Any, pw: int, ph: int, nw: int, nh: int, pad_val: float = 0.0) -> Any:
