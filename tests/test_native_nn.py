@@ -62,11 +62,17 @@ def _inspect_elf64(path: Path) -> tuple[int, list[str], list[str]]:
 def test_библиотеки_elf_без_внешних_зависимостей(filename: str, expected_machine: int) -> None:
     so_path = CORE_DIR / filename
     assert so_path.is_file()
-    assert so_path.stat().st_size < 192 * 1024
+    # Планка размера: включает SSE2/AVX2/AVX-VNNI/AVX512-VNNI и NEON/ARMv8.2-sdot без внешних библиотек.
+    assert so_path.stat().st_size < 224 * 1024
     machine, needed, undef = _inspect_elf64(so_path)
     assert machine == expected_machine
     assert needed == []
     assert undef == []
+
+
+def _cos_sim(a: Any, b: Any) -> float:
+    fa, fb = a.reshape(-1).astype(np.float64), b.reshape(-1).astype(np.float64)
+    return float(np.dot(fa, fb) / (np.linalg.norm(fa) * np.linalg.norm(fb) + 1e-12))
 
 
 def test_нативные_сети_совпадают_с_numpy_на_всех_моделях() -> None:
@@ -85,7 +91,10 @@ def test_нативные_сети_совпадают_с_numpy_на_всех_м�
             assert len(got) == len(expected)
             for a, b in zip(got, expected):
                 assert a.shape == b.shape
-                assert np.allclose(a, b, atol=5e-4, rtol=1e-4)
+                if flags == 0:
+                    assert np.allclose(a, b, atol=5e-4, rtol=1e-4)
+                else:
+                    assert _cos_sim(a, b) > 0.995
 
     det_graph = nn._read_graph(np, face.DET_MODEL)
     det_ref = {k: v for k, v in det_graph.items() if k != "_native"}
@@ -97,7 +106,10 @@ def test_нативные_сети_совпадают_с_numpy_на_всех_м�
             assert len(got) == len(expected)
             for a, b in zip(got, expected):
                 assert a.shape == b.shape
-                assert np.allclose(a, b, atol=5e-4, rtol=1e-4)
+                if flags == 0:
+                    assert np.allclose(a, b, atol=5e-4, rtol=1e-4)
+                else:
+                    assert _cos_sim(a, b) > 0.995
 
     rec_graph = nn._read_graph(np, face.REC_MODEL)
     rec_ref = {k: v for k, v in rec_graph.items() if k != "_native"}
@@ -107,9 +119,47 @@ def test_нативные_сети_совпадают_с_numpy_на_всех_м�
         got_rec = native_nn.run_graph(np, rec_graph["_native"], x_rec, cpu_flags=flags)
         assert len(got_rec) == 1
         assert got_rec[0].shape == (512,)
-        assert np.allclose(got_rec[0], expected_rec[0], atol=5e-4, rtol=1e-4)
-        cos = float(np.dot(got_rec[0], expected_rec[0]) / (np.linalg.norm(got_rec[0]) * np.linalg.norm(expected_rec[0])))
-        assert cos > 0.99999
+        cos = _cos_sim(got_rec[0], expected_rec[0])
+        if flags == 0:
+            assert np.allclose(got_rec[0], expected_rec[0], atol=5e-4, rtol=1e-4)
+            assert cos > 0.99999
+        else:
+            assert cos > 0.985
+
+
+@pytest.mark.parametrize("act", ["none", "relu", "relu6", "silu", "prelu"])
+def test_int8_свёртка_с_некратными_размерами_и_всеми_активациями(act: str) -> None:
+    rng = np.random.default_rng(17)
+    # Некратные K=67 и HW=13*17=221 проверяют все хвостовые ветки упаковки и записи.
+    w0 = rng.normal(0.0, 0.2, size=(67, 3)).astype(np.float32)
+    w1 = rng.normal(0.0, 0.15, size=(68, 67)).astype(np.float32)
+    b1 = rng.normal(0.0, 0.1, size=(68, 1, 1)).astype(np.float32)
+    w2 = rng.normal(0.0, 0.2, size=(4, 68)).astype(np.float32)
+    ops: list[dict[str, Any]] = [
+        {"op": "conv", "in": [0], "out": 1, "s": 1, "p": [0, 0, 0, 0], "w1": w0},
+        {"op": "relu", "in": [1], "out": 2},
+        {"op": "conv", "in": [2], "out": 3, "s": 1, "p": [0, 0, 0, 0], "w1": w1, "bias": b1},
+    ]
+    if act != "none":
+        act_op: dict[str, Any] = {"op": act, "in": [3], "out": 4}
+        if act == "prelu":
+            act_op["w"] = rng.uniform(0.05, 0.3, size=(68, 1, 1)).astype(np.float32)
+        ops.append(act_op)
+        ops.append({"op": "conv", "in": [4], "out": 5, "s": 1, "p": [0, 0, 0, 0], "w1": w2})
+        out_id = 5
+    else:
+        ops.append({"op": "conv", "in": [3], "out": 4, "s": 1, "p": [0, 0, 0, 0], "w1": w2})
+        out_id = 4
+    graph = {"ops": ops, "outputs": [out_id]}
+    plan = native_nn.compile_graph(np, graph)
+    assert plan is not None
+    assert plan["c_ops"][1].wq is not None
+    x = rng.normal(size=(3, 13, 17)).astype(np.float32)
+    ref = nn.run_graph(np, graph, x)[0]
+    got_fp = native_nn.run_graph(np, plan, x, cpu_flags=0)[0]
+    got_i8 = native_nn.run_graph(np, plan, x)[0]
+    assert np.allclose(got_fp, ref, atol=1e-4, rtol=1e-4)
+    assert _cos_sim(got_i8, ref) > 0.995
 
 
 def test_нативный_letterbox_совпадает_с_numpy_включая_полуцелое_округление(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -211,14 +261,15 @@ def test_пул_арен_и_параллельный_запуск_не_копя�
     ):
         ref = {k: v for k, v in graph.items() if k != "_native"}
         x = rng.uniform(lo, hi, size=shape).astype(np.float32)
-        jobs.append((graph, x, nn.run_graph(np, ref, x)))
+        jobs.append((graph, x, nn.run_graph(np, graph, x), nn.run_graph(np, ref, x)))
 
     def _worker(idx: int) -> None:
-        graph, x, expected = jobs[idx % len(jobs)]
+        graph, x, expected_nat, expected_fp = jobs[idx % len(jobs)]
         got = nn.run_graph(np, graph, x)
-        for a, b in zip(got, expected):
-            assert a.shape == b.shape
-            assert np.allclose(a, b, atol=5e-4, rtol=1e-4)
+        for a, bn, bf in zip(got, expected_nat, expected_fp):
+            assert a.shape == bn.shape == bf.shape
+            assert np.allclose(a, bn, atol=1e-5, rtol=1e-5)
+            assert _cos_sim(a, bf) > 0.99
 
     with ThreadPoolExecutor(max_workers=12) as pool:
         for fut in [pool.submit(_worker, idx) for idx in range(30)]:

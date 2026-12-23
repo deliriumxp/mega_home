@@ -101,6 +101,12 @@ class _Engine:
             fn = getattr(lib, fn_name)
             fn.restype, fn.argtypes = restype, argtypes
         self.cpu_flags, self.motion_state_size = int(lib.megann_cpu_features()), int(lib.megann_motion_state_size())
+        if platform.machine().lower() in ("aarch64", "arm64"):
+            try:
+                if "asimddp" in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").lower().split():
+                    self.cpu_flags |= 4
+            except OSError:
+                pass
 
     def ensure_sgemm(self) -> None:
         if self._sgemm_probed:

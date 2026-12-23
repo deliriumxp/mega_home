@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import ctypes
 import heapq
+import platform
 from collections import Counter
 from typing import Any
+
+_IS_ARM64 = platform.machine().lower() in ("aarch64", "arm64")
 
 _OP_CODES = {
     "conv": 1, "focus": 2, "maxpool": 3, "upsample2": 4,
@@ -27,6 +30,7 @@ class MegaOp(ctypes.Structure):
         ("groups", ctypes.c_int32), ("cout", ctypes.c_int32), ("cin_g", ctypes.c_int32),
         ("has_bias", ctypes.c_int32), ("prelu_size", ctypes.c_int32),
         ("w", ctypes.c_void_p), ("b", ctypes.c_void_p), ("act_w", ctypes.c_void_p),
+        ("wq", ctypes.c_void_p), ("wscale", ctypes.c_void_p), ("wsum_scaled", ctypes.c_void_p),
     ]
 
 
@@ -83,13 +87,31 @@ def _bind_vec(np: Any, raw: Any, keep_refs: list[Any]) -> tuple[int, int]:
     return int(vec.ctypes.data), int(vec.size)
 
 
-def _pack_conv(np: Any, cop: MegaOp, item: dict[str, Any], keep_refs: list[Any]) -> None:
+def _pack_i8_weights(np: Any, cop: MegaOp, w2d: Any, keep_refs: list[Any]) -> None:
+    m_rows, k_cols = int(w2d.shape[0]), int(w2d.shape[1])
+    wmax = np.maximum(np.max(np.abs(w2d), axis=1), 1e-8).astype(np.float32)
+    wscale = np.ascontiguousarray(wmax / 127.0, dtype=np.float32)
+    wq = np.clip(np.round(w2d / wscale[:, None]), -127, 127).astype(np.int8)
+    wsum_scaled = np.ascontiguousarray(wq.astype(np.float32).sum(axis=1) * wscale, dtype=np.float32)
+    k8 = (k_cols + 7) & ~7
+    wq_pad = np.zeros((m_rows, k8), dtype=np.int8)
+    wq_pad[:, :k_cols] = wq
+    k_grp = 8 if _IS_ARM64 else 4
+    wq_packed = np.ascontiguousarray(wq_pad.reshape(m_rows // 4, 4, k8 // k_grp, k_grp).transpose(0, 2, 1, 3))
+    keep_refs.extend((wq_packed, wscale, wsum_scaled))
+    cop.wq, cop.wscale, cop.wsum_scaled = wq_packed.ctypes.data, wscale.ctypes.data, wsum_scaled.ctypes.data
+
+
+def _pack_conv(np: Any, cop: MegaOp, item: dict[str, Any], keep_refs: list[Any], allow_i8: bool) -> None:
     cop.stride = int(item["s"])
     cop.pt, cop.pl, cop.pb, cop.pr = [int(v) for v in item["p"]]
+    w_i8 = None
     if "w1" in item:
         w = np.ascontiguousarray(item["w1"], dtype=np.float32)
         cop.groups, cop.kh, cop.kw = 1, 1, 1
         cop.cout, cop.cin_g = w.shape[0], w.shape[1]
+        if allow_i8 and cop.stride == 1 and cop.pt == 0 and cop.pl == 0 and cop.pb == 0 and cop.pr == 0 and cop.cout >= 16 and (cop.cout % 4) == 0 and cop.cin_g >= 16 and cop.cout * cop.cin_g >= 1024:
+            w_i8 = w
     elif "w2" in item:
         w = np.ascontiguousarray(item["w2"], dtype=np.float32)
         kh, kw = item["k"]
@@ -127,12 +149,14 @@ def _pack_conv(np: Any, cop: MegaOp, item: dict[str, Any], keep_refs: list[Any])
         cop.cout, cop.cin_g = int(g) * w.shape[1], int(cin_g)
     keep_refs.append(w)
     cop.w = w.ctypes.data
+    if w_i8 is not None:
+        _pack_i8_weights(np, cop, w_i8, keep_refs)
     if "bias" in item:
         cop.b, _ = _bind_vec(np, item["bias"], keep_refs)
         cop.has_bias = 1
 
 
-def _pack_op(np: Any, cop: MegaOp, op_name: str, item: dict[str, Any], keep_refs: list[Any]) -> None:
+def _pack_op(np: Any, cop: MegaOp, op_name: str, item: dict[str, Any], keep_refs: list[Any], allow_i8: bool) -> None:
     if op_name in _STANDALONE_ACTS:
         cop.op, cop.act = _OP_CODES["act"], _ACT_CODES[op_name]
         if op_name == "prelu":
@@ -144,7 +168,7 @@ def _pack_op(np: Any, cop: MegaOp, op_name: str, item: dict[str, Any], keep_refs
     if act_name == "prelu":
         cop.act_w, cop.prelu_size = _bind_vec(np, item["act_w"], keep_refs)
     if op_name == "conv":
-        _pack_conv(np, cop, item, keep_refs)
+        _pack_conv(np, cop, item, keep_refs, allow_i8)
     elif op_name in ("maxpool", "avgpool"):
         cop.kh = cop.kw = int(item.get("k", 2))
         cop.stride = int(item["s"])
@@ -209,7 +233,7 @@ def build_plan(np: Any, graph: dict[str, Any]) -> dict[str, Any] | None:
         for k, tid in enumerate(in_tids):
             cop.in_tid[k], cop.in_slot[k] = tid, tid_to_slot[tid]
         cop.out_tid, cop.out_slot = out_tid, out_slot
-        _pack_op(np, cop, op_name, item, keep_refs)
+        _pack_op(np, cop, op_name, item, keep_refs, allow_i8=(in_tids[0] != 0 and out_tid not in outputs))
 
     if next_slot > 64:
         return None

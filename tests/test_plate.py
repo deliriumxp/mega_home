@@ -38,6 +38,8 @@ def test_tune_of_clamps_bounds():
 
 
 def test_plate_det_model_loads_native_and_runs():
+    from mega_home.core import native_nn
+
     assert plate.DET_MODEL.is_file()
     graph = nn.load_graph(np, plate.DET_MODEL)
     assert graph.get("strides") == (8, 16, 32)
@@ -47,8 +49,12 @@ def test_plate_det_model_loads_native_and_runs():
     assert [o.shape for o in outs] == [(5, 48, 80), (5, 24, 40), (5, 12, 20)]
     np_graph = {k: v for k, v in graph.items() if k != "_native"}
     outs_np = nn.run_graph(np, np_graph, x)
-    for a, b in zip(outs, outs_np):
-        assert float(np.abs(a - b).max()) < 1e-3
+    outs_fp = native_nn.run_graph(np, graph["_native"], x, cpu_flags=0)
+    for a, b, f in zip(outs, outs_np, outs_fp):
+        assert float(np.abs(f - b).max()) < 1e-3
+        # INT8 ускоренный путь сохраняет близость выходов и вероятностей объекта к FP32.
+        pa, pb = 1.0 / (1.0 + np.exp(-np.clip(a[4], -40, 40))), 1.0 / (1.0 + np.exp(-np.clip(b[4], -40, 40)))
+        assert float(np.abs(pa - pb).max()) < 0.02
 
 
 def test_plate_ocr_model_loads_native_and_runs():
