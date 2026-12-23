@@ -1,8 +1,8 @@
 """Распознавание автомобильных номерных знаков РФ (ГОСТ Р 50577 тип 1) на контроллере.
 
 Связка:
-  * `plate_det.npz` — `YOLOv9-t` (`open-image-models`, ~1.75 МБ в int8): локализация табличек номеров
-    на прямоугольном входе 16:9 (по умолчанию `640×384`) без искажения пропорций;
+  * `plate_det.npz` — `PlateDetLite` (~348 КБ в int8, формат `ltrb5` + совместимость с DFL):
+    локализация табличек номеров на прямоугольном входе 16:9 (по умолчанию `640×384`) без искажения пропорций;
   * `plate_ocr.npz` — `CCT-XS` под ГОСТ Р 50577 тип 1 (`3×64×128` RGB, ~340 КБ в int8):
     свёрточный ствол в `_megann` + 4 мини-блока трансформера и 9 слотов кросс-внимания.
 
@@ -164,16 +164,21 @@ def detect_plates(
     bins = np.arange(_DFL_BINS, dtype=np.float32)
     found: list[tuple[float, tuple[float, float, float, float]]] = []
     for stride, out in zip(strides, outs):
-        cls_logits = out[64]
+        is_ltrb5 = out.shape[0] == 5
+        cls_logits = out[4] if is_ltrb5 else out[64]
         ys, xs = np.where(cls_logits >= logit_thr)
         if ys.size == 0:
             continue
         scores = 1.0 / (1.0 + np.exp(-np.clip(cls_logits[ys, xs], -50.0, 50.0)))
-        dfl = out[:64, ys, xs].reshape(4, _DFL_BINS, -1)
-        dfl = dfl - dfl.max(axis=1, keepdims=True)
-        np.exp(dfl, out=dfl)
-        dfl /= dfl.sum(axis=1, keepdims=True)
-        dist = (dfl * bins[None, :, None]).sum(axis=1)
+        if is_ltrb5:
+            raw = out[:4, ys, xs]
+            dist = np.maximum(raw, 0.0) + np.log1p(np.exp(-np.abs(raw)))
+        else:
+            dfl = out[:64, ys, xs].reshape(4, _DFL_BINS, -1)
+            dfl = dfl - dfl.max(axis=1, keepdims=True)
+            np.exp(dfl, out=dfl)
+            dfl /= dfl.sum(axis=1, keepdims=True)
+            dist = (dfl * bins[None, :, None]).sum(axis=1)
         st = float(stride)
         x0s = ((xs + 0.5 - dist[0]) * st - dw) / scale
         y0s = ((ys + 0.5 - dist[1]) * st - dh) / scale
@@ -231,7 +236,7 @@ def read_plate(
     w, h = img_rgb.size
     x0, y0, x1, y1 = box
     cct = ocr_model["cct"]
-    px, py = (x1 - x0) * 0.04, (y1 - y0) * 0.06
+    px, py = (x1 - x0) * 0.05, (y1 - y0) * 0.08
     crop = img_rgb.crop((max(0.0, x0 - px), max(0.0, y0 - py), min(float(w), x1 + px), min(float(h), y1 + py)))
     resamp = getattr(Image, "Resampling", Image).BILINEAR
     arr = np.ascontiguousarray(np.asarray(crop.resize((int(cct["w"]), int(cct["h"])), resamp), dtype=np.float32).transpose(2, 0, 1) * np.float32(1.0 / 255.0))

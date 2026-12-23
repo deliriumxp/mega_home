@@ -44,7 +44,7 @@ def test_plate_det_model_loads_native_and_runs():
     assert "_native" in graph
     x = np.zeros((3, 384, 640), dtype=np.float32)
     outs = nn.run_graph(np, graph, x)
-    assert [o.shape for o in outs] == [(65, 48, 80), (65, 24, 40), (65, 12, 20)]
+    assert [o.shape for o in outs] == [(5, 48, 80), (5, 24, 40), (5, 12, 20)]
     np_graph = {k: v for k, v in graph.items() if k != "_native"}
     outs_np = nn.run_graph(np, np_graph, x)
     for a, b in zip(outs, outs_np):
@@ -314,3 +314,23 @@ def test_plate_watch_suppresses_stationary_failed_box_and_keeps_live_view():
     assert watch._observe({"plates": [], "boxOnly": [], "parkedBoxes": [box]}, at=3.0, now=3.0, watching=False) is False
     assert watch._observe({"plates": [], "boxOnly": [], "parkedBoxes": [box]}, at=4.0, now=4.0, watching=True) is False
     assert len(watch.live_boxes()) == 1
+
+
+def test_detect_plates_decodes_ltrb5_head(monkeypatch):
+    from PIL import Image
+
+    def fake_run(_np, _m, _arr):
+        head = np.full((5, 24, 40), -10.0, dtype=np.float32)
+        # Ячейка (x=20, y=12), шаг 16 → центр (328, 200); softplus(1.5) ≈ 1.7014 шага (~27 px).
+        head[0:4, 12, 20] = np.array([2.0, 0.5, 2.0, 0.5], dtype=np.float32)
+        head[4, 12, 20] = 3.0
+        return [np.full((5, 48, 80), -10.0, dtype=np.float32), head, np.full((5, 12, 20), -10.0, dtype=np.float32)]
+
+    monkeypatch.setattr(plate, "run_graph", fake_run)
+    img = Image.new("RGB", (640, 360), (50, 50, 50))
+    found = plate.detect_plates(np, {"strides": (8, 16, 32)}, img, score_thr=0.4)
+    assert len(found) == 1
+    sc, (x0, y0, x1, y1) = found[0]
+    assert sc > 0.9
+    assert 285.0 < x0 < 305.0 and 350.0 < x1 < 370.0
+    assert 165.0 < y0 < 180.0 and 195.0 < y1 < 210.0
