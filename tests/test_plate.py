@@ -51,6 +51,45 @@ def test_plate_det_model_loads_native_and_runs():
         assert float(np.abs(a - b).max()) < 1e-3
 
 
+def test_plate_ocr_model_loads_native_and_runs():
+    assert plate.OCR_MODEL.is_file()
+    graph = nn.load_graph(np, plate.OCR_MODEL)
+    assert "_native" in graph
+    assert "cct" in graph
+    x = np.zeros((3, 64, 128), dtype=np.float32)
+    out = nn.run_graph(np, graph, x)[0]
+    assert out.shape == (64, 5, 13)
+    np_graph = {k: v for k, v in graph.items() if k != "_native"}
+    out_np = nn.run_graph(np, np_graph, x)[0]
+    assert float(np.abs(out - out_np).max()) < 1e-3
+    probs = plate._run_cct(np, graph["cct"], out)
+    assert probs.shape == (9, 37)
+
+
+def test_plate_watch_fast_clear_and_near_match():
+    emitted: list[tuple[str, dict, object]] = []
+    pipe = SimpleNamespace(
+        plan=SimpleNamespace(id="cam1", detect=SimpleNamespace(params={"plate": {"confirmHits": 2, "fastThreshold": 0.85, "fastMinChar": 0.65}})),
+        record=None,
+        rec=SimpleNamespace(plates={}),
+        emit=lambda ev, data, file: emitted.append((ev, data, file)),
+        note_live_change=lambda: None,
+    )
+    watch = plate_watch.PlateWatch(pipe)  # type: ignore[arg-type]
+
+    # Один предельно чёткий кадр подтверждается сразу.
+    watch._observe({"plates": [{"number": "М295РЕ43", "id": "", "label": "", "score": 0.94, "minChar": 0.82, "detScore": 0.80, "box": [0.4, 0.5, 0.1, 0.04], "shot": b"s"}]}, at=10.0, now=1.0)
+    assert len(emitted) == 1
+    assert emitted[0][1]["number"] == "М295РЕ43"
+
+    # Два соседних кадра с расхождением в 1 символ склеиваются в более уверенный.
+    watch._observe({"plates": [{"number": "К048ОО42", "id": "", "label": "", "score": 0.72, "minChar": 0.45, "detScore": 0.70, "box": [0.7, 0.6, 0.05, 0.04], "shot": b"s1"}]}, at=11.0, now=2.0)
+    assert len(emitted) == 1
+    watch._observe({"plates": [{"number": "К048ОО43", "id": "", "label": "", "score": 0.83, "minChar": 0.60, "detScore": 0.76, "box": [0.7, 0.6, 0.05, 0.04], "shot": b"s2"}]}, at=12.0, now=2.5)
+    assert len(emitted) == 2
+    assert emitted[1][1]["number"] == "К048ОО43"
+
+
 def test_plate_watch_confirm_and_leave():
     emitted: list[tuple[str, dict, object]] = []
     marked: list[tuple] = []

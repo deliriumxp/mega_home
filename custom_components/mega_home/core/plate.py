@@ -3,8 +3,8 @@
 Связка:
   * `plate_det.npz` — `YOLOv9-t` (`open-image-models`, ~1.75 МБ в int8): локализация табличек номеров
     на прямоугольном входе 16:9 (по умолчанию `640×384`) без искажения пропорций;
-  * `plate_ocr.npz` — сверхлёгкая CNN под ГОСТ Р 50577 тип 1 (1×32×128 grayscale, ~300 КБ в int8):
-    9 слотов `[буква][3 цифры][2 буквы][2–3 цифры региона]`.
+  * `plate_ocr.npz` — `CCT-XS` под ГОСТ Р 50577 тип 1 (`3×64×128` RGB, ~340 КБ в int8):
+    свёрточный ствол в `_megann` + 4 мини-блока трансформера и 9 слотов кросс-внимания.
 
 Исполнитель — `core/nn.py` (нативный SIMD `_megann` с откатом на numpy) + Pillow, без `homeassistant.*`.
 Все пороги, размеры и интервалы приходят данными из конфига менеджера (`PlateTune`).
@@ -26,14 +26,11 @@ OCR_MODEL = Path(__file__).with_name("plate_ocr.npz")
 
 # Алфавит ГОСТ Р 50577 (кириллические буквы с латинскими двойниками) и карта нормализации.
 _LAT_TO_CYR = str.maketrans("ABEKMHOPCTYX", "АВЕКМНОРСТУХ")
-_CYR_LETTERS = "АВЕКМНОРСТУХ"
 _DIGITS = "0123456789"
-_SLOTS = (_CYR_LETTERS, _DIGITS, _DIGITS, _DIGITS, _CYR_LETTERS, _CYR_LETTERS, _DIGITS, _DIGITS, _DIGITS + "_")
-_SLOT_SIZES = tuple(len(s) for s in _SLOTS)
+_LAT_SLOTS = ("ABEKMHOPCTYX", _DIGITS, _DIGITS, _DIGITS, "ABEKMHOPCTYX", "ABEKMHOPCTYX", _DIGITS, _DIGITS, _DIGITS + "_")
 _DET_WIDTH = 640
 _DET_HEIGHT = 384
 _DFL_BINS = 16
-_OCR_W, _OCR_H = 128, 32
 
 _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "threshold": ("threshold", 0.40, 0.15, 0.95, False),
@@ -45,11 +42,13 @@ _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "min_box_w": ("minBoxW", 16, 8, 200, True),
     "max_plates": ("maxPlates", 4, 1, 12, True),
     "confirm_hits": ("confirmHits", 2, 1, 5, True),
+    "fast_threshold": ("fastThreshold", 0.85, 0.5, 0.99, False),
+    "fast_min_char": ("fastMinChar", 0.65, 0.3, 0.98, False),
     "tail_s": ("tailSec", 5.0, 1.0, 30.0, False),
     "box_hold_s": ("boxHoldSec", 1.8, 0.0, 10.0, False),
     "burst_s": ("burstSec", 3.0, 0.0, 10.0, False),
-    "burst_step_s": ("burstStepSec", 0.8, 0.2, 5.0, False),
-    "step_s": ("stepSec", 1.2, 0.2, 10.0, False),
+    "burst_step_s": ("burstStepSec", 0.5, 0.2, 5.0, False),
+    "step_s": ("stepSec", 0.8, 0.2, 10.0, False),
     "idle_step_s": ("idleStepSec", 2.5, 0.3, 10.0, False),
     "shot_width": ("shotWidth", 480, 160, 1280, True),
 }
@@ -170,7 +169,7 @@ def detect_plates(
             y0 = max(0.0, min(float(y0s[k]), float(orig_h)))
             x1 = max(0.0, min(float(x1s[k]), float(orig_w)))
             y1 = max(0.0, min(float(y1s[k]), float(orig_h)))
-            if x1 - x0 < 4.0 or y1 - y0 < 2.0:
+            if x1 - x0 < 4.0 or y1 - y0 < 2.0 or (x1 - x0) < (y1 - y0) * 1.15:
                 continue
             box = (x0, y0, x1, y1)
             if not _masked(box, orig_w, orig_h, mask):
@@ -181,6 +180,27 @@ def detect_plates(
         if all(_iou(item[1], other[1]) < 0.45 for other in kept):
             kept.append(item)
     return kept
+
+
+def _softmax(np: Any, x: Any) -> Any:
+    ex = np.exp(x - x.max(axis=-1, keepdims=True))
+    return ex / ex.sum(axis=-1, keepdims=True)
+
+
+def _run_cct(np: Any, cct: dict[str, Any], feat: Any) -> Any:
+    tok = feat.transpose(1, 2, 0).reshape(-1, 64) + cct["pos"]
+    for i in range(int(cct["blocks"])):
+        p = f"b{i}_"
+        h = np.tanh(tok * cct[f"{p}a1"]) * cct[f"{p}g1"] + cct[f"{p}bt1"]
+        q, k, v = np.split(h @ cct[f"{p}qkv_w"] + cct[f"{p}qkv_b"], 3, axis=-1)
+        tok = tok + (_softmax(np, (q @ k.T) * np.float32(0.125)) @ v) @ cct[f"{p}po_w"] + cct[f"{p}po_b"]
+        h = np.tanh(tok * cct[f"{p}a2"]) * cct[f"{p}g2"] + cct[f"{p}bt2"]
+        tok = tok + np.maximum(np.maximum(h @ cct[f"{p}f1_w"] + cct[f"{p}f1_b"], 0.0) @ cct[f"{p}f2_w"] + cct[f"{p}f2_b"], 0.0)
+    k_raw, v_raw = np.split(tok @ cct["tr_kv_w"] + cct["tr_kv_b"], 2, axis=-1)
+    k, v = k_raw.reshape(-1, 4, 64), v_raw.reshape(-1, 4, 64)
+    attn = _softmax(np, np.einsum("hnd,thd->hnt", cct["tr_q"], k) * np.float32(0.125))
+    ctx = np.einsum("hnt,thd->nhd", attn, v).reshape(9, 256)
+    return _softmax(np, (ctx @ cct["tr_o_w"] + cct["tr_o_b"]) @ cct["hd_w"] + cct["hd_b"])
 
 
 def read_plate(
@@ -194,29 +214,22 @@ def read_plate(
 
     w, h = img_rgb.size
     x0, y0, x1, y1 = box
-    pad_x = (x1 - x0) * 0.06
-    pad_y = (y1 - y0) * 0.10
-    crop = img_rgb.crop((max(0.0, x0 - pad_x), max(0.0, y0 - pad_y), min(float(w), x1 + pad_x), min(float(h), y1 + pad_y)))
-    gray = crop.convert("L").resize((_OCR_W, _OCR_H), getattr(Image, "Resampling", Image).BILINEAR)
-    arr = np.ascontiguousarray(np.asarray(gray, dtype=np.float32)[None, :, :] * np.float32(1.0 / 255.0))
-    logits = run_graph(np, ocr_model, arr)[0].reshape(-1)
-    chars: list[str] = []
-    probs: list[float] = []
-    off = 0
-    for alphabet, sz in zip(_SLOTS, _SLOT_SIZES):
-        seg = logits[off : off + sz]
-        off += sz
-        shifted = seg - float(seg.max())
-        ex = np.exp(shifted)
-        p = ex / float(ex.sum())
-        best_i = int(p.argmax())
-        ch = alphabet[best_i]
-        if ch != "_":
-            chars.append(ch)
-            probs.append(float(p[best_i]))
-    if not probs:
+    cct = ocr_model["cct"]
+    px, py = (x1 - x0) * 0.04, (y1 - y0) * 0.06
+    crop = img_rgb.crop((max(0.0, x0 - px), max(0.0, y0 - py), min(float(w), x1 + px), min(float(h), y1 + py)))
+    resamp = getattr(Image, "Resampling", Image).BILINEAR
+    arr = np.ascontiguousarray(np.asarray(crop.resize((int(cct["w"]), int(cct["h"])), resamp), dtype=np.float32).transpose(2, 0, 1) * np.float32(1.0 / 255.0))
+    probs = _run_cct(np, cct, run_graph(np, ocr_model, arr)[0])
+    alpha = str(cct["alphabet"])
+    if int((probs.argmax(axis=-1) == alpha.index("_")).sum()) >= 3:
         return "", 0.0, 0.0
-    return "".join(chars), sum(probs) / len(probs), min(probs)
+    chars, ps = [], []
+    for si, allowed in enumerate(_LAT_SLOTS):
+        bi = max((alpha.index(c) for c in allowed), key=lambda ii: probs[si, ii])
+        if alpha[bi] != "_":
+            chars.append(alpha[bi].translate(_LAT_TO_CYR))
+            ps.append(float(probs[si, bi]))
+    return ("".join(chars), sum(ps) / len(ps), min(ps)) if len(chars) >= 8 else ("", 0.0, 0.0)
 
 
 def _plate_shot(img_rgb: Any, box: tuple[float, float, float, float], width: int) -> bytes:
@@ -279,22 +292,11 @@ def recognize_jpeg(
             if number == prev_num and mean_sc >= cfg.ocr_threshold and min_sc >= cfg.min_char_score:
                 known = known_plates.get(number)
                 kept_out.append({
-                    "number": number,
-                    "id": known["id"] if known else "",
-                    "label": known["label"] if known else "",
-                    "score": round(mean_sc, 3),
-                    "detScore": 1.0,
-                    "box": nbox,
-                    "shot": None,
+                    "number": number, "id": known["id"] if known else "", "label": known["label"] if known else "",
+                    "score": round(mean_sc, 3), "minChar": round(min_sc, 3), "detScore": 1.0, "box": nbox, "shot": None,
                 })
         if len(kept_out) == len(prev_plates):
-            return {
-                "plates": kept_out,
-                "boxOnly": [],
-                "detMs": 0.0,
-                "ocrMs": round((time.perf_counter() - t_ocr) * 1000.0, 1),
-                "spent": time.perf_counter() - t0,
-            }
+            return {"plates": kept_out, "boxOnly": [], "detMs": 0.0, "ocrMs": round((time.perf_counter() - t_ocr) * 1000.0, 1), "spent": time.perf_counter() - t0}
 
     det_model = load_graph(np, DET_MODEL)
     t_det = time.perf_counter()
@@ -310,12 +312,7 @@ def recognize_jpeg(
         bw = box[2] - box[0]
         if bw < cfg.min_box_w:
             continue
-        norm_box = [
-            round(box[0] / w, 4),
-            round(box[1] / h, 4),
-            round((box[2] - box[0]) / w, 4),
-            round((box[3] - box[1]) / h, 4),
-        ]
+        norm_box = [round(box[0] / w, 4), round(box[1] / h, 4), round((box[2] - box[0]) / w, 4), round((box[3] - box[1]) / h, 4)]
         if bw < cfg.min_plate_w or not OCR_MODEL.is_file():
             box_only.append(norm_box)
             continue
@@ -329,19 +326,9 @@ def recognize_jpeg(
             continue
         known = known_plates.get(number)
         plates_out.append({
-            "number": number,
-            "id": known["id"] if known else "",
-            "label": known["label"] if known else "",
-            "score": round(mean_sc, 3),
-            "detScore": round(det_score, 3),
-            "box": norm_box,
-            "shot": _plate_shot(img, box, cfg.shot_width),
+            "number": number, "id": known["id"] if known else "", "label": known["label"] if known else "",
+            "score": round(mean_sc, 3), "minChar": round(min_sc, 3), "detScore": round(det_score, 3),
+            "box": norm_box, "shot": _plate_shot(img, box, cfg.shot_width),
         })
 
-    return {
-        "plates": plates_out,
-        "boxOnly": box_only,
-        "detMs": round(det_ms, 1),
-        "ocrMs": round(ocr_ms, 1),
-        "spent": time.perf_counter() - t0,
-    }
+    return {"plates": plates_out, "boxOnly": box_only, "detMs": round(det_ms, 1), "ocrMs": round(ocr_ms, 1), "spent": time.perf_counter() - t0}

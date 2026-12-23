@@ -158,6 +158,13 @@ def _read_graph(np: Any, path: Path) -> dict[str, Any]:
         graph = {"ops": ops, "outputs": meta["outputs"], "strides": tuple(meta.get("strides") or ())}
         if "priors" in data:
             graph["priors"] = data["priors"].astype(np.float32)
+        if "cct" in meta:
+            cct: dict[str, Any] = dict(meta["cct"])
+            for k in data.files:
+                if k.startswith("cct_") and not k.endswith("_s"):
+                    arr = data[k].astype(np.float32)
+                    cct[k[4:]] = arr * data[f"{k}_s"].astype(np.float32).reshape([-1] + [1] * (arr.ndim - 1)) if f"{k}_s" in data else arr
+            graph["cct"] = cct
         from . import native_nn  # noqa: PLC0415
 
         native_plan = native_nn.compile_graph(np, graph)
