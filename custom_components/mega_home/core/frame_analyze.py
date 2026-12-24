@@ -24,7 +24,8 @@ def _scale_face_tune(tune: Any, img_w: int) -> Any:
     min_face = max(16, int(round(cfg.min_face_px * ratio)))
     base_box = cfg.min_box_px if cfg.min_box_px > 0 else cfg.min_face_px
     min_box = min(min_face - 1, max(10, int(round(base_box * ratio * 0.6))))
-    return dataclasses.replace(cfg, min_face_px=min_face, min_box_px=max(10, min_box))
+    det_w = min(cfg.detect_max_w, 320) if img_w <= 640 else min(cfg.detect_max_w, img_w)
+    return dataclasses.replace(cfg, min_face_px=min_face, min_box_px=max(10, min_box), detect_max_w=det_w)
 
 
 def _scale_plate_tune(tune: Any, img_w: int) -> Any:

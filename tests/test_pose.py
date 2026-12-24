@@ -67,6 +67,7 @@ def test_маршруты_analyze_frame_работают_через_host_run_б�
             )
             assert r_post.status == 200
             body_post = await r_post.json()
+            assert isinstance(body_post.pop("computeMs"), int)
             assert body_post == {
                 "personBoxes": [],
                 "faceBoxes": [],
@@ -263,13 +264,14 @@ def test_live_detect_с_watch_0_не_пробуждает_конвейер_а_an
 
         class _Pipe:
             live_seq = 1
+            _people_enabled = True
             plan = SimpleNamespace(
                 id="onvif-cam1",
                 detect=SimpleNamespace(params={"person": {"liveStepSec": 0.25}, "pose": {"stepSec": 0.25}}),
             )
-            faces = SimpleNamespace(tune=None)
-            plates = SimpleNamespace(tune=None)
-            poses = SimpleNamespace(threshold=0.25, size=None, max_people=4)
+            faces = SimpleNamespace(tune=None, threshold=None)
+            plates = SimpleNamespace(tune=None, enabled=False)
+            poses = SimpleNamespace(threshold=0.25, size=None, max_people=4, available=True)
 
             def touch_live_watch(self, *, pose: bool = False) -> None:
                 watched.append(True)
@@ -303,6 +305,7 @@ def test_live_detect_с_watch_0_не_пробуждает_конвейер_а_an
             assert r_get.status == 200
             body_get = await r_get.json()
             assert body_get["steps"] == {"onvif-cam1": 250}
+            assert body_get["cameraKinds"] == {"onvif-cam1": ["person", "pose"]}
 
             r_post = await client.post(
                 "/analyze-frame?kinds=person,pose&camera=onvif-cam1",
@@ -312,6 +315,7 @@ def test_live_detect_с_watch_0_не_пробуждает_конвейер_а_an
             assert r_post.status == 200
             body_post = await r_post.json()
             assert body_post["stepMs"] == 250
+            assert isinstance(body_post["computeMs"], int) and body_post["computeMs"] >= 1
 
     asyncio.run(run())
 

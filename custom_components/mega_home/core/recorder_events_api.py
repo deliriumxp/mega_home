@@ -14,7 +14,8 @@
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING
+import time
+from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
@@ -113,10 +114,28 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
             await pipeline.wait_live(after, wait)
         return web.json_response(pipeline.live_detect(watch=watch_on, pose=pose_on), headers={"Cache-Control": "no-store"})
 
+    def _camera_kinds(pipe: Any, avail: set[str]) -> list[str]:
+        out: list[str] = []
+        if getattr(pipe, "_people_enabled", False) and "person" in avail:
+            out.append("person")
+        faces = getattr(pipe, "faces", None)
+        if faces is not None and getattr(faces, "threshold", None) is not None and "face" in avail:
+            out.append("face")
+        plates = getattr(pipe, "plates", None)
+        if plates is not None and getattr(plates, "enabled", False) and "plate" in avail:
+            out.append("plate")
+        poses = getattr(pipe, "poses", None)
+        if (poses is None or getattr(poses, "available", True)) and "pose" in avail:
+            out.append("pose")
+        return out
+
     async def analyze_kinds(_request: web.Request) -> web.Response:
+        avail = frame_analyze.available_kinds()
+        avail_set = set(avail)
         pipes = getattr(recorder, "pipelines", None) or {}
         steps = {cid: _camera_step_ms(pipe) for cid, pipe in pipes.items()}
-        return web.json_response({"kinds": frame_analyze.available_kinds(), "steps": steps}, headers={"Cache-Control": "no-store"})
+        cam_kinds = {cid: _camera_kinds(pipe, avail_set) for cid, pipe in pipes.items()}
+        return web.json_response({"kinds": avail, "steps": steps, "cameraKinds": cam_kinds}, headers={"Cache-Control": "no-store"})
 
     async def analyze_frame(request: web.Request) -> web.Response:
         raw = await request.read()
@@ -134,6 +153,7 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
         np = await recorder.env.run(nn.import_numpy)
         sem = getattr(recorder, "analyze_sem", recorder.face_sem)
         async with sem:
+            t0 = time.monotonic()
             try:
                 fn = functools.partial(
                     frame_analyze.analyze_jpeg, np, raw, kinds,
@@ -148,10 +168,12 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
                 data, spent = await recorder.env.run(fn)
             except (OSError, ValueError):
                 return web.json_response({"error": "некорректное изображение"}, status=400)
+            compute_ms = max(1, int(round((time.monotonic() - t0) * 1000)))
         host_load.spent(f"analyze:{cam or 'frame'}", spent)
+        extra: dict[str, Any] = {"computeMs": compute_ms}
         if pipe is not None:
-            data = {**data, "stepMs": _camera_step_ms(pipe)}
-        return web.json_response(data, headers={"Cache-Control": "no-store"})
+            extra["stepMs"] = _camera_step_ms(pipe)
+        return web.json_response({**data, **extra}, headers={"Cache-Control": "no-store"})
 
     app.router.add_get("/events", events)
     app.router.add_get("/event-frame", frame)
