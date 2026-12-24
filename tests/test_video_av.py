@@ -211,7 +211,7 @@ def test_av_reader_idle_skip_and_wake_gop_replay(monkeypatch: pytest.MonkeyPatch
             self.streams = types.SimpleNamespace(video=[types.SimpleNamespace(codec_context=self.cc)])
             self.closed = False
 
-        def demux(self, _st: Any) -> Any:
+        def demux(self, _st: Any = None) -> Any:
             for idx, pkt in enumerate(packets):
                 # После 10-го пакета перескакиваем warmup (1.0 с).
                 fake_time[0] = 0.05 * idx if idx <= 10 else 2.0 + 0.05 * (idx - 10)
@@ -313,7 +313,7 @@ def test_av_reader_mid_gop_sleep_не_теряет_первый_p_пакет_п�
             self.cc = _FakeCC()
             self.streams = types.SimpleNamespace(video=[types.SimpleNamespace(codec_context=self.cc)])
 
-        def demux(self, _st: Any) -> Any:
+        def demux(self, _st: Any = None) -> Any:
             for pkt, ts in packets:
                 fake_time[0] = ts
                 yield pkt
@@ -439,7 +439,7 @@ def test_av_reader_детекция_в_потоке_камеры_не_будит
             self.cc = _FakeCC()
             self.streams = types.SimpleNamespace(video=[types.SimpleNamespace(codec_context=self.cc)])
 
-        def demux(self, _st: Any) -> Any:
+        def demux(self, _st: Any = None) -> Any:
             for idx in range(len(frames_seq)):
                 fake_time[0] = idx * 0.1
                 yield _FakePkt(idx)
@@ -592,5 +592,93 @@ def test_живая_камера_идёт_в_своей_очереди_берё�
         # В ответе `live_detect` отдаётся возраст кадра `personAgeMs` (~250 мс от fresh).
         det = pipe.live_detect(watch=False)
         assert 200 <= det["personAgeMs"] <= 600
+
+    asyncio.run(_run())
+
+
+def test_av_reader_останавливается_на_потоке_только_со_звуком_и_av_runner_не_плодит_дубликаты(monkeypatch: pytest.MonkeyPatch) -> None:
+    open_opts: list[dict[str, Any]] = []
+
+    class _AudioOnlyPkt:
+        dts = 1
+        stream_index = 1
+        is_keyframe = False
+        size = 160
+
+    class _FakeCC:
+        thread_count = 0
+        options: dict[str, str] = {}
+        skip_frame = ""
+
+        def decode(self, _pkt: Any) -> list[Any]:
+            raise AssertionError("аудио-пакеты не должны попадать в видеодекодер")
+
+    class _FakeContainer:
+        def __init__(self) -> None:
+            self.streams = types.SimpleNamespace(video=[types.SimpleNamespace(index=0, codec_context=_FakeCC())])
+
+        def demux(self) -> Any:
+            while True:
+                yield _AudioOnlyPkt()
+
+        def close(self) -> None:
+            pass
+
+    def fake_open(_url: str, *, options: dict[str, Any], **_kw: Any) -> _FakeContainer:
+        open_opts.append(dict(options))
+        return _FakeContainer()
+
+    monkeypatch.setitem(sys.modules, "av", types.SimpleNamespace(open=fake_open))
+
+    async def _run() -> None:
+        spec = ReaderSpec(
+            key="sub", stream="cam_audio_only", record_dir=None, detect_fps=5.0,
+            person_width=None, person_ratio=1, preview_dir=None, latest=False, keyframes_only=False,
+        )
+        reader = video_av.AvReader(
+            spec, recorder_preview.PreviewTune(), video_av.tune_of(None),
+            load_key="cam:a:sub", loop=asyncio.get_running_loop(), np=np,
+            on_motion_frame=lambda _g, _b: None, on_latest=None, on_progress=lambda: None,
+        )
+        reader.start()
+        await asyncio.sleep(0.05)
+        assert open_opts and open_opts[0].get("allowed_media_types") == "video"
+        reader.stop()
+        await asyncio.wait_for(reader.done.wait(), timeout=2.0)
+        reader.join(2.0)
+        assert not reader.is_alive()
+
+        # AvRunner не должен запускать второй поток, пока предыдущий ещё жив (`is_alive() == True`).
+        spawns = [0]
+        alive = [True]
+
+        class _StuckReader:
+            def __init__(self) -> None:
+                self.done = asyncio.Event()
+                self.error = ""
+
+            def start(self) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+            def is_alive(self) -> bool:
+                return alive[0]
+
+            def join(self, _timeout: float = 5.0) -> None:
+                pass
+
+        async def spawn() -> Any:
+            spawns[0] += 1
+            return _StuckReader()
+
+        runner = video_av.AvRunner("cam:stuck:sub", stall_s=0.05, restart_s=0.02, scan_s=0.02)
+        task = asyncio.create_task(runner.run(spawn, lambda: asyncio.sleep(0, result=0.0)))
+        await asyncio.sleep(0.25)
+        assert spawns[0] == 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
     asyncio.run(_run())

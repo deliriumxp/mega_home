@@ -314,6 +314,9 @@ class AvReader:
     def stop(self) -> None:
         self.stop_ev.set()
 
+    def is_alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
     def join(self, timeout: float = 5.0) -> None:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout)
@@ -325,8 +328,21 @@ class AvReader:
         container = None
         muxer = PreviewMuxer(av, self.spec.preview_dir, self.tune) if self.spec.preview_dir is not None else None
         try:
-            container = av.open(url, options={"rtsp_transport": "tcp", "timeout": "8000000"}, timeout=(8.0, 8.0))
+            # Подписываемся только на видео (`allowed_media_types=video`): без лишней пересылки аудио из go2rtc
+            # и без вечного зависания, когда камера перестаёт слать видео, но продолжает слать аудио (объект .90.250).
+            container = av.open(
+                url,
+                options={
+                    "rtsp_transport": "tcp",
+                    "allowed_media_types": "video",
+                    "timeout": "8000000",
+                    "probesize": "500000",
+                    "analyzeduration": "3000000",
+                },
+                timeout=(8.0, 8.0),
+            )
             st = container.streams.video[0]
+            st_idx = getattr(st, "index", None)
             cc = st.codec_context
             cc.thread_count = 1
             cc.options = {"skip_loop_filter": "all", "flags2": "+fast"}
@@ -395,9 +411,13 @@ class AvReader:
                         big_ref = AvFrameRef(fr, big_w, big_h, now_m) if need_big else None
                         self._loop.call_soon_threadsafe(self._on_motion, gray, big_ref)
 
-            for pkt in container.demux(st):
+            # `demux()` без фильтра по потоку: каждый пакет возвращается в Python, чтобы `stop_ev` проверялся
+            # даже если в потоке идут только аудио/метаданные без видео.
+            for pkt in container.demux():
                 if self.stop_ev.is_set():
                     break
+                if st_idx is not None and getattr(pkt, "stream_index", st_idx) != st_idx:
+                    continue
                 if pkt.dts is None:
                     continue
                 now_m = time.monotonic()
@@ -474,11 +494,21 @@ class AvRunner:
 
     async def run(self, spawn: Callable[[], Awaitable[AvReader]], tick: Callable[[], Awaitable[float]]) -> None:
         pause = self.restart_s
+        prev: AvReader | None = None
         while True:
+            # Не запускаем новый поток декодера поверх ещё живого старого (иначе утечка потоков и потребителей go2rtc).
+            if prev is not None and prev.is_alive():
+                await asyncio.get_running_loop().run_in_executor(None, prev.join, 5.0)
+                if prev.is_alive():
+                    await asyncio.sleep(5.0)
+                    continue
+            prev = None
             self._progressed = 0.0
             wait: float | None = None
             try:
-                await self._once(await spawn(), tick)
+                reader = await spawn()
+                prev = reader
+                await self._once(reader, tick)
             except asyncio.CancelledError:
                 raise
             except Refused as err:
