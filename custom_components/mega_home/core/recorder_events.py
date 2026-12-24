@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -49,8 +50,8 @@ class Mark:
     # Лёг ли кусок записи в окно; записано ли в файл то, что знаем сейчас.
     recorded: bool = False
     dirty: bool = True
-    # Метка открыта распознаванием номера без окна движения; закрывается вместе с уходом номера.
-    _plate_only: bool = False
+    # Метка открыта детектором без окна движения (номер, поза); закрывается, когда все её интервалы закрыты.
+    _standalone: bool = False
 
     @property
     def id(self) -> str:
@@ -108,7 +109,7 @@ class EventMarks:
     def open(self, at: float, picture: bytes | None) -> None:
         open_ = self._open()
         if open_ is not None:
-            open_._plate_only = False
+            open_._standalone = False
             return
         self.marks.append(Mark(at, picture=picture, has_frame=picture is not None))
         del self.marks[:-MAX_PENDING]
@@ -123,11 +124,24 @@ class EventMarks:
                     pairs[-1][1] = max(end_ms, int(pairs[-1][0] or end_ms))
             mark.dirty = True
 
-    def label(self, name: str, picture: bytes | None, at: float | None = None, score: float | None = None) -> None:
-        """Ярлык окну, которое идёт; его кадр — снимок ярлыка (участок с человеком), если он есть."""
+    def label(
+        self,
+        name: str,
+        picture: bytes | None,
+        at: float | None = None,
+        score: float | None = None,
+        *,
+        create: bool = False,
+    ) -> None:
+        """Ярлык окну, которое идёт (или новой отдельной метке при `create=True`); его кадр — снимок ярлыка."""
         mark = self._open()
         if mark is None:
-            return
+            if not create:
+                return
+            stamp = at if at is not None else time.time()
+            mark = Mark(stamp, picture=picture, has_frame=picture is not None, _standalone=True)
+            self.marks.append(mark)
+            del self.marks[:-MAX_PENDING]
         added = name not in mark.labels
         if added:
             mark.labels.append(name)
@@ -176,6 +190,8 @@ class EventMarks:
         start_ms = int(pairs[-1][0] or 0)
         pairs[-1][1] = max(int(at * 1000), start_ms)
         mark.dirty = True
+        if mark._standalone and not any(p and p[-1][1] is None for p in mark.spans.values()):
+            self.close(at)
 
     def update_picture(self, name: str, picture: bytes) -> None:
         """Обновить снимок открытой метки с ярлыком `name` (более чёткий кадр того же объекта)."""
@@ -255,7 +271,7 @@ class EventMarks:
             return
         mark = self._find_mark(at)
         if mark is None:
-            mark = Mark(at, picture=picture, has_frame=picture is not None, _plate_only=True)
+            mark = Mark(at, picture=picture, has_frame=picture is not None, _standalone=True)
             self.marks.append(mark)
             del self.marks[:-MAX_PENDING]
         changed = False
@@ -291,9 +307,6 @@ class EventMarks:
     def unmark_plate(self, at: float) -> None:
         """Закрыть открытый интервал распознанного номера на метке окна."""
         self.unlabel("plate", at)
-        mark = self._open()
-        if mark is not None and mark._plate_only:
-            self.close(at)
 
     def recorded(self, start: float, stop: float, pre_s: float, post_s: float) -> None:
         """Кусок записи `[start, stop]` лёг в хранилище: метки, чьё окно с запасом он задевает, — записанные."""

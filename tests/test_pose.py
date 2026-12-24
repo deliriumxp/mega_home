@@ -466,9 +466,14 @@ def test_pose_watch_публикует_события_устойчивой_по�
         # Короткое исчезновение (2 с < holdSec=4.0) не закрывает датчик.
         await pw._update_postures([], None, 103.1)  # noqa: SLF001
         assert len(emitted) == 1
+        assert pw.active_present() is True
+        # Дедлайн цикла держит активную позу на полный holdSec (101.1 + 4.0 = 105.1), а не обрывает на tailSec (3.0).
+        pw._bg_until = 104.1  # noqa: SLF001
+        assert pw._deadline() >= 105.1  # noqa: SLF001
         # После holdSec — чистое закрытие `stop`.
         await pw._update_postures([], None, 105.5)  # noqa: SLF001
         assert emitted[-1][0] == "pose_lying" and emitted[-1][1]["pose_lying"] == "stop"
+        assert pw.active_present() is False
 
     asyncio.run(run())
 

@@ -243,8 +243,29 @@ class PoseWatch:
             self._note_analytics([], time.monotonic())
             self._notify_live()
 
+    def active_present(self) -> bool:
+        """Есть активный человек в кадре по позам или подтверждённая поза (для удержания декодера)."""
+        if not self.bg_enabled:
+            return False
+        if any(st.get("active") for st in self._postures.values()):
+            return True
+        return bool(self._items) and time.monotonic() - self._updated_at <= max(self.tail_s, 4.5)
+
+    def is_rising(self) -> bool:
+        """Идёт подтверждение новой позы (нужны свежие кадры до истечения `confirm_s`)."""
+        return self.bg_enabled and any(not st.get("active") and int(st.get("hits") or 0) > 0 for st in self._postures.values())
+
     def _deadline(self) -> float:
-        return max(self._live_until, self._bg_until if self.bg_enabled else 0.0)
+        if not self.bg_enabled:
+            return self._live_until
+        # Держим цикл живым до истечения `hold_s` активных поз и хотя бы дольше `hold_key_max_gop_s` (3,5 с),
+        # чтобы при неподвижном человеке ключевой кадр успел прийти и продлить позу без ложного сброса.
+        posture_until = max(
+            (float(st.get("last") or 0.0) + self.hold_s for st in self._postures.values() if st.get("active")),
+            default=0.0,
+        )
+        present_until = (self._updated_at + max(self.tail_s, 4.5)) if self._items else 0.0
+        return max(self._live_until, self._bg_until, posture_until, present_until)
 
     def _pick_local_frame(self) -> tuple[Any, float, float] | None:
         fresh_fn = getattr(self.pipe, "fresh_frame", None)

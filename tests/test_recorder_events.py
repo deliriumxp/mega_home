@@ -377,3 +377,25 @@ def test_распознанное_лицо_заменяет_кадр_пишет_
     assert rows[0]["spans"]["face"] == [[int((BASE + 100) * 1000), int((BASE + 105) * 1000)]]
     anna_pic = recorder_events.picture(camera.index.root, rows[0]["id"])
     assert anna_pic is not None and anna_pic.read_bytes() == b"anna-late"
+
+
+def test_отдельная_метка_позы_открывается_без_движения_и_закрывается_при_уходе_всех_поз(tmp_path: Path) -> None:
+    camera = _camera(tmp_path)
+    # Нет открытого окна движения — create=True открывает отдельную метку и сохраняет кадр и интервал позы.
+    camera.events.label("pose_sitting", b"sit-jpg", BASE + 10, score=0.88, create=True)
+    camera.events.label("pose_standing", b"stand-jpg", BASE + 12, score=0.91, create=True)
+    camera.events.recorded(BASE, BASE + 30, camera.spec.pre_s, camera.spec.post_s)
+    # Закрытие одной позы не закрывает метку, пока вторая ещё активна.
+    camera.events.unlabel("pose_sitting", BASE + 15)
+    assert camera.events._open() is not None  # noqa: SLF001
+    # Когда все интервалы отдельной метки закрыты — метка закрывается сама.
+    camera.events.unlabel("pose_standing", BASE + 20)
+    assert camera.events._open() is None  # noqa: SLF001
+    _flush(camera)
+    [row] = recorder_events.read(camera.index.root, BASE - 60, BASE + 60)
+    assert set(row["labels"]) == {"pose_sitting", "pose_standing"}
+    assert row["stop"] == int((BASE + 20) * 1000)
+    assert row["spans"]["pose_sitting"] == [[int((BASE + 10) * 1000), int((BASE + 15) * 1000)]]
+    assert row["spans"]["pose_standing"] == [[int((BASE + 12) * 1000), int((BASE + 20) * 1000)]]
+    pic = recorder_events.picture(camera.index.root, row["id"])
+    assert pic is not None and pic.read_bytes() == b"stand-jpg"

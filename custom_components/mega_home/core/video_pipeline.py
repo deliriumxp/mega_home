@@ -210,7 +210,11 @@ class CameraPipeline:
             self.note_live_change()
             if self.record is not None:
                 score = data.get("score")
-                self.record.events.label(event, file[1] if file else None, time.time(), float(score) if isinstance(score, (int, float)) else None)
+                num_score = float(score) if isinstance(score, (int, float)) else None
+                if event.startswith("pose_"):
+                    self.record.events.label(event, file[1] if file else None, time.time(), num_score, create=True)
+                else:
+                    self.record.events.label(event, file[1] if file else None, time.time(), num_score)
         elif state == "stop":
             if event == "person":
                 self._person_active = False
@@ -549,11 +553,20 @@ class CameraPipeline:
             is_motion_active=(lambda r=run: r.active and r.moving > 0) if run is not None else (lambda: False),
             is_motion_probe=(lambda r=run: (not r.active) and r.moving > 0) if run is not None else (lambda: False),
             is_watching=lambda: time.monotonic() < self._live_until,
-            is_present=(lambda r=run: any(w.present for w in r.watches.values())) if run is not None else (lambda: False),
-            is_rising=(lambda r=run: any(not w.present and w.hits > 0 for w in r.watches.values())) if run is not None else (lambda: False),
+            is_present=(
+                lambda r=run: any(w.present for w in r.watches.values()) or self.poses.active_present()
+            ) if run is not None else self.poses.active_present,
+            is_rising=(
+                lambda r=run: any(not w.present and w.hits > 0 for w in r.watches.values()) or self.poses.is_rising()
+            ) if run is not None else self.poses.is_rising,
             has_active_state=(
-                lambda r=run: r.active or r.moving > 0 or any(w.present for w in r.watches.values()) or time.monotonic() < self._live_until
-            ) if run is not None else (lambda: False),
+                lambda r=run: r.active
+                or r.moving > 0
+                or any(w.present for w in r.watches.values())
+                or self.poses.active_present()
+                or self.poses.is_rising()
+                or time.monotonic() < self._live_until
+            ) if run is not None else (lambda: self.poses.active_present() or self.poses.is_rising() or time.monotonic() < self._live_until),
         )
         self._av_readers[spec.key] = reader
         return reader
