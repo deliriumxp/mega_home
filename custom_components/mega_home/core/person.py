@@ -214,14 +214,19 @@ def _box_iou(a: Box, b: Box) -> float:
 
 
 def _distinct_people(candidates: list[tuple[float, Box]]) -> list[Box]:
-    """Убираем повторные рамки одного человека от разных ячеек и масштабов только для показа."""
+    """Убираем повторные и вложенные рамки одного человека от разных ячеек и масштабов."""
     kept: list[Box] = []
     for _, box in sorted(candidates, key=lambda pair: -pair[0]):
         x, y, r, b = box
+        area_a = max(0.0, (r - x) * (b - y))
         for left, top, right, bottom in kept:
-            overlap = max(0, min(r, right) - max(x, left)) * max(0, min(b, bottom) - max(y, top))
-            union = (r - x) * (b - y) + (right - left) * (bottom - top) - overlap
-            if overlap > 0.45 * union:
+            overlap = max(0.0, min(r, right) - max(x, left)) * max(0.0, min(b, bottom) - max(y, top))
+            if overlap <= 0.0:
+                continue
+            area_b = max(0.0, (right - left) * (bottom - top))
+            union = area_a + area_b - overlap
+            min_area = min(area_a, area_b)
+            if (union > 0.0 and overlap > 0.38 * union) or (min_area > 0.0 and overlap >= 0.65 * min_area):
                 break
         else:
             kept.append(box)

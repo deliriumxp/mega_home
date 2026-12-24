@@ -193,6 +193,43 @@ def _normalize_person_boxes(raw_boxes: list[Any], w_px: int, h_px: int) -> list[
     return out
 
 
+def _pose_dup(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Проверить, описывают ли два скелета одного и того же человека (по пересечению рамок или общим суставам)."""
+    ba, bb = a["box"], b["box"]
+    ox = max(0.0, min(ba[0] + ba[2], bb[0] + bb[2]) - max(ba[0], bb[0]))
+    oy = max(0.0, min(ba[1] + ba[3], bb[1] + bb[3]) - max(ba[1], bb[1]))
+    inter = ox * oy
+    if inter > 0.0:
+        area_a = ba[2] * ba[3]
+        area_b = bb[2] * bb[3]
+        union = area_a + area_b - inter
+        min_area = min(area_a, area_b)
+        if (union > 0.0 and inter / union >= 0.35) or (min_area > 0.0 and inter / min_area >= 0.60):
+            return True
+    ka, kb = a.get("kpts") or (), b.get("kpts") or ()
+    dists = [
+        math.hypot(pa[0] - pb[0], pa[1] - pb[1])
+        for pa, pb in zip(ka, kb)
+        if pa[2] >= 0.35 and pb[2] >= 0.35
+    ]
+    if len(dists) >= 3:
+        dists.sort()
+        if dists[len(dists) // 2] < 0.075:
+            return True
+    return False
+
+
+def _dedup_poses(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if len(results) <= 1:
+        return results
+    kept: list[dict[str, Any]] = []
+    for item in sorted(results, key=lambda r: -float(r.get("score") or 0.0)):
+        if any(_pose_dup(item, other) for other in kept):
+            continue
+        kept.append(item)
+    return kept
+
+
 def detect_poses(
     np: Any,
     model: dict[str, Any],
@@ -203,6 +240,7 @@ def detect_poses(
     person_boxes: list[Any] | None = None,
     person_model: dict[str, Any] | None = None,
     tighten_box: bool = False,
+    min_score: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Найти людей и 17 ключевых точек COCO → `[{box: [x,y,w,h], score, kpts: [[x,y,c], ...]}]`."""
     src, w_px, h_px, is_pil = person.open_frame(frame)
@@ -255,12 +293,14 @@ def detect_poses(
         raw_box = [round(x0 * inv_w, 4), round(y0 * inv_h, 4), round((x1 - x0) * inv_w, 4), round((y1 - y0) * inv_h, 4)]
         top_conf = sorted((float(c) for c in conf), reverse=True)[:5]
         pose_score = sum(top_conf) / max(len(top_conf), 1)
+        if min_score > 0.0 and (pose_score < min_score or sum(1 for c in conf if float(c) >= 0.30) < 3):
+            continue
         results.append({
             "box": _kpts_box(kpts, raw_box) if tighten_box else raw_box,
             "score": round(pose_score, 3),
             "kpts": kpts,
         })
-    return results
+    return _dedup_poses(results)
 
 
 class PoseBoxTracker:
@@ -361,15 +401,15 @@ def detect_poses_tracked(
     """Оценка поз с трекингом рамки и мгновенным откатом на `YOLOX` в том же кадре при потере."""
     ts = time.monotonic() if now is None else now
     if person_boxes is not None:
-        poses = detect_poses(np, model, frame, threshold=threshold, max_people=max_people, person_boxes=person_boxes)
+        poses = detect_poses(np, model, frame, threshold=threshold, max_people=max_people, person_boxes=person_boxes, min_score=0.28)
         tracker.update(poses, ts, full=True, video_ts=video_ts)
         return poses, False
     predicted = tracker.predict(ts, video_ts=video_ts)
     if predicted is not None:
-        poses = detect_poses(np, model, frame, threshold=threshold, max_people=max_people, person_boxes=predicted, tighten_box=True)
+        poses = detect_poses(np, model, frame, threshold=threshold, max_people=max_people, person_boxes=predicted, tighten_box=True, min_score=0.28)
         if tracker.valid(poses, len(predicted)):
             tracker.update(poses, ts, full=False, video_ts=video_ts)
             return poses, True
-    poses = detect_poses(np, model, frame, threshold=threshold, max_people=max_people, person_model=person_model)
+    poses = detect_poses(np, model, frame, threshold=threshold, max_people=max_people, person_model=person_model, min_score=0.28)
     tracker.update(poses, ts, full=True, video_ts=video_ts)
     return poses, False

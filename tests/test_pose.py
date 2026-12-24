@@ -564,3 +564,30 @@ def test_analyze_tracker_удерживает_сидящего_через_keep_t
     )
     frame_analyze.analyze_jpeg(np, raw, {"person", "pose"}, tracker=tr, video_ts=5.25)
     assert tr.prev_people == [(0.1, 0.1, 0.3, 0.8)]
+
+
+def test_дедупликация_вложенных_рамок_людей_и_дублирующихся_скелетов() -> None:
+    from mega_home.core import live_boxes, person as person_mod
+
+    # Реальный случай с объекта: полная рамка и вложенный фрагмент плеча (IoU=0.43 < 0.45, IoMin=0.98).
+    kept = person_mod._distinct_people([  # noqa: SLF001
+        (0.65, (38.1, 72.4, 54.6, 100.0)),
+        (0.42, (39.9, 71.9, 48.6, 95.4)),
+        (0.70, (70.0, 10.0, 85.0, 50.0)),
+    ])
+    assert len(kept) == 2
+
+    # Дублирующийся скелет на том же человеке (слабый score и перекрытие) отбрасывается.
+    kpts_a = [[0.45, 0.85, 0.7]] * 17
+    kpts_b = [[0.44, 0.86, 0.5]] * 17
+    deduped = pose._dedup_poses([  # noqa: SLF001
+        {"box": [0.381, 0.724, 0.165, 0.276], "score": 0.54, "kpts": kpts_a},
+        {"box": [0.399, 0.719, 0.087, 0.235], "score": 0.19, "kpts": kpts_b},
+    ])
+    assert len(deduped) == 1
+    assert deduped[0]["score"] == 0.54
+
+    # BoxTracker не дублирует вложенные рамки и снимает удержанный призрак при совпадении со свежей рамкой.
+    bt = live_boxes.BoxTracker()
+    bt.update([[0.381, 0.724, 0.165, 0.276], [0.399, 0.719, 0.087, 0.235]], 10.0, 1.0, 5.0)
+    assert len(bt.current(10.0)) == 1

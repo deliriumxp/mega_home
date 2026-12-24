@@ -154,7 +154,7 @@ def analyze_jpeg(
             cand = pose.detect_poses(
                 np, pose_model, img_rgb,
                 threshold=pose_threshold, max_people=pose_max_people,
-                person_boxes=predicted, tighten_box=True,
+                person_boxes=predicted, tighten_box=True, min_score=0.28,
             )
             if active_pose_tracker.valid(cand, len(predicted)):
                 active_pose_tracker.update(cand, now_m, full=False, video_ts=video_ts)
@@ -250,6 +250,7 @@ def analyze_jpeg(
                 threshold=pose_threshold,
                 max_people=pose_max_people,
                 person_boxes=pose_people,
+                min_score=0.28,
             )
             if active_pose_tracker is not None:
                 active_pose_tracker.update(found_poses, now_m, full=True, video_ts=video_ts)

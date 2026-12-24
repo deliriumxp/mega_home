@@ -755,6 +755,12 @@ def test_размер_ядра_не_растёт_прикладной_логик
     удержание фоновых поз при присутствии человека в `pose_watch.py`, сеансовый `AnalyzeTracker` с
     гистерезисом удержания сидящих и сбросом на перемотке в `frame_analyze.py`/`recorder_events_api.py`.
     Замер — 22 239; планка — +42.
+    ⚠ 22 281 → 22 389 (0.8.3–0.8.4, исправления ревью и дедупликация дублей/вложенных рамок и скелетов),
+    п. 2 закрытого списка — потокобезопасная блокировка и LRU для `AnalyzeTracker` в `recorder_events_api.py`,
+    сброс трекера на паузе и сохранение полных рамок в `frame_analyze.py`, монотонные метки пустых строк в
+    `video_pipeline.py`, отсечение вложенных дублей рамок и слабых/перекрывающихся скелетов в `person.py`,
+    `pose.py` и `live_boxes.py`.
+    Замер — 22 347; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 22281
+    assert total <= 22389
