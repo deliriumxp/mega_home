@@ -37,6 +37,7 @@ from .video_reader import ReaderSpec, _height_16x9
 
 _AV_OK: bool | None = None
 _MAX_QUEUE = 12
+_MAX_LIVE_QUEUE = 2
 
 _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "idle_after_s": ("idleAfterSec", 8.0, 2.0, 60.0, False),
@@ -190,10 +191,16 @@ def _y_plane_to_motion(np: Any, frame: Any) -> bytes:
     return img.filter(ImageFilter.BoxBlur(1)).tobytes()
 
 
+def _to_rgb(src: Any, width: int, height: int) -> Any:
+    if hasattr(src, "reformat"):
+        return src.reformat(width=width, height=height, format="rgb24").to_ndarray()
+    return src
+
+
 def _encode_jpeg(src: Any, width: int, height: int, quality: int = 82) -> bytes:
     from PIL import Image  # noqa: PLC0415
 
-    rgb = src.reformat(width=width, height=height, format="rgb24").to_ndarray() if hasattr(src, "reformat") else src
+    rgb = _to_rgb(src, width, height)
     img = Image.fromarray(rgb, mode="RGB")
     if img.width != width or img.height != height:
         img = img.resize((width, height), getattr(Image, "Resampling", Image).BILINEAR)
@@ -208,13 +215,14 @@ class AvReader:
     def __init__(
         self, spec: ReaderSpec, tune: PreviewTune, adaptive: Any, *, load_key: str, loop: asyncio.AbstractEventLoop, np: Any,
         on_motion_frame: Callable[[bytes, Any | None], None] | None, on_latest: Callable[[Callable[[], bytes]], None] | None,
-        on_progress: Callable[[], None], can_enqueue: Callable[[], bool] = lambda: True,
+        on_progress: Callable[[], None], on_raw: Callable[[Callable[[], Any]], None] | None = None,
+        can_enqueue: Callable[[], bool] = lambda: True,
         is_motion_active: Callable[[], bool] = lambda: False, is_watching: Callable[[], bool] = lambda: False,
         is_present: Callable[[], bool] = lambda: False,
     ) -> None:
         self.spec, self.tune, self.adaptive = spec, tune, adaptive
         self.load_key, self._loop, self._np = load_key, loop, np
-        self._on_motion, self._on_latest, self._on_progress, self._can_enqueue = on_motion_frame, on_latest, on_progress, can_enqueue
+        self._on_motion, self._on_latest, self._on_raw, self._on_progress, self._can_enqueue = on_motion_frame, on_latest, on_raw, on_progress, can_enqueue
         self._is_motion_active, self._is_watching, self._is_present = is_motion_active, is_watching, is_present
         self.stop_ev, self.done, self.error = threading.Event(), asyncio.Event(), ""
         self._thread: threading.Thread | None = None
@@ -267,7 +275,9 @@ class AvReader:
                     muxer.push(fr, time.time())
                 need_det = self._on_motion is not None and (force_det or (now_m - last_det_at >= det_step * 0.85)) and self._can_enqueue()
                 need_big = need_det and self.spec.person_width is not None and (det_count % self.spec.person_ratio == 0)
-                need_lf = self._on_latest is not None and (now_m - last_latest_at >= 0.95 / self.spec.latest_fps)
+                # При живом просмотре обновляем ленивый кадр с частотой декодера (0% CPU вхолостую), чтобы позы не ждали 2 с.
+                lf_fps = max(self.spec.latest_fps, self.spec.detect_fps or 4.0) if self._is_watching() else self.spec.latest_fps
+                need_lf = self._on_latest is not None and (now_m - last_latest_at >= 0.95 / lf_fps)
                 rgb: Any = None
                 if need_big:
                     # Приводим к 16:9 до детекции и кропа: субпотоки D1 (704×576) сжаты по ширине.
@@ -278,6 +288,8 @@ class AvReader:
                     # Держим лёгкую ссылку на `AVFrame` (или готовый `rgb`): в покое 0% затрат на YUV→RGB и JPEG.
                     src = rgb if rgb is not None else fr
                     self._loop.call_soon_threadsafe(self._on_latest, lambda s=src, w=lw, h=lh: _encode_jpeg(s, w, h))
+                    if self._on_raw is not None:
+                        self._loop.call_soon_threadsafe(self._on_raw, lambda s=src, w=lw, h=lh: _to_rgb(s, w, h))
                 if need_det and self._on_motion is not None:
                     last_det_at = now_m
                     gray = _y_plane_to_motion(self._np, fr)

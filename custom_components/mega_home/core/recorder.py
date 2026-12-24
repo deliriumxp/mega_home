@@ -116,6 +116,8 @@ class Recorder:
         self.face_sem = asyncio.Semaphore(1)
         self.plate_sem = asyncio.Semaphore(1)
         self.detect_sem = asyncio.Semaphore(1)
+        self.pose_sem = asyncio.Semaphore(1)
+        self.analyze_sem = asyncio.Semaphore(1)
 
     def sinks(self) -> list[RecordSink]:
         """Запись всех камер — делят память кэша (`RecordSink.guard_once`) и уборку."""

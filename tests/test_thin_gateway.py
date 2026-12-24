@@ -719,6 +719,12 @@ def test_размер_ядра_не_растёт_прикладной_логик
     (`core/nn.py`, `core/native_graph.py`), вырез ROI по движению в `core/plate.py` (`roiMaxFrac`), общий декод
     кадра и исправление склейки списков рамок в `core/frame_analyze.py`.
     Замер — 20 994; планка — +42.
+    ⚠ 21 036 → 21 126 (0.7.52, снижение задержки рамок и поз в живом просмотре и архиве), п. 2 закрытого списка —
+    ленивый сырой RGB-кадр без лишнего JPEG (`latest_frame.py`, `video_av.py`), обновление кадра на частоте
+    декодера при живом просмотре и лимит очереди `_MAX_LIVE_QUEUE` (`video_pipeline.py`), переиспользование свежих
+    рамок людей в `pose_watch.py`, отдельные семафоры `pose_sem`/`analyze_sem` (`recorder.py`), выбор быстрой
+    модели на ARM в `frame_analyze.py`, флаг `watch=0` и отдача `steps`/`stepMs` в `recorder_events_api.py`.
+    Замер — 21 084; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 21036
+    assert total <= 21126

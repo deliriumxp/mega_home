@@ -13,10 +13,10 @@ from .const import LOGGER
 if TYPE_CHECKING:
     from .video_pipeline import CameraPipeline
 
-_DEFAULT_STEP_S = 0.6 if pose._IS_ARM else 0.4
+_DEFAULT_STEP_S = 0.5
 _DEFAULT_TTL_S = 4.0
 _DEFAULT_THR = 0.25
-_MIN_PACE_MULT = 1.25
+_MIN_PACE_MULT = 1.15
 
 
 def _num(cfg: dict[str, Any], key: str, default: float, lo: float, hi: float) -> float:
@@ -29,14 +29,15 @@ def _num(cfg: dict[str, Any], key: str, default: float, lo: float, hi: float) ->
 
 def _infer(
     np: Any,
-    raw: bytes,
+    raw: Any,
     size: tuple[int, int] | None,
     threshold: float,
     max_people: int = pose.DEFAULT_MAX_PEOPLE,
+    person_boxes: list[Any] | None = None,
 ) -> tuple[list[dict[str, Any]], float]:
     t0 = time.thread_time()
     model = pose.load(np, size=size)
-    items = pose.detect_poses(np, model, raw, threshold=threshold, max_people=max_people)
+    items = pose.detect_poses(np, model, raw, threshold=threshold, max_people=max_people, person_boxes=person_boxes)
     return items, time.thread_time() - t0
 
 
@@ -106,15 +107,20 @@ class PoseWatch:
             last_stamp = 0.0
             while time.monotonic() < self._live_until:
                 began = time.monotonic()
-                shot = self.pipe.latest()
+                latest_raw = getattr(self.pipe, "latest_raw", None)
+                shot = latest_raw() if latest_raw is not None else self.pipe.latest()
                 if shot is None:
                     shot = await self.pipe.hi_res_jpeg(timeout_s=2.0)
                 elapsed = 0.0
                 if shot and shot[1] != last_stamp and time.time() - shot[1] < max(self.ttl_s, 5.0):
                     raw, last_stamp = shot
-                    async with rec.face_sem:
+                    recent_boxes = getattr(self.pipe, "recent_person_boxes", None)
+                    pboxes = recent_boxes(min(self.step_s, 0.35)) if recent_boxes is not None else None
+                    sem = getattr(rec, "pose_sem", rec.face_sem)
+                    async with sem:
                         t0 = time.monotonic()
-                        items, spent = await rec.env.run(_infer, np, raw, self.size, self.threshold, self.max_people)
+                        extra = (pboxes,) if pboxes is not None else ()
+                        items, spent = await rec.env.run(_infer, np, raw, self.size, self.threshold, self.max_people, *extra)
                         elapsed = time.monotonic() - t0
                     host_load.spent(f"pose:{self.pipe.plan.id}", spent)
                     if time.monotonic() >= self._live_until:

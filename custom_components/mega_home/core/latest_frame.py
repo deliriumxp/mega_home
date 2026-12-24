@@ -43,20 +43,30 @@ class LatestFrame:
         self._buffer = bytearray()
         self._last: tuple[bytes, float] | None = None
         self._lazy: tuple[Callable[[], bytes], float] | None = None
+        self._raw_last: tuple[object, float] | None = None
+        self._raw_lazy: tuple[Callable[[], object], float] | None = None
 
     def put(self, jpeg: bytes) -> None:
         """Записать готовый кадр без повторного поиска маркеров."""
         self._lazy = None
+        self._raw_lazy = None
+        self._raw_last = None
         self._last = (jpeg, time.time())
 
     def put_lazy(self, encode: Callable[[], bytes]) -> None:
         """Записать ленивый кадр: сжимается в JPEG только при реальном чтении `jpeg()`."""
         self._lazy = (encode, time.time())
 
+    def put_raw(self, decode: Callable[[], object]) -> None:
+        """Записать ленивый сырой кадр RGB: читается без лишнего сжатия/декода JPEG."""
+        self._raw_lazy = (decode, time.time())
+
     def at(self) -> float | None:
         """Время последнего кадра без принудительного сжатия JPEG (для `state()`)."""
         if self._lazy is not None:
             return self._lazy[1]
+        if self._raw_lazy is not None:
+            return self._raw_lazy[1]
         return self._last[1] if self._last is not None else None
 
     def feed(self, chunk: bytes) -> bool:
@@ -65,6 +75,8 @@ class LatestFrame:
         found = False
         while (frame := pop_frame(self._buffer)) is not None:
             self._lazy = None
+            self._raw_lazy = None
+            self._raw_last = None
             self._last = (frame, time.time())
             found = True
         return found
@@ -81,6 +93,24 @@ class LatestFrame:
             if raw:
                 self._last = (raw, ts)
         return self._last
+
+    def rgb(self) -> tuple[object, float] | None:
+        """Последний сырой RGB-кадр (если свежее JPEG), иначе JPEG-байты."""
+        jpeg_ts = self._lazy[1] if self._lazy is not None else (self._last[1] if self._last is not None else 0.0)
+        raw_ts = self._raw_lazy[1] if self._raw_lazy is not None else (self._raw_last[1] if self._raw_last is not None else 0.0)
+        if raw_ts >= jpeg_ts - 0.05 and (self._raw_lazy is not None or self._raw_last is not None):
+            if self._raw_lazy is not None:
+                decode, ts = self._raw_lazy
+                self._raw_lazy = None
+                try:
+                    arr = decode()
+                except Exception:  # noqa: BLE001
+                    return self._raw_last or self.jpeg()
+                if arr is not None:
+                    self._raw_last = (arr, ts)
+            if self._raw_last is not None:
+                return self._raw_last
+        return self.jpeg()
 
 
 async def read_jpeg(reader: asyncio.StreamReader, buf: bytearray) -> bytes:

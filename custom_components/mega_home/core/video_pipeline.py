@@ -95,6 +95,7 @@ class CameraPipeline:
         self._person_active, self._active_objects = False, set()
         self._active_frames: dict[str, dict[str, Any]] = {}
         self._person_tracker = BoxTracker()
+        self._person_boxes_at = 0.0
         self._live_until = 0.0
         self._box_ttl_s = motion._number(opts, "boxTtlSec", 5.0, 1.0, 30.0)
         self._box_hold_s = motion._number(opts, "boxHoldSec", 0.0, 0.0, 10.0)
@@ -104,6 +105,17 @@ class CameraPipeline:
 
     def latest(self) -> tuple[bytes, float] | None:
         return self.frame.jpeg()
+
+    def latest_raw(self) -> tuple[Any, float] | None:
+        return self.frame.rgb()
+
+    def recent_person_boxes(self, max_age_s: float = 0.35) -> list[list[float]] | None:
+        if not self._people_enabled:
+            return None
+        now = time.monotonic()
+        if now - self._person_boxes_at > max_age_s:
+            return None
+        return self._person_tracker.current(now) or None
 
     async def hi_res_jpeg(self, timeout_s: float = 3.0) -> tuple[bytes, float] | None:
         """Свежий кадр основного потока по событию (каскад: sub 24/7 + main по движению для номеров/дальних лиц).
@@ -235,7 +247,9 @@ class CameraPipeline:
              round(float(r - x) / motion.WIDTH, 4), round(float(b - y) / motion.HEIGHT, 4)]
             for x, y, r, b in boxes if r > x and b > y
         ]
-        if self._person_tracker.update(norm, time.monotonic(), self._box_hold_s, self._box_ttl_s):
+        now = time.monotonic()
+        self._person_boxes_at = now
+        if self._person_tracker.update(norm, now, self._box_hold_s, self._box_ttl_s):
             self.note_live_change()
 
     def live_detect(self, *, watch: bool = False, pose: bool = False) -> dict[str, Any]:
@@ -451,8 +465,11 @@ class CameraPipeline:
             spec, self.rec.preview, video_av.tune_of(params), load_key=load_key, loop=loop, np=np,
             on_motion_frame=(lambda g, b, q=queue: q.put_nowait((g, b))) if queue is not None else None,
             on_latest=self.frame.put_lazy if spec.latest else None,
+            on_raw=self.frame.put_raw if spec.latest else None,
             on_progress=lambda: self._mark(spec.key),
-            can_enqueue=(lambda q=queue: q.qsize() < video_av._MAX_QUEUE) if queue is not None else (lambda: True),
+            can_enqueue=(
+                lambda q=queue: q.qsize() < (video_av._MAX_LIVE_QUEUE if time.monotonic() < self._live_until else video_av._MAX_QUEUE)
+            ) if queue is not None else (lambda: True),
             is_motion_active=(lambda r=run: r.active or r.moving > 0) if run is not None else (lambda: False),
             is_watching=lambda: time.monotonic() < self._live_until,
             is_present=(lambda r=run: any(w.present for w in r.watches.values())) if run is not None else (lambda: False),
@@ -535,6 +552,7 @@ class CameraPipeline:
             run.close()
             self._active_frames.clear()
             self._person_tracker.clear()
+            self._person_boxes_at = 0.0
             self.note_live_change()
             self.rec.running(self.plan.id, SOURCE, False)
         for item in self._consumers.pop(key, []):

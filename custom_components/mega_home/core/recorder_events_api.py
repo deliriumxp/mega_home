@@ -74,6 +74,23 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
         cache = "no-store" if still_open else "private, max-age=31536000, immutable"
         return web.Response(body=body, content_type="image/jpeg", headers={"Cache-Control": cache})
 
+    def _camera_step_ms(pipe: Any) -> int:
+        params = pipe.plan.detect.params if getattr(pipe, "plan", None) and pipe.plan.detect else {}
+        candidates = (
+            (params.get("person") or {}).get("liveStepSec") if isinstance(params.get("person"), dict) else None,
+            (params.get("pose") or {}).get("stepSec") if isinstance(params.get("pose"), dict) else None,
+            (params.get("face") or {}).get("stepSec") if isinstance(params.get("face"), dict) else None,
+            (params.get("plate") or {}).get("burstStepSec") if isinstance(params.get("plate"), dict) else None,
+        )
+        for raw_val in candidates:
+            try:
+                sec = float(raw_val)  # type: ignore[arg-type]
+                if 0.15 <= sec <= 5.0:
+                    return int(round(sec * 1000))
+            except (TypeError, ValueError):
+                continue
+        return 500
+
     async def live_detect(request: web.Request) -> web.Response:
         camera = request.query.get("camera", "")
         if not camera:
@@ -88,14 +105,18 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
             wait = min(max(float(wait_raw or 0.0), 0.0), 3.0)
         except ValueError:
             after, wait = None, 0.0
-        pose_on = request.query.get("pose") in ("1", "true")
+        watch_on = request.query.get("watch") not in ("0", "false")
+        pose_on = watch_on and request.query.get("pose") in ("1", "true")
         if after is not None and wait > 0.0 and after == pipeline.live_seq:
-            pipeline.touch_live_watch(pose=pose_on)
+            if watch_on:
+                pipeline.touch_live_watch(pose=pose_on)
             await pipeline.wait_live(after, wait)
-        return web.json_response(pipeline.live_detect(watch=True, pose=pose_on), headers={"Cache-Control": "no-store"})
+        return web.json_response(pipeline.live_detect(watch=watch_on, pose=pose_on), headers={"Cache-Control": "no-store"})
 
     async def analyze_kinds(_request: web.Request) -> web.Response:
-        return web.json_response({"kinds": frame_analyze.available_kinds()}, headers={"Cache-Control": "no-store"})
+        pipes = getattr(recorder, "pipelines", None) or {}
+        steps = {cid: _camera_step_ms(pipe) for cid, pipe in pipes.items()}
+        return web.json_response({"kinds": frame_analyze.available_kinds(), "steps": steps}, headers={"Cache-Control": "no-store"})
 
     async def analyze_frame(request: web.Request) -> web.Response:
         raw = await request.read()
@@ -107,12 +128,17 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
             return web.json_response({}, headers={"Cache-Control": "no-store"})
         cam = request.query.get("camera", "")
         pipe = recorder.pipelines.get(cam) if cam else None
+        params = pipe.plan.detect.params if pipe is not None and pipe.plan.detect else {}
+        p_cfg = params.get("person") if isinstance(params.get("person"), dict) else {}
+        p_variant = p_cfg.get("model") if isinstance(p_cfg.get("model"), str) else None
         np = await recorder.env.run(nn.import_numpy)
-        async with recorder.face_sem:
+        sem = getattr(recorder, "analyze_sem", recorder.face_sem)
+        async with sem:
             try:
                 fn = functools.partial(
                     frame_analyze.analyze_jpeg, np, raw, kinds,
                     face_profiles=recorder.faces, known_plates=recorder.plates,
+                    person_variant=p_variant,
                     face_tune=pipe.faces.tune if pipe is not None else None,
                     plate_tune=pipe.plates.tune if pipe is not None else None,
                     pose_threshold=pipe.poses.threshold if pipe is not None else 0.25,
@@ -123,6 +149,8 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
             except (OSError, ValueError):
                 return web.json_response({"error": "некорректное изображение"}, status=400)
         host_load.spent(f"analyze:{cam or 'frame'}", spent)
+        if pipe is not None:
+            data = {**data, "stepMs": _camera_step_ms(pipe)}
         return web.json_response(data, headers={"Cache-Control": "no-store"})
 
     app.router.add_get("/events", events)

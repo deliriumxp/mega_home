@@ -71,6 +71,7 @@ def analyze_jpeg(
     face_profiles: tuple[dict[str, Any], ...] = (),
     known_plates: dict[str, dict[str, str]] | None = None,
     person_threshold: float = 0.35,
+    person_variant: str | None = None,
     face_tune: Any = None,
     plate_tune: Any = None,
     pose_threshold: float = 0.25,
@@ -88,7 +89,8 @@ def analyze_jpeg(
     pose_people: list[tuple[float, float, float, float]] | None = None
 
     if (want_person or want_pose) and person.MODEL.is_file():
-        pmodel = person.load(np, variant="fast" if (not want_person and pose._IS_ARM) else "accurate")
+        variant = person_variant or ("fast" if pose._IS_ARM else "accurate")
+        pmodel = person.load(np, variant=variant)
         found_people: list[tuple[float, float, float, float]] = []
         thr = min(person_threshold, pose_threshold) if want_pose else person_threshold
         person.detect_objects(

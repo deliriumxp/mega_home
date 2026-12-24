@@ -225,3 +225,141 @@ def test_touch_live_watch_без_pose_не_гасит_активное_набл�
     pipe.touch_live_watch(pose=False)
     assert len(pipe.poses.live_items()) == 1
     assert pipe.poses._live_until > time.monotonic()  # noqa: SLF001
+
+
+def test_latest_frame_rgb_возвращает_сырой_кадр_без_сжатия_jpeg() -> None:
+    from mega_home.core.latest_frame import LatestFrame
+
+    lf = LatestFrame()
+    jpeg_calls = 0
+    raw_calls = 0
+    arr = np.zeros((18, 32, 3), dtype=np.uint8)
+
+    def make_jpeg() -> bytes:
+        nonlocal jpeg_calls
+        jpeg_calls += 1
+        return b"\xff\xd8\xff\xd9"
+
+    def make_rgb() -> Any:
+        nonlocal raw_calls
+        raw_calls += 1
+        return arr
+
+    lf.put_lazy(make_jpeg)
+    lf.put_raw(make_rgb)
+    got = lf.rgb()
+    assert got is not None and got[0] is arr
+    assert raw_calls == 1
+    assert jpeg_calls == 0
+
+
+def test_live_detect_с_watch_0_не_пробуждает_конвейер_а_analyze_frame_отдаёт_stepMs() -> None:
+    async def run() -> None:
+        class _StrictEnv:
+            async def run(self, fn: Any, *args: Any) -> Any:
+                return fn(*args)
+
+        watched: list[bool] = []
+
+        class _Pipe:
+            live_seq = 1
+            plan = SimpleNamespace(
+                id="onvif-cam1",
+                detect=SimpleNamespace(params={"person": {"liveStepSec": 0.25}, "pose": {"stepSec": 0.25}}),
+            )
+            faces = SimpleNamespace(tune=None)
+            plates = SimpleNamespace(tune=None)
+            poses = SimpleNamespace(threshold=0.25, size=None, max_people=4)
+
+            def touch_live_watch(self, *, pose: bool = False) -> None:
+                watched.append(True)
+
+            def live_detect(self, *, watch: bool = False, pose: bool = False) -> dict[str, Any]:
+                if watch:
+                    watched.append(True)
+                return {"seq": 1, "person": False, "faces": [], "plates": [], "objects": []}
+
+        recorder = SimpleNamespace(
+            env=_StrictEnv(),
+            pipelines={"onvif-cam1": _Pipe()},
+            faces=(),
+            plates={},
+            face_sem=asyncio.Semaphore(1),
+            analyze_sem=asyncio.Semaphore(1),
+        )
+        app = web.Application()
+        recorder_events_api.add_routes(app, recorder)  # type: ignore[arg-type]
+
+        blank = Image.new("RGB", (320, 180), (20, 20, 20))
+        buf = io.BytesIO()
+        blank.save(buf, format="JPEG")
+
+        async with TestClient(TestServer(app)) as client:
+            r_live = await client.get("/live-detect?camera=onvif-cam1&watch=0")
+            assert r_live.status == 200
+            assert watched == []
+
+            r_get = await client.get("/analyze-frame")
+            assert r_get.status == 200
+            body_get = await r_get.json()
+            assert body_get["steps"] == {"onvif-cam1": 250}
+
+            r_post = await client.post(
+                "/analyze-frame?kinds=person,pose&camera=onvif-cam1",
+                data=buf.getvalue(),
+                headers={"Content-Type": "image/jpeg"},
+            )
+            assert r_post.status == 200
+            body_post = await r_post.json()
+            assert body_post["stepMs"] == 250
+
+    asyncio.run(run())
+
+
+def test_pose_watch_переиспользует_свежие_рамки_людей_и_сырой_кадр(monkeypatch: Any) -> None:
+    async def run() -> None:
+        arr = np.zeros((180, 320, 3), dtype=np.uint8)
+        seen_args: list[tuple[Any, Any]] = []
+
+        def fake_infer(_np: Any, frame: Any, _size: Any, _thr: float, _max_p: int = 4, pboxes: Any = None) -> tuple[list[dict[str, Any]], float]:
+            seen_args.append((frame, pboxes))
+            return [{"box": [0.1, 0.2, 0.2, 0.5], "score": 0.9, "kpts": [[0.2, 0.3, 0.9]] * 17}], 0.005
+
+        monkeypatch.setattr(pose_watch, "_infer", fake_infer)
+
+        class _Env:
+            async def run(self, fn: Any, *args: Any) -> Any:
+                return fn(*args)
+
+        stamp = time.time()
+
+        class _Pipe:
+            plan = SimpleNamespace(id="cam-raw", detect=SimpleNamespace(params={"pose": {"stepSec": 0.15}}))
+            rec = SimpleNamespace(env=_Env(), face_sem=asyncio.Semaphore(1), pose_sem=asyncio.Semaphore(1))
+
+            def latest_raw(self) -> tuple[Any, float]:
+                nonlocal stamp
+                stamp += 0.01
+                return arr, stamp
+
+            def latest(self) -> None:
+                raise AssertionError("при наличии latest_raw() JPEG не должен запрашиваться")
+
+            def recent_person_boxes(self, _max_age: float) -> list[list[float]]:
+                return [[0.1, 0.2, 0.2, 0.5]]
+
+            def note_live_change(self) -> None:
+                pass
+
+        pw = pose_watch.PoseWatch(_Pipe())  # type: ignore[arg-type]
+        pw.watch(time.monotonic() + 1.0)
+        for _ in range(40):
+            if seen_args:
+                break
+            await asyncio.sleep(0.02)
+        pw.close()
+        assert len(seen_args) >= 1
+        assert seen_args[0][0] is arr
+        assert seen_args[0][1] == [[0.1, 0.2, 0.2, 0.5]]
+
+    asyncio.run(run())
