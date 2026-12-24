@@ -767,6 +767,12 @@ def test_размер_ядра_не_растёт_прикладной_логик
     захвата (`pose_watch.py`, `video_pipeline.py`) и единая проба `probe_segment` при планировании перемотки
     (`recorder_session.py`, `recorder_api.py`).
     Замер — 22 462; планка — +42.
+    ⚠ 22 504 → 22 672 (0.8.7, независимый трекинг поз по Motion-ROI и поканальная запись сырого трека),
+    п. 2 закрытого списка — вырез `motion_roi` с пересчётом координат и учёт `present_step_s` (`person.py`,
+    `motion.py`), независимый от события «Человек» цикл `PoseWatch` с подхватом новых людей по неперекрытому
+    движению (`pose.py`, `pose_watch.py`), раздельные поканальные записи и маркеры ухода в `analytics_track.py`,
+    `video_pipeline.py`, `face_watch.py`, `plate_watch.py` и параллельность очередей на x86 (`recorder.py`).
+    Замер — 22 630; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 22504
+    assert total <= 22672

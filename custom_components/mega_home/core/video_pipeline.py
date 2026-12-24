@@ -171,7 +171,7 @@ class CameraPipeline:
             self.record.motion(on, at)
 
     def motion_boxes(self, boxes: list[tuple[int, int, int, int]]) -> None:
-        if not self.plates.enabled or not boxes:
+        if not boxes or (not self.plates.enabled and not self.poses.available):
             return
         norm = [
             [round(float(x) / motion.WIDTH, 4), round(float(y) / motion.HEIGHT, 4),
@@ -179,14 +179,17 @@ class CameraPipeline:
             for x, y, r, b in boxes if r > x and b > y
         ]
         if norm:
-            self.plates.pulse(norm)
+            if self.plates.enabled:
+                self.plates.pulse(norm)
+            if self.poses.available:
+                self.poses.pulse(norm)
 
     def share(self, at: float, value: float) -> None:
         self.activity.note(at, value)
         self.faces.pulse()
         self.plates.pulse()
-        if self.poses.bg_enabled and not self._people_enabled:
-            self.poses.trigger()
+        if self.poses.bg_enabled:
+            self.poses.pulse()
 
     def emit(self, event: str, data: dict[str, Any], file: tuple[str, bytes] | None) -> None:
         # `local` — запись по движению и лента внутри дома видят событие без менеджера.
@@ -201,6 +204,7 @@ class CameraPipeline:
                 self._person_active = True
             else:
                 self._active_objects.add(event)
+                self.analytics.note_objects(time.time(), sorted(self._active_objects))
             if self.record is None and isinstance(frame, dict):
                 self._active_frames[event] = frame
             self.note_live_change()
@@ -211,9 +215,11 @@ class CameraPipeline:
             if event == "person":
                 self._person_active = False
                 if time.monotonic() >= self._live_until:
-                    self._person_tracker.clear()
+                    if self._person_tracker.clear():
+                        self.analytics.note_person(time.time(), [])
             else:
                 self._active_objects.discard(event)
+                self.analytics.note_objects(time.time(), sorted(self._active_objects))
             self._active_frames.pop(event, None)
             self.note_live_change()
             if self.record is not None:
@@ -242,7 +248,6 @@ class CameraPipeline:
 
     def note_live_change(self) -> None:
         self._live_seq += 1
-        self._record_analytics()
         ev, self._live_wakeup = self._live_wakeup, None
         if ev is not None:
             ev.set()
@@ -250,63 +255,27 @@ class CameraPipeline:
     def person_present(self) -> bool:
         return bool(self._person_tracker.current(time.monotonic()))
 
-    def _capture_wall_s(
-        self, now_m: float, now_wall: float, *, has_person: bool, has_pose: bool, has_any: bool,
-    ) -> float:
-        last_ms = getattr(self.analytics, "_last_at_ms", 0)
-        min_s = (last_ms + 1) / 1000.0 if last_ms > 0 else 0.0
-        if not has_any:
-            return max(now_wall, min_s)
-        caps = [
-            c for c in (
-                self._person_captured_at if has_person else 0.0,
-                self.poses.captured_at if (has_pose and self.poses.bg_enabled) else 0.0,
-            ) if c > 0.0
-        ]
-        lag = min(max(0.0, now_m - max(caps)), 2.0) if caps else 0.0
-        return max(now_wall - lag, min_s)
+    def _wall_from_mono(self, captured_at: float) -> float:
+        if captured_at <= 0.0:
+            return time.time()
+        lag = min(max(0.0, time.monotonic() - captured_at), 2.0)
+        return time.time() - lag
 
     def note_pose_analytics(self, pose_items: list[dict[str, Any]], captured_at: float) -> None:
-        """Записать свежие позы в трек аналитики с их точным временем захвата кадра (не отбрасывая на медленном ARM)."""
-        if not pose_items or not self.poses.bg_enabled or "pose" not in self.analytics.recorded_kinds:
+        """Записать сырые позы (или их уход) в трек аналитики со временем захвата кадра."""
+        if not self.poses.bg_enabled or "pose" not in self.analytics.recorded_kinds:
             return
-        now_m = time.monotonic()
-        lag = min(max(0.0, now_m - captured_at), 2.0) if captured_at > 0.0 else 0.0
-        self.analytics.note_poses(time.time() - lag, pose_items)
+        self.analytics.note_poses(self._wall_from_mono(captured_at), pose_items)
 
-    def _record_analytics(self) -> None:
-        if not self.analytics.recorded_kinds:
+    def note_face_analytics(self, boxes: list[list[float]], faces: list[dict[str, Any]], at_s: float) -> None:
+        if self.faces.threshold is None or "face" not in self.analytics.recorded_kinds:
             return
-        now_m = time.monotonic()
-        now_wall = time.time()
-        p_boxes = self._person_tracker.current(now_m) if self._people_enabled else None
-        f_boxes = self.faces.live_boxes() if self.faces.threshold is not None else None
-        f_list = (
-            [{"id": pid, "name": name, "box": self.faces.boxes.get(pid)} for pid, name in self.faces.names.items()]
-            if self.faces.threshold is not None else None
-        )
-        pl_boxes = self.plates.live_boxes() if self.plates.enabled else None
-        pl_list = self.plates.live_items() if self.plates.enabled else None
-        pose_items = self.poses.live_items() if self.poses.bg_enabled else None
-        # Если человек быстро идёт, рамки людей обновляются чаще фоновых поз: не пишем старую позу
-        # с новой меткой времени поверх ушедшей рамки (иначе скелет в архиве отстаёт на секунду).
-        if pose_items and p_boxes and self._person_captured_at - self.poses.captured_at > 0.12:
-            pose_items = None
-        objs = sorted(self._active_objects) if self._active_objects else None
-        has_any = bool(p_boxes or f_boxes or f_list or pl_boxes or pl_list or pose_items or objs)
-        at_s = self._capture_wall_s(
-            now_m, now_wall, has_person=bool(p_boxes), has_pose=bool(pose_items), has_any=has_any,
-        )
-        self.analytics.note(
-            at_s,
-            person_boxes=p_boxes,
-            face_boxes=f_boxes,
-            faces=f_list,
-            plate_boxes=pl_boxes,
-            plates=pl_list,
-            poses=pose_items,
-            objects=objs,
-        )
+        self.analytics.note_faces(at_s, boxes, faces)
+
+    def note_plate_analytics(self, boxes: list[list[float]], plates: list[dict[str, Any]], at_s: float) -> None:
+        if not self.plates.enabled or "plate" not in self.analytics.recorded_kinds:
+            return
+        self.analytics.note_plates(at_s, boxes, plates)
 
     def touch_live_watch(self, *, pose: bool = False, pose_model: str | None = None) -> None:
         self._live_until = time.monotonic() + self._live_watch_s
@@ -339,11 +308,13 @@ class CameraPipeline:
         cap = max((getattr(lp, "last_person_captured_at", 0.0) for lp in self._loops.values()), default=0.0)
         self._person_captured_at = (cap if cap > 0.0 else now) if norm else 0.0
         if norm and self.poses.bg_enabled:
-            self.poses.trigger(now)
-        if self._person_tracker.update(norm, now, self._box_hold_s, self._box_ttl_s):
+            self.poses.pulse(None, now)
+        changed = self._person_tracker.update(norm, now, self._box_hold_s, self._box_ttl_s)
+        cur_boxes = self._person_tracker.current(now)
+        if self._people_enabled:
+            self.analytics.note_person(self._wall_from_mono(self._person_captured_at if cur_boxes else 0.0), cur_boxes)
+        if changed:
             self.note_live_change()
-        elif norm and self.analytics.recorded_kinds:
-            self._record_analytics()
 
     def live_detect(self, *, watch: bool = False, pose: bool = False, pose_model: str | None = None) -> dict[str, Any]:
         if watch:
@@ -535,7 +506,7 @@ class CameraPipeline:
         run = motion.MotionLoop(
             np, params, emit=self.emit, on_motion=self.motion_changed if drives_marks else None, on_share=self.share,
             on_person_shot=self.person_shot, on_person_score=self.person_score, on_person_boxes=self.person_boxes,
-            on_motion_boxes=self.motion_boxes if self.plates.enabled else None,
+            on_motion_boxes=self.motion_boxes if (self.plates.enabled or self.poses.available) else None,
             on_object_best=self.object_best, live_watch=lambda: time.monotonic() < self._live_until,
             detect_sem=getattr(self.rec, "detect_sem", None),
             live_detect_sem=getattr(self.rec, "live_detect_sem", None),
@@ -671,9 +642,13 @@ class CameraPipeline:
             self.poses.close()
             run.close()
             self._active_frames.clear()
+            self._active_objects.clear()
             self._person_tracker.clear()
             self._person_boxes_at = 0.0
             self._person_captured_at = 0.0
+            now_wall = time.time()
+            self.analytics.note_person(now_wall, [])
+            self.analytics.note_objects(now_wall, [])
             self.note_live_change()
             self.rec.running(self.plan.id, SOURCE, False)
         for item in self._consumers.pop(key, []):

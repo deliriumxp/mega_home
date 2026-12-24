@@ -125,7 +125,7 @@ class MotionLoop:
         if not present and not rising and self.active and self._motion_started > -1e8 and now - self._motion_started >= self.long_motion_s:
             return now - self._last_detect >= max(every, self.noise_step_s) * person._DUE_JITTER  # noqa: SLF001
         if len(self.watches) == 1:
-            return next(iter(self.watches.values())).due(now)
+            return next(iter(self.watches.values())).due(now, self.present_step_s)
         interval = max(every, min(max(every * 3.0, self.present_step_s), min(w.hold for w in present) / 3.0)) if present and not rising and all(now - w.started_at > person.BEST_SHOT_S for w in present) else every
         return now - self._last_detect >= interval * person._DUE_JITTER  # noqa: SLF001
 
@@ -247,7 +247,8 @@ class MotionLoop:
                 if value >= w.threshold:
                     self._motion_started = now
                 if label == "person" and self.on_person_boxes is not None:
-                    self.on_person_boxes(people if (watching or w.present) else [])
+                    # Визуальные рамки и трек аналитики обновляем с первого уверенного кадра, не ожидая `frames=2` события.
+                    self.on_person_boxes(people if (watching or w.present or people) else [])
                 if started and best_box is not None:
                     shot_src = decoded if decoded is not None else (self._last_used_frame or frame)
                     picture = await loop.run_in_executor(None, _person_shot, shot_src, best_box, self.tune)

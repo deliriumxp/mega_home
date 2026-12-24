@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import platform
 import shutil
 import time
 from pathlib import Path
@@ -113,11 +114,13 @@ class Recorder:
         self.faces: tuple[dict[str, Any], ...] = ()
         self.plates: dict[str, dict[str, str]] = {}
         self.sightings = face.FaceSightings()
+        # На многоядерном x86 пускаем до 2 камер параллельно; на ARM держим 1, чтобы не душить CPU.
+        parallel = 2 if (platform.machine().lower() not in ("aarch64", "arm64", "armv7l") and (os.cpu_count() or 1) >= 4) else 1
         self.face_sem = asyncio.Semaphore(1)
         self.plate_sem = asyncio.Semaphore(1)
-        self.detect_sem = asyncio.Semaphore(1)
+        self.detect_sem = asyncio.Semaphore(parallel)
         self.live_detect_sem = asyncio.Semaphore(1)
-        self.pose_sem = asyncio.Semaphore(1)
+        self.pose_sem = asyncio.Semaphore(parallel)
         self.live_pose_sem = asyncio.Semaphore(1)
         self.analyze_sem = asyncio.Semaphore(1)
         self._last_local_analytics_flush = 0.0

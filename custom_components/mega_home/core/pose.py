@@ -230,6 +230,30 @@ def _dedup_poses(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return kept
 
 
+def _uncovered_motion(motion_boxes: list[Any] | None, tracked_boxes: list[list[float]]) -> list[list[float]]:
+    """Области движения, не перекрытые текущими ведомыми скелетами (вход нового человека в кадр)."""
+    if not motion_boxes:
+        return []
+    out: list[list[float]] = []
+    for mb in motion_boxes:
+        if not isinstance(mb, (list, tuple)) or len(mb) != 4:
+            continue
+        mx, my, mw, mh = float(mb[0]), float(mb[1]), float(mb[2]), float(mb[3])
+        area = mw * mh
+        if area <= 0.0:
+            continue
+        covered = False
+        for tb in tracked_boxes:
+            ox = max(0.0, min(mx + mw, tb[0] + tb[2]) - max(mx, tb[0]))
+            oy = max(0.0, min(my + mh, tb[1] + tb[3]) - max(my, tb[1]))
+            if ox * oy / area >= 0.30:
+                covered = True
+                break
+        if not covered:
+            out.append([mx, my, mw, mh])
+    return out
+
+
 def detect_poses(
     np: Any,
     model: dict[str, Any],
@@ -239,6 +263,7 @@ def detect_poses(
     max_people: int = DEFAULT_MAX_PEOPLE,
     person_boxes: list[Any] | None = None,
     person_model: dict[str, Any] | None = None,
+    motion_boxes: list[Any] | None = None,
     tighten_box: bool = False,
     min_score: float = 0.0,
 ) -> list[dict[str, Any]]:
@@ -253,10 +278,11 @@ def detect_poses(
             return []
         pmodel = person_model or person.load(np, variant=_PERSON_VARIANT)
         found: list[tuple[float, float, float, float]] = []
+        roi = person.motion_roi(motion_boxes) if motion_boxes else None
         person.detect_objects(
             np, pmodel, src, person.DEFAULT_CLASSES,
             threshold=min(max(float(threshold), 0.15), 0.50),
-            people=found, people_all=True, scale_from=(w_px, h_px),
+            people=found, people_all=True, scale_from=(w_px, h_px), roi=roi,
         )
         boxes_px = _normalize_person_boxes(found, w_px, h_px)
     if not boxes_px:
@@ -397,8 +423,9 @@ def detect_poses_tracked(
     max_people: int = DEFAULT_MAX_PEOPLE,
     person_boxes: list[Any] | None = None,
     person_model: dict[str, Any] | None = None,
+    motion_boxes: list[Any] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Оценка поз с трекингом рамки и мгновенным откатом на `YOLOX` в том же кадре при потере."""
+    """Оценка поз с трекингом рамки, поиском по области движения (Motion-ROI) и мгновенным откатом на `YOLOX`."""
     ts = time.monotonic() if now is None else now
     if person_boxes is not None:
         poses = detect_poses(np, model, frame, threshold=threshold, max_people=max_people, person_boxes=person_boxes, min_score=0.28)
@@ -408,8 +435,23 @@ def detect_poses_tracked(
     if predicted is not None:
         poses = detect_poses(np, model, frame, threshold=threshold, max_people=max_people, person_boxes=predicted, tighten_box=True, min_score=0.28)
         if tracker.valid(poses, len(predicted)):
+            # Новая область движения вне уже ведомых скелетов → точечный поиск вошедшего человека без сброса текущих.
+            if motion_boxes and len(poses) < max_people:
+                uncovered = _uncovered_motion(motion_boxes, [item["box"] for item in poses])
+                if uncovered:
+                    newcomers = detect_poses(
+                        np, model, frame, threshold=threshold, max_people=max_people - len(poses),
+                        person_model=person_model, motion_boxes=uncovered, min_score=0.28,
+                    )
+                    if newcomers:
+                        merged = _dedup_poses(poses + newcomers)[:max_people]
+                        tracker.update(merged, ts, full=False, video_ts=video_ts)
+                        return merged, True
             tracker.update(poses, ts, full=False, video_ts=video_ts)
             return poses, True
-    poses = detect_poses(np, model, frame, threshold=threshold, max_people=max_people, person_model=person_model, min_score=0.28)
+    poses = detect_poses(
+        np, model, frame, threshold=threshold, max_people=max_people,
+        person_model=person_model, motion_boxes=motion_boxes, min_score=0.28,
+    )
     tracker.update(poses, ts, full=True, video_ts=video_ts)
     return poses, False

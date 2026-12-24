@@ -321,13 +321,16 @@ def test_live_detect_с_watch_0_не_пробуждает_конвейер_а_an
     asyncio.run(run())
 
 
-def test_pose_watch_переиспользует_свежие_рамки_людей_и_сырой_кадр(monkeypatch: Any) -> None:
+def test_pose_watch_использует_сырой_кадр_и_области_движения_без_зависимости_от_person(monkeypatch: Any) -> None:
     async def run() -> None:
         arr = np.zeros((180, 320, 3), dtype=np.uint8)
-        seen_args: list[tuple[Any, Any]] = []
+        seen_args: list[tuple[Any, Any, Any]] = []
 
-        def fake_infer(_np: Any, frame: Any, _size: Any, _thr: float, _max_p: int = 4, pboxes: Any = None, *_rest: Any) -> tuple[list[dict[str, Any]], float]:
-            seen_args.append((frame, pboxes))
+        def fake_infer(
+            _np: Any, frame: Any, _size: Any, _thr: float, _max_p: int = 4,
+            pboxes: Any = None, _variant: Any = None, _tracker: Any = None, mboxes: Any = None,
+        ) -> tuple[list[dict[str, Any]], float]:
+            seen_args.append((frame, pboxes, mboxes))
             return [{"box": [0.1, 0.2, 0.2, 0.5], "score": 0.9, "kpts": [[0.2, 0.3, 0.9]] * 17}], 0.005
 
         monkeypatch.setattr(pose_watch, "_infer", fake_infer)
@@ -339,7 +342,7 @@ def test_pose_watch_переиспользует_свежие_рамки_люд�
         stamp = time.time()
 
         class _Pipe:
-            plan = SimpleNamespace(id="cam-raw", detect=SimpleNamespace(params={"pose": {"stepSec": 0.15}}))
+            plan = SimpleNamespace(id="cam-raw", detect=SimpleNamespace(params={"pose": {"stepSec": 0.15, "enabled": True}}))
             rec = SimpleNamespace(env=_Env(), face_sem=asyncio.Semaphore(1), pose_sem=asyncio.Semaphore(1))
 
             def latest_raw(self) -> tuple[Any, float]:
@@ -350,14 +353,11 @@ def test_pose_watch_переиспользует_свежие_рамки_люд�
             def latest(self) -> None:
                 raise AssertionError("при наличии latest_raw() JPEG не должен запрашиваться")
 
-            def recent_person_boxes(self, _max_age: float) -> list[list[float]]:
-                return [[0.1, 0.2, 0.2, 0.5]]
-
             def note_live_change(self) -> None:
                 pass
 
         pw = pose_watch.PoseWatch(_Pipe())  # type: ignore[arg-type]
-        pw.watch(time.monotonic() + 1.0)
+        pw.pulse([[0.05, 0.15, 0.18, 0.45]])
         for _ in range(40):
             if seen_args:
                 break
@@ -365,9 +365,48 @@ def test_pose_watch_переиспользует_свежие_рамки_люд�
         pw.close()
         assert len(seen_args) >= 1
         assert seen_args[0][0] is arr
-        assert seen_args[0][1] == [[0.1, 0.2, 0.2, 0.5]]
+        assert seen_args[0][1] is None
+        assert seen_args[0][2] == [[0.05, 0.15, 0.18, 0.45]]
 
     asyncio.run(run())
+
+
+def test_motion_roi_расширяет_малую_область_и_отключается_на_широком_движении() -> None:
+    from mega_home.core import person as person_mod
+
+    roi = person_mod.motion_roi([[0.05, 0.2, 0.1, 0.15]])
+    assert roi is not None
+    x0, y0, x1, y1 = roi
+    assert x0 == 0.0 and x1 - x0 >= 0.40 - 1e-6 and y1 - y0 >= 0.40 - 1e-6
+    assert person_mod.motion_roi([[0.0, 0.0, 0.9, 0.9]]) is None
+    assert person_mod.motion_roi([]) is None
+
+
+def test_pose_tracked_подхватывает_нового_человека_по_неперекрытому_движению(monkeypatch: Any) -> None:
+    calls: list[tuple[Any, Any]] = []
+    pose_a = {"box": [0.1, 0.1, 0.2, 0.6], "score": 0.9, "kpts": [[0.2, 0.2, 0.9]] * 17}
+    pose_b = {"box": [0.7, 0.1, 0.2, 0.6], "score": 0.85, "kpts": [[0.8, 0.2, 0.85]] * 17}
+
+    def fake_detect(_np: Any, _model: Any, _frame: Any, **kw: Any) -> list[dict[str, Any]]:
+        calls.append((kw.get("person_boxes"), kw.get("motion_boxes")))
+        if kw.get("person_boxes") is not None:
+            return [pose_a]
+        if kw.get("motion_boxes") == [[0.72, 0.15, 0.15, 0.4]]:
+            return [pose_b]
+        return [pose_a]
+
+    monkeypatch.setattr(pose, "detect_poses", fake_detect)
+    tr = pose.PoseBoxTracker(refresh_every=5)
+    t = 100.0
+    # Кадр 0: находим первого человека.
+    p0, used0 = pose.detect_poses_tracked(np, {}, b"f", tr, now=t, motion_boxes=[[0.1, 0.1, 0.2, 0.5]])
+    assert len(p0) == 1 and not used0
+    # Кадр 1: первый ведётся трекером, а справа появилось новое движение → подхватываем второго!
+    p1, used1 = pose.detect_poses_tracked(
+        np, {}, b"f", tr, now=t + 0.25, motion_boxes=[[0.1, 0.1, 0.2, 0.5], [0.72, 0.15, 0.15, 0.4]],
+    )
+    assert used1 and len(p1) == 2
+    assert calls[-1][1] == [[0.72, 0.15, 0.15, 0.4]]
 
 
 def test_лёгкая_модель_поз_fast_загружается_в_megann_и_выдаёт_17_точек() -> None:

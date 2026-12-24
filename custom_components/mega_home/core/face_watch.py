@@ -90,6 +90,16 @@ class FaceWatch:
         remaining = {"name": ", ".join(self.names.values())} if self.names else {"empty": True}
         self.pipe.emit("face", {"face": "stop", "personId": pid, **remaining}, None)
 
+    def _note_analytics(self, at_s: float) -> None:
+        fn = getattr(self.pipe, "note_face_analytics", None)
+        if fn is None:
+            return
+        fn(
+            self.live_boxes(),
+            [{"id": pid, "name": name, "box": self.boxes.get(pid)} for pid, name in self.names.items()],
+            at_s,
+        )
+
     def close(self) -> None:
         if self.task is not None:
             self.task.cancel()
@@ -106,6 +116,7 @@ class FaceWatch:
         self._scores.clear()
         self._vec_lists.clear()
         if self._tracker.clear() or had_names:
+            self._note_analytics(time.time())
             self._notify_live()
 
     def live_boxes(self) -> list[list[float]]:
@@ -180,6 +191,7 @@ class FaceWatch:
                         self._leave(pid)
                         left_any = True
                 if left_any:
+                    self._note_analytics(time.time())
                     self._notify_live()
                 if watching and not had_face and began - self._motion_at >= tune.tail_s:
                     step = tune.idle_step_s
@@ -280,6 +292,8 @@ class FaceWatch:
         boxes_changed = self._tracker.update(visible_new, now_mono, tune.box_hold_s, tune.tail_s)
         current_boxes = self._tracker.current(now_mono)
         self.boxes = keep_named_boxes(prev_named, matched_named, self.names, current_boxes)
+        if boxes_changed or self.boxes != prev_named or tuple(self.names.items()) != prev_names or current_boxes or self.names:
+            self._note_analytics(at)
         if boxes_changed or self.boxes != prev_named or tuple(self.names.items()) != prev_names:
             self._notify_live()
         return bool(visible_new)

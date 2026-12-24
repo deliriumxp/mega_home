@@ -233,6 +233,39 @@ def _distinct_people(candidates: list[tuple[float, Box]]) -> list[Box]:
     return kept
 
 
+def motion_roi(motion_boxes: list[Any] | None, *, margin: float = 0.40, min_frac: float = 0.40, max_area: float = 0.62) -> tuple[float, float, float, float] | None:
+    """Нормализованное окно `[x0, y0, x1, y1]` вокруг областей движения с запасом; None — нужен весь кадр."""
+    if not motion_boxes:
+        return None
+    xs0: list[float] = []
+    ys0: list[float] = []
+    xs1: list[float] = []
+    ys1: list[float] = []
+    for b in motion_boxes:
+        if not isinstance(b, (list, tuple)) or len(b) != 4:
+            continue
+        x, y, w, h = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+        if w <= 0.0 or h <= 0.0:
+            continue
+        xs0.append(max(0.0, min(1.0, x)))
+        ys0.append(max(0.0, min(1.0, y)))
+        xs1.append(max(0.0, min(1.0, x + w)))
+        ys1.append(max(0.0, min(1.0, y + h)))
+    if not xs0:
+        return None
+    ux0, uy0, ux1, uy1 = min(xs0), min(ys0), max(xs1), max(ys1)
+    uw, uh = max(ux1 - ux0, 0.05), max(uy1 - uy0, 0.05)
+    # Запас по краям + минимальный размер окна, чтобы при движении руки в вырез попадал человек целиком.
+    pw, ph = max(uw * (1.0 + 2.0 * margin), min_frac), max(uh * (1.0 + 2.0 * margin), min_frac)
+    cx, cy = (ux0 + ux1) * 0.5, (uy0 + uy1) * 0.5
+    x0 = max(0.0, min(1.0 - pw, cx - pw * 0.5)) if pw < 1.0 else 0.0
+    y0 = max(0.0, min(1.0 - ph, cy - ph * 0.5)) if ph < 1.0 else 0.0
+    x1, y1 = min(1.0, x0 + pw), min(1.0, y0 + ph)
+    if (x1 - x0) * (y1 - y0) > max_area:
+        return None
+    return (x0, y0, x1, y1)
+
+
 def detect_objects(
     np: Any,
     model: dict[str, Any],
@@ -248,21 +281,34 @@ def detect_objects(
     keep_labels: frozenset[str] = frozenset(),
     keep_threshold: float | None = None,
     prev_people: tuple[Box, ...] = (),
+    roi: tuple[float, float, float, float] | None = None,
 ) -> tuple[dict[str, tuple[float, tuple[float, float, float, float]]], Any]:
     """Найти объекты запрошенных групп классов за один проход YOLOX-nano.
 
     Возвращает `({ярлык: (лучшая уверенность, рамка)}, открытый кадр)`. Рамка — в координатах `scale_from`
     (если заданы, например `176×96` детектора движения) либо в пикселях исходного кадра. Если переданы
     `motion_boxes`, засчитываются только объекты, пересекающиеся с областью движения (фильтр неподвижных).
+    Если задан `roi` `(x0, y0, x1, y1)` в долях `[0..1]`, нейросеть прогоняется по вырезу с пересчётом координат.
     """
     if not classes:
         return {}, None
     mw, mh = int(model["width"]), int(model["height"])
-    src, w_px, h_px, is_pil = open_frame(frame, target_size=(mw, mh))
-    inp, scale, pad_x, pad_y = _prepare_input(np, src, w_px, h_px, is_pil, mw, mh)
+    src, w_px, h_px, is_pil = open_frame(frame, target_size=None if roi is not None else (mw, mh))
+    full_src = None if ((is_pil and (src.width != w_px or src.height != h_px)) or (not is_pil and (src.shape[1] != w_px or src.shape[0] != h_px))) else src
+    rx0 = ry0 = 0
+    det_src, det_w, det_h = src, w_px, h_px
+    if roi is not None:
+        cx0 = max(0, min(w_px - 1, int(round(roi[0] * w_px))))
+        cy0 = max(0, min(h_px - 1, int(round(roi[1] * h_px))))
+        cx1 = max(cx0 + 1, min(w_px, int(round(roi[2] * w_px))))
+        cy1 = max(cy0 + 1, min(h_px, int(round(roi[3] * h_px))))
+        if cx1 - cx0 >= 32 and cy1 - cy0 >= 32 and (cx0 > 0 or cy0 > 0 or cx1 < w_px or cy1 < h_px):
+            rx0, ry0 = cx0, cy0
+            det_w, det_h = cx1 - cx0, cy1 - cy0
+            det_src = src.crop((cx0, cy0, cx1, cy1)) if is_pil else np.ascontiguousarray(src[cy0:cy1, cx0:cx1])
+    inp, scale, pad_x, pad_y = _prepare_input(np, det_src, det_w, det_h, is_pil, mw, mh)
     heads = nn.run_graph(np, model["graph"], inp)
     strides = model["graph"].get("strides") or (8, 16, 32)
-    full_src = None if ((is_pil and (src.width != w_px or src.height != h_px)) or (not is_pil and (src.shape[1] != w_px or src.shape[0] != h_px))) else src
 
     motion_px: list[tuple[float, float, float, float]] | None = None
     if motion_boxes is not None:
@@ -308,10 +354,10 @@ def detect_objects(
                 cy = (gy + float(head[1, gy, gx])) * stride
                 bw = float(np.exp(min(max(float(head[2, gy, gx]), -10.0), 10.0))) * stride
                 bh = float(np.exp(min(max(float(head[3, gy, gx]), -10.0), 10.0))) * stride
-                x0 = min(max((cx - bw / 2.0 - pad_x) / scale, 0.0), float(w_px))
-                y0 = min(max((cy - bh / 2.0 - pad_y) / scale, 0.0), float(h_px))
-                x1 = min(max((cx + bw / 2.0 - pad_x) / scale, 0.0), float(w_px))
-                y1 = min(max((cy + bh / 2.0 - pad_y) / scale, 0.0), float(h_px))
+                x0 = min(max(rx0 + (cx - bw / 2.0 - pad_x) / scale, 0.0), float(w_px))
+                y0 = min(max(ry0 + (cy - bh / 2.0 - pad_y) / scale, 0.0), float(h_px))
+                x1 = min(max(rx0 + (cx + bw / 2.0 - pad_x) / scale, 0.0), float(w_px))
+                y1 = min(max(ry0 + (cy + bh / 2.0 - pad_y) / scale, 0.0), float(h_px))
                 if x1 - x0 < 2.0 or y1 - y0 < 2.0:
                     continue
                 if min_size > 0.0 and ((x1 - x0) * (y1 - y0) / frame_area) * 100.0 < min_size:
@@ -392,8 +438,9 @@ class PersonWatch:
         self.started_at = -1e9
         self.best_score = 0.0
 
-    def due(self, now: float) -> bool:
-        interval = max(self.every, min(max(self.every * 3.0, 3.0), self.hold / 3.0)) if self.present and now - self.started_at > BEST_SHOT_S else self.every
+    def due(self, now: float, present_step_s: float | None = None) -> bool:
+        step = present_step_s if present_step_s is not None else max(self.every * 3.0, 3.0)
+        interval = max(self.every, min(step, self.hold / 3.0)) if self.present and now - self.started_at > BEST_SHOT_S else self.every
         return now - self.checked >= interval * _DUE_JITTER
 
     def miss(self) -> None:

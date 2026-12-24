@@ -17,6 +17,7 @@ _DEFAULT_STEP_S = 0.5
 _DEFAULT_TTL_S = 4.0
 _DEFAULT_THR = 0.25
 _MIN_PACE_MULT = 1.15
+_MOTION_WIN_S = 1.5
 
 
 def _num(cfg: dict[str, Any], key: str, default: float, lo: float, hi: float) -> float:
@@ -36,15 +37,20 @@ def _infer(
     person_boxes: list[Any] | None = None,
     variant: str | None = None,
     tracker: pose.PoseBoxTracker | None = None,
+    motion_boxes: list[Any] | None = None,
 ) -> tuple[list[dict[str, Any]], float]:
     t0 = time.thread_time()
     model = pose.load(np, variant=variant, size=size)
     if tracker is not None:
         items, _ = pose.detect_poses_tracked(
-            np, model, raw, tracker, threshold=threshold, max_people=max_people, person_boxes=person_boxes,
+            np, model, raw, tracker, threshold=threshold, max_people=max_people,
+            person_boxes=person_boxes, motion_boxes=motion_boxes,
         )
     else:
-        items = pose.detect_poses(np, model, raw, threshold=threshold, max_people=max_people, person_boxes=person_boxes)
+        items = pose.detect_poses(
+            np, model, raw, threshold=threshold, max_people=max_people,
+            person_boxes=person_boxes, motion_boxes=motion_boxes,
+        )
     return items, time.thread_time() - t0
 
 
@@ -75,6 +81,7 @@ class PoseWatch:
         self._items: list[dict[str, Any]] = []
         self._updated_at = 0.0
         self._captured_at = 0.0
+        self._motion_boxes: list[tuple[float, list[list[float]]]] = []
 
     @property
     def captured_at(self) -> float:
@@ -97,13 +104,31 @@ class PoseWatch:
             return
         self.task = asyncio.create_task(self._run())
 
-    def trigger(self, now_mono: float | None = None) -> None:
-        """Разбудить фоновую детекцию поз (только если включена в настройках камеры)."""
+    def pulse(self, boxes: list[list[float]] | None = None, now_mono: float | None = None) -> None:
+        """Разбудить фоновую детекцию поз напрямую от движения (без ожидания события «Человек»)."""
+        now = time.monotonic() if now_mono is None else now_mono
+        if boxes:
+            cutoff = now - _MOTION_WIN_S
+            self._motion_boxes = [(t, bs) for t, bs in self._motion_boxes if t >= cutoff]
+            self._motion_boxes.append((now, boxes))
         if not self.bg_enabled:
             return
-        now = time.monotonic() if now_mono is None else now_mono
         self._bg_until = max(self._bg_until, now + self.tail_s)
         self._ensure_task()
+
+    def trigger(self, now_mono: float | None = None) -> None:
+        """Совместимость: разбудить фоновую детекцию поз без уточнения областей движения."""
+        self.pulse(None, now_mono)
+
+    def _recent_motion(self, now_mono: float) -> list[list[float]] | None:
+        if not self._motion_boxes:
+            return None
+        cutoff = now_mono - _MOTION_WIN_S
+        self._motion_boxes = [(t, bs) for t, bs in self._motion_boxes if t >= cutoff]
+        out: list[list[float]] = []
+        for _, bs in self._motion_boxes:
+            out.extend(bs)
+        return out or None
 
     def watch(self, live_until: float, *, model: str | None = None) -> None:
         if not self.available:
@@ -136,15 +161,24 @@ class PoseWatch:
         if notify is not None:
             notify()
 
+    def _note_analytics(self, items: list[dict[str, Any]], captured_at: float) -> None:
+        if not self.bg_enabled:
+            return
+        note_pose = getattr(self.pipe, "note_pose_analytics", None)
+        if note_pose is not None:
+            note_pose(items, captured_at)
+
     def close(self) -> None:
         self._live_until = 0.0
         self._bg_until = 0.0
         self._captured_at = 0.0
+        self._motion_boxes.clear()
         if self.task is not None:
             self.task.cancel()
             self.task = None
         if self._items:
             self._items = []
+            self._note_analytics([], time.monotonic())
             self._notify_live()
 
     def _deadline(self) -> float:
@@ -181,34 +215,32 @@ class PoseWatch:
                 items: list[dict[str, Any]] | None = None
                 frame_mono = 0.0
                 async with sem:
-                    # Берём самый свежий кадр и рамки людей уже ПОСЛЕ входа в очередь нейросети.
+                    # Берём самый свежий кадр и области движения уже ПОСЛЕ входа в очередь нейросети.
                     picked = self._pick_local_frame() or fallback_shot
                     if picked and picked[1] != last_stamp and time.time() - picked[1] < max(self.ttl_s, 5.0):
                         raw, last_stamp, frame_mono = picked
-                        recent_boxes = getattr(self.pipe, "recent_person_boxes", None)
-                        pboxes = recent_boxes(min(self.step_s, 0.30)) if recent_boxes is not None else None
                         t0 = time.monotonic()
+                        mboxes = self._recent_motion(t0)
                         variant = self.active_model()
-                        extra: tuple[Any, ...] = (pboxes, variant, self._tracker) if pboxes is not None else (None, variant, self._tracker)
-                        items, spent = await rec.env.run(_infer, np, raw, self.size, self.threshold, self.max_people, *extra)
+                        items, spent = await rec.env.run(
+                            _infer, np, raw, self.size, self.threshold, self.max_people,
+                            None, variant, self._tracker, mboxes,
+                        )
                         elapsed = time.monotonic() - t0
                         host_load.spent(f"pose:{self.pipe.plan.id}", spent)
                 if items is not None:
                     now_m = time.monotonic()
-                    if self.bg_enabled:
-                        person_on = getattr(self.pipe, "person_present", None)
-                        if items or (person_on is not None and person_on()):
-                            self._bg_until = max(self._bg_until, now_m + self.tail_s)
+                    if self.bg_enabled and items:
+                        self._bg_until = max(self._bg_until, now_m + self.tail_s)
                     if now_m >= self._deadline():
                         break
-                    changed = bool(items) or bool(self._items)
+                    had_prev = bool(self._items)
+                    changed = bool(items) or had_prev
                     self._items = items
                     self._updated_at = now_m
                     self._captured_at = frame_mono if items else 0.0
-                    if items and self.bg_enabled:
-                        note_pose = getattr(self.pipe, "note_pose_analytics", None)
-                        if note_pose is not None:
-                            note_pose(items, frame_mono)
+                    if items or had_prev:
+                        self._note_analytics(items, frame_mono)
                     if changed:
                         self._notify_live()
                 pause = max(self.step_s, elapsed * _MIN_PACE_MULT)
@@ -227,4 +259,5 @@ class PoseWatch:
             self._tracker.reset()
             if self._items:
                 self._items = []
+                self._note_analytics([], time.monotonic())
                 self._notify_live()

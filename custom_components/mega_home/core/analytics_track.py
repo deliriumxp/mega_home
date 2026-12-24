@@ -116,10 +116,11 @@ class AnalyticsTrack:
         self._last_meta_ms = 0
         self._last_meta_day = ""
         self._last_sig = ""
-        self._last_pose_sig = ""
-        self._last_pose_ms = 0
         self._last_at_ms = 0
         self._had_active = False
+        self._ch_sig: dict[str, str] = {}
+        self._ch_ms: dict[str, int] = {}
+        self._ch_active: set[str] = set()
 
     def _maybe_meta(self, t_ms: int) -> None:
         if not self.recorded_kinds:
@@ -143,24 +144,83 @@ class AnalyticsTrack:
             return
         self._maybe_meta(int((now_s if now_s is not None else time.time()) * 1000))
 
+    def _note_channel(
+        self,
+        channel: str,
+        at_s: float,
+        fields: dict[str, Any],
+        empty_fields: dict[str, Any],
+    ) -> None:
+        """Записать сырое обновление ОДНОГО канала с его точным временем захвата и явным маркером ухода."""
+        t_ms = int(at_s * 1000)
+        self._maybe_meta(t_ms)
+        if not fields:
+            if channel not in self._ch_active:
+                return
+            self._ch_active.discard(channel)
+            self._ch_sig.pop(channel, None)
+            t_ms = max(t_ms, self._ch_ms.get(channel, 0) + 1)
+            self._ch_ms[channel] = t_ms
+            if t_ms > self._last_at_ms:
+                self._last_at_ms = t_ms
+            self._push({"t": t_ms, **empty_fields})
+            return
+        sig = json.dumps(fields, separators=(",", ":"), ensure_ascii=False)
+        if sig == self._ch_sig.get(channel) and abs(t_ms - self._ch_ms.get(channel, 0)) < DUP_HOLD_MS:
+            return
+        self._ch_active.add(channel)
+        self._ch_sig[channel] = sig
+        self._ch_ms[channel] = t_ms
+        if t_ms > self._last_at_ms:
+            self._last_at_ms = t_ms
+        self._push({"t": t_ms, **fields})
+
+    def note_person(self, at_s: float, person_boxes: Any) -> None:
+        """Записать сырые рамки людей с точным временем захвата кадра."""
+        if "person" not in self.recorded_kinds:
+            return
+        pb = _compact_boxes(person_boxes)
+        self._note_channel("person", at_s, {"pb": pb} if pb else {}, {"pb": []})
+
     def note_poses(self, at_s: float, poses: Any) -> None:
-        """Записать сырые позы с их реальным временем захвата кадра `at_s` (независимо от частоты рамок людей)."""
+        """Записать сырые позы с их реальным временем захвата кадра `at_s` (независимо от рамок людей)."""
         if "pose" not in self.recorded_kinds:
             return
         pl = _compact_poses(poses)
-        if not pl:
+        self._note_channel("pose", at_s, {"p": pl} if pl else {}, {"p": []})
+
+    def note_faces(self, at_s: float, face_boxes: Any, faces: Any) -> None:
+        """Записать сырые рамки и имена лиц с временем захвата кадра."""
+        if "face" not in self.recorded_kinds:
             return
-        t_ms = int(at_s * 1000)
-        self._maybe_meta(t_ms)
-        sig = json.dumps(pl, separators=(",", ":"), ensure_ascii=False)
-        if sig == self._last_pose_sig and abs(t_ms - self._last_pose_ms) < DUP_HOLD_MS:
+        fb = _compact_boxes(face_boxes)
+        fl = _compact_faces(faces)
+        fields: dict[str, Any] = {}
+        if fb:
+            fields["fb"] = fb
+        if fl:
+            fields["f"] = fl
+        self._note_channel("face", at_s, fields, {"fb": [], "f": []})
+
+    def note_plates(self, at_s: float, plate_boxes: Any, plates: Any) -> None:
+        """Записать сырые рамки и номера машин с временем захвата кадра."""
+        if "plate" not in self.recorded_kinds:
             return
-        self._had_active = True
-        self._last_pose_sig = sig
-        self._last_pose_ms = t_ms
-        if t_ms > self._last_at_ms:
-            self._last_at_ms = t_ms
-        self._push({"t": t_ms, "p": pl})
+        lb = _compact_boxes(plate_boxes)
+        ll = _compact_plates(plates)
+        fields: dict[str, Any] = {}
+        if lb:
+            fields["lb"] = lb
+        if ll:
+            fields["l"] = ll
+        self._note_channel("plate", at_s, fields, {"lb": [], "l": []})
+
+    def note_objects(self, at_s: float, objects: Any) -> None:
+        """Записать список прочих активных объектов (животные, транспорт)."""
+        if not self.recorded_kinds:
+            return
+        ob = [str(o) for o in (objects or ()) if o]
+        self._note_channel("object", at_s, {"o": ob} if ob else {}, {"o": []})
 
     def note(
         self,
@@ -192,7 +252,8 @@ class AnalyticsTrack:
                 return
             self._had_active = False
             self._last_sig = ""
-            self._last_pose_sig = ""
+            self._ch_active.clear()
+            self._ch_sig.clear()
             t_ms = max(t_ms, self._last_at_ms + 1)
             self._last_at_ms = t_ms
             self._push({"t": t_ms})

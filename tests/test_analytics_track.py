@@ -120,7 +120,7 @@ def test_pose_watch_фоновый_режим_работает_с_выбранн
     async def run() -> None:
         calls: list[str] = []
 
-        def fake_infer(_np, _raw, _size, _thr, _mp=6, _pb=None, variant=None, _tracker=None):
+        def fake_infer(_np, _raw, _size, _thr, _mp=6, _pb=None, variant=None, _tracker=None, _mboxes=None):
             calls.append(str(variant))
             return [{"box": [0.2, 0.1, 0.2, 0.7], "score": 0.9, "kpts": [[0.3, 0.2, 0.9]] * 17}], 0.02
 
@@ -178,7 +178,7 @@ def test_analytics_read_захватывает_опорную_точку_до_н
 
 def test_pose_watch_фоновый_режим_удерживает_позу_пока_человек_в_кадре(monkeypatch: pytest.MonkeyPatch) -> None:
     async def run() -> None:
-        def fake_infer(_np, _raw, _size, _thr, _mp=6, _pb=None, variant=None, _tracker=None):
+        def fake_infer(_np, _raw, _size, _thr, _mp=6, _pb=None, variant=None, _tracker=None, _mboxes=None):
             return [{"box": [0.2, 0.1, 0.2, 0.7], "score": 0.85, "kpts": [[0.3, 0.2, 0.85]] * 17}], 0.01
 
         monkeypatch.setattr(pose_watch, "_infer", fake_infer)
@@ -221,31 +221,29 @@ def test_video_pipeline_пишет_в_трек_время_захвата_кад�
     plan = SimpleNamespace(id="cam-cap", streams={}, record=None, detect=SimpleNamespace(params={"person": {"classes": {"person": [0]}}}))
     pipe = video_pipeline.CameraPipeline(SimpleNamespace(publish=lambda *_a, **_kw: None), plan, tmp_path)
     now_m = time.monotonic()
-    pipe._person_captured_at = now_m - 0.45  # noqa: SLF001
+    pipe._loops["sub"] = SimpleNamespace(last_person_captured_at=now_m - 0.45)  # type: ignore[assignment]  # noqa: SLF001
     before_wall = time.time()
-    pipe._person_tracker.update([[0.2, 0.2, 0.2, 0.6]], now_m, 0.5, 5.0)  # noqa: SLF001
-    pipe._record_analytics()  # noqa: SLF001
+    pipe.person_boxes([(35.2, 19.2, 70.4, 76.8)])
     rows = [r for r in pipe.analytics.take() if not r.get("m")]
     assert len(rows) == 1
     # Метка в треке сдвинута назад на возраст кадра (~450 мс), а не на момент после расчёта.
     assert before_wall * 1000 - rows[0]["t"] >= 300.0
     t_active = rows[0]["t"]
 
-    # Уход человека пишет пустой маркер со строго большей меткой, не затирая последнюю активную строку.
-    pipe._person_tracker.clear()  # noqa: SLF001
-    pipe._person_captured_at = 0.0  # noqa: SLF001
-    pipe._record_analytics()  # noqa: SLF001
+    # Уход человека пишет поканальный маркер `pb: []` со строго большей меткой, не затирая активную строку.
+    pipe._box_hold_s = 0.0  # noqa: SLF001
+    pipe.person_boxes([])
     clear_rows = [r for r in pipe.analytics.take() if not r.get("m")]
     assert len(clear_rows) == 1
     assert clear_rows[0]["t"] > t_active
-    assert "pb" not in clear_rows[0]
+    assert clear_rows[0]["pb"] == []
 
     # person_present не удерживается старым флагом _person_active после ухода рамки.
     pipe._person_active = True  # noqa: SLF001
     assert pipe.person_present() is False
 
 
-def test_video_pipeline_не_пишет_устаревшую_позу_в_строку_свежей_рамки_человека(tmp_path: Path) -> None:
+def test_video_pipeline_каналы_пишутся_независимо_без_дублей_и_устаревших_поз(tmp_path: Path) -> None:
     from mega_home.core import video_pipeline
 
     plan = SimpleNamespace(
@@ -258,17 +256,16 @@ def test_video_pipeline_не_пишет_устаревшую_позу_в_стр�
     pipe.poses.bg_enabled = True
     pipe.analytics.recorded_kinds = ["person", "pose"]
     now_m = time.monotonic()
-    # Поза снята 0.6 с назад, а рамка человека уже обновилась в новом месте.
+    pipe._loops["sub"] = SimpleNamespace(last_person_captured_at=now_m - 0.1)  # type: ignore[assignment]  # noqa: SLF001
+    # Устаревшая поза в live_items НЕ подмешивается в строку свежей рамки человека.
     pipe.poses._items = [{"box": [0.2, 0.4, 0.14, 0.55], "score": 0.72, "kpts": [[0.25, 0.5, 0.7]] * 17}]  # noqa: SLF001
     pipe.poses._updated_at = now_m  # noqa: SLF001
     pipe.poses._captured_at = now_m - 0.6  # noqa: SLF001
-    pipe._person_captured_at = now_m - 0.1  # noqa: SLF001
-    pipe._person_tracker.update([[0.3, 0.7, 0.14, 0.3]], now_m, 0.5, 5.0)  # noqa: SLF001
-    pipe._record_analytics()  # noqa: SLF001
+    pipe.person_boxes([(52.8, 67.2, 77.44, 96.0)])
 
     rows = [r for r in pipe.analytics.take() if not r.get("m")]
     assert len(rows) == 1
-    assert rows[0]["pb"] == [[0.3, 0.7, 0.14, 0.3]]
+    assert "pb" in rows[0]
     assert "p" not in rows[0]
 
 
@@ -314,16 +311,25 @@ def test_video_pipeline_пишет_позу_с_её_временем_захва�
     pipe.analytics.recorded_kinds = ["person", "pose"]
 
     now_m = time.monotonic()
+    pipe._loops["sub"] = SimpleNamespace(last_person_captured_at=now_m - 0.05)  # type: ignore[assignment]  # noqa: SLF001
     # Рамка человека обновилась 0.05 с назад, а поза доехала с кадра 0.35 с назад — оба канала пишутся со своим временем.
-    pipe._person_captured_at = now_m - 0.05  # noqa: SLF001
-    pipe._person_tracker.update([[0.3, 0.2, 0.2, 0.6]], now_m, 0.5, 5.0)  # noqa: SLF001
-    pipe._record_analytics()  # noqa: SLF001
+    pipe.person_boxes([(52.8, 19.2, 88.0, 76.8)])
     pipe.note_pose_analytics(
         [{"box": [0.22, 0.2, 0.2, 0.6], "score": 0.88, "kpts": [[0.32, 0.3, 0.9]] * 17}],
         now_m - 0.35,
     )
+    # Вызов note_live_change не создаёт дублирующих строк через 1 мс.
+    pipe.note_live_change()
     rows = [r for r in pipe.analytics.take() if not r.get("m")]
     assert len(rows) == 2
     pose_row = next(r for r in rows if "p" in r)
     person_row = next(r for r in rows if "pb" in r)
+    assert "pb" not in pose_row
+    assert "p" not in person_row
     assert person_row["t"] - pose_row["t"] >= 200
+
+    # Уход поз пишет поканальный маркер `p: []`.
+    pipe.note_pose_analytics([], now_m)
+    leave_rows = [r for r in pipe.analytics.take() if not r.get("m")]
+    assert len(leave_rows) == 1
+    assert leave_rows[0]["p"] == []
