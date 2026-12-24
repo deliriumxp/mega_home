@@ -136,6 +136,8 @@ def _read_graph(np: Any, path: Path) -> dict[str, Any]:
                         item["gk"] = (g, cin_g, kh, kw)
                 elif item["op"] == "fc":
                     item["wt"] = np.ascontiguousarray(w.T)
+                elif item["op"] == "cha":
+                    item["w1"] = np.ascontiguousarray(w.reshape(w.shape[0], -1))
                 elif item["op"] == "prelu":
                     item["w"] = np.ascontiguousarray(w.reshape(-1, 1, 1)) if w.size > 1 else w
                 else:
@@ -165,6 +167,13 @@ def _read_graph(np: Any, path: Path) -> dict[str, Any]:
                     arr = data[k].astype(np.float32)
                     cct[k[4:]] = arr * data[f"{k}_s"].astype(np.float32).reshape([-1] + [1] * (arr.ndim - 1)) if f"{k}_s" in data else arr
             graph["cct"] = cct
+        if "simcc" in meta:
+            simcc: dict[str, Any] = dict(meta["simcc"])
+            for k in data.files:
+                if k.startswith("simcc_") and not k.endswith("_s"):
+                    arr = data[k].astype(np.float32)
+                    simcc[k[6:]] = arr * data[f"{k}_s"].astype(np.float32).reshape([-1] + [1] * (arr.ndim - 1)) if f"{k}_s" in data else arr
+            graph["simcc"] = simcc
         from . import native_nn  # noqa: PLC0415
 
         native_plan = native_nn.compile_graph(np, graph)
@@ -337,6 +346,13 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
             y = np.concatenate([reg[tid] for tid in item["in"]], axis=0)
         elif op == "flatten":
             y = inp.reshape(-1)
+        elif op == "cha":
+            gap = inp.mean(axis=(1, 2))
+            gate = item["w1"] @ gap
+            if "bias" in item:
+                gate = gate + item["bias"]
+            gate = np.clip(gate * np.float32(1.0 / 6.0) + np.float32(0.5), np.float32(0.0), np.float32(1.0))
+            y = inp * gate.reshape(-1, 1, 1)
         elif op == "fc":
             y = inp @ item["wt"]
             if "bias" in item:

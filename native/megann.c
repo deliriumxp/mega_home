@@ -144,6 +144,7 @@ enum {
     OP_SLICE = 10,
     OP_AVGPOOL = 11,
     OP_CONV_WINO = 12,
+    OP_CHA = 13,
 };
 
 enum {
@@ -1217,8 +1218,8 @@ static void dw_gen_fused(const float * restrict inp, const float * restrict w, c
 
 #define WINO_PTILE 256
 
-static inline void wino_in_tile_scalar(const float *in_c, int32_t H, int32_t W, int32_t ty, int32_t tx, float *V, size_t v_step, size_t idx) {
-    int32_t y0 = ty * 2 - 1, x0 = tx * 2 - 1;
+static inline void wino_in_tile_scalar(const float *in_c, int32_t H, int32_t W, int32_t ty, int32_t tx, int32_t pad, float *V, size_t v_step, size_t idx) {
+    int32_t y0 = ty * 2 - pad, x0 = tx * 2 - pad;
     float d[4][4];
     if (y0 >= 0 && y0 + 3 < H && x0 >= 0 && x0 + 3 < W) {
         const float *r0 = in_c + (size_t)y0 * W + x0;
@@ -1434,7 +1435,7 @@ static inline void wino_out_neon_act(
 #endif
 
 __attribute__((noinline))
-static void conv3x3_wino2x2_s1p1(
+static void conv3x3_wino2x2_s1(
     const float * restrict inp,
     const float * restrict U,
     const float * restrict bias,
@@ -1445,14 +1446,16 @@ static void conv3x3_wino2x2_s1p1(
     int32_t cout,
     int32_t H,
     int32_t W,
+    int32_t pad,
     int32_t act,
     int32_t prelu_size,
     int32_t sgemm_mode,
     const void *sgemm_ptr,
     int32_t cpu_flags
 ) {
-    int32_t th = (H + 1) / 2, tw = (W + 1) / 2;
-    int32_t HW = H * W;
+    int32_t OH = H + 2 * pad - 2, OW = W + 2 * pad - 2;
+    int32_t th = (OH + 1) / 2, tw = (OW + 1) / 2;
+    int32_t HW = H * W, OHW = OH * OW;
     int32_t strip_th = WINO_PTILE / tw;
     if (strip_th < 1) strip_th = 1;
     if (strip_th > th) strip_th = th;
@@ -1475,20 +1478,24 @@ static void conv3x3_wino2x2_s1p1(
             size_t c_off = (size_t)ic * pt;
             for (int32_t dy = 0; dy < cur_th; dy++) {
                 int32_t ty = ty0 + dy;
-                int32_t y0 = ty * 2 - 1;
+                int32_t y0 = ty * 2 - pad;
                 size_t row_off = c_off + (size_t)dy * tw;
-                if (y0 >= 0 && y0 + 3 < H && tw >= 2) {
+                if (y0 >= 0 && y0 + 3 < H && tw >= (pad ? 2 : 1)) {
                     const float *r0 = in_c + (size_t)y0 * W;
                     const float *r1 = r0 + W, *r2 = r1 + W, *r3 = r2 + W;
-                    wino_in_tile_scalar(in_c, H, W, ty, 0, V, v_step, row_off);
-                    int32_t tx = 1;
+                    int32_t tx = 0;
+                    if (pad > 0) {
+                        wino_in_tile_scalar(in_c, H, W, ty, 0, pad, V, v_step, row_off);
+                        tx = 1;
+                    }
 #ifdef __ARM_NEON
-                    if (tx + 4 <= tw && tx * 2 + 15 <= W) {
+                    if (tx + 4 <= tw && tx * 2 - pad + 16 <= W) {
+                        int32_t sx = tx * 2 - pad;
                         // Скользящий vld2q по 4 строкам: 4 тайла за итерацию (1 загрузка на тайл).
-                        float32x4x2_t p0 = vld2q_f32(r0 + 1), p1 = vld2q_f32(r1 + 1);
-                        float32x4x2_t p2 = vld2q_f32(r2 + 1), p3 = vld2q_f32(r3 + 1);
-                        for (; tx + 4 <= tw && tx * 2 + 15 <= W; tx += 4) {
-                            int32_t nx = tx * 2 + 7;
+                        float32x4x2_t p0 = vld2q_f32(r0 + sx), p1 = vld2q_f32(r1 + sx);
+                        float32x4x2_t p2 = vld2q_f32(r2 + sx), p3 = vld2q_f32(r3 + sx);
+                        for (; tx + 4 <= tw && tx * 2 - pad + 16 <= W; tx += 4) {
+                            int32_t nx = tx * 2 - pad + 8;
                             float32x4x2_t n0 = vld2q_f32(r0 + nx), n1 = vld2q_f32(r1 + nx);
                             float32x4x2_t n2 = vld2q_f32(r2 + nx), n3 = vld2q_f32(r3 + nx);
                             float32x4_t d00 = p0.val[0], d01 = p0.val[1], d02 = vextq_f32(p0.val[0], n0.val[0], 1), d03 = vextq_f32(p0.val[1], n0.val[1], 1);
@@ -1520,8 +1527,8 @@ static void conv3x3_wino2x2_s1p1(
                         }
                     }
 #elif defined(__x86_64__)
-                    for (; tx + 4 <= tw && tx * 2 + 9 <= W; tx += 4) {
-                        int32_t x0 = tx * 2 - 1;
+                    for (; tx + 4 <= tw && tx * 2 - pad + 10 <= W; tx += 4) {
+                        int32_t x0 = tx * 2 - pad;
                         __m128 a0 = _mm_loadu_ps(r0 + x0), b0 = _mm_loadu_ps(r0 + x0 + 4), c0 = _mm_loadu_ps(r0 + x0 + 2), e0 = _mm_loadu_ps(r0 + x0 + 6);
                         __m128 a1 = _mm_loadu_ps(r1 + x0), b1 = _mm_loadu_ps(r1 + x0 + 4), c1 = _mm_loadu_ps(r1 + x0 + 2), e1 = _mm_loadu_ps(r1 + x0 + 6);
                         __m128 a2 = _mm_loadu_ps(r2 + x0), b2 = _mm_loadu_ps(r2 + x0 + 4), c2 = _mm_loadu_ps(r2 + x0 + 2), e2 = _mm_loadu_ps(r2 + x0 + 6);
@@ -1556,11 +1563,11 @@ static void conv3x3_wino2x2_s1p1(
                     (void)r0; (void)r1; (void)r2; (void)r3;
 #endif
                     for (; tx < tw; tx++) {
-                        wino_in_tile_scalar(in_c, H, W, ty, tx, V, v_step, row_off + (size_t)tx);
+                        wino_in_tile_scalar(in_c, H, W, ty, tx, pad, V, v_step, row_off + (size_t)tx);
                     }
                 } else {
                     for (int32_t tx = 0; tx < tw; tx++) {
-                        wino_in_tile_scalar(in_c, H, W, ty, tx, V, v_step, row_off + (size_t)tx);
+                        wino_in_tile_scalar(in_c, H, W, ty, tx, pad, V, v_step, row_off + (size_t)tx);
                     }
                 }
             }
@@ -1575,24 +1582,26 @@ static void conv3x3_wino2x2_s1p1(
         // 3. Обратное преобразование A^T * M * A + запись 2x2 с bias и активацией
 #ifdef __ARM_NEON
         (void)cpu_flags;
-        if (act == ACT_SILU) wino_out_neon_act(M, out, bias, act_w, cout, H, W, tw, ty0, cur_th, ACT_SILU, prelu_size);
-        else if (act == ACT_RELU) wino_out_neon_act(M, out, bias, act_w, cout, H, W, tw, ty0, cur_th, ACT_RELU, prelu_size);
-        else if (act == ACT_NONE) wino_out_neon_act(M, out, bias, act_w, cout, H, W, tw, ty0, cur_th, ACT_NONE, prelu_size);
-        else wino_out_neon_act(M, out, bias, act_w, cout, H, W, tw, ty0, cur_th, act, prelu_size);
+        (void)OHW;
+        if (act == ACT_SILU) wino_out_neon_act(M, out, bias, act_w, cout, OH, OW, tw, ty0, cur_th, ACT_SILU, prelu_size);
+        else if (act == ACT_RELU) wino_out_neon_act(M, out, bias, act_w, cout, OH, OW, tw, ty0, cur_th, ACT_RELU, prelu_size);
+        else if (act == ACT_NONE) wino_out_neon_act(M, out, bias, act_w, cout, OH, OW, tw, ty0, cur_th, ACT_NONE, prelu_size);
+        else wino_out_neon_act(M, out, bias, act_w, cout, OH, OW, tw, ty0, cur_th, act, prelu_size);
 #elif defined(__x86_64__)
         if (cpu_flags & 1) {
-            wino_out_avx2(M, out, bias, act_w, cout, H, W, tw, ty0, cur_th, act, prelu_size);
+            (void)OHW;
+            wino_out_avx2(M, out, bias, act_w, cout, OH, OW, tw, ty0, cur_th, act, prelu_size);
             continue;
         }
         for (int32_t oc = 0; oc < cout; oc++) {
-            float *out_c = out + (size_t)oc * HW;
+            float *out_c = out + (size_t)oc * OHW;
             float b = bias ? bias[oc] : 0.0f;
             float pw = prelu_slope(act_w, prelu_size, oc);
             size_t o_off = (size_t)oc * pt;
             for (int32_t dy = 0; dy < cur_th; dy++) {
                 int32_t oy = (ty0 + dy) * 2;
-                float *row0 = out_c + (size_t)oy * W;
-                float *row1 = (oy + 1 < H) ? row0 + W : NULL;
+                float *row0 = out_c + (size_t)oy * OW;
+                float *row1 = (oy + 1 < OH) ? row0 + OW : NULL;
                 size_t row_off = o_off + (size_t)dy * tw;
                 for (int32_t tx = 0; tx < tw; tx++) {
                     size_t idx = row_off + (size_t)tx;
@@ -1604,10 +1613,10 @@ static void conv3x3_wino2x2_s1p1(
                     float s10 = m10 - m20 - m30, s11 = m11 - m21 - m31, s12 = m12 - m22 - m32, s13 = m13 - m23 - m33;
                     int32_t ox = tx * 2;
                     row0[ox] = apply_act_scalar(s00 + s01 + s02 + b, act, pw);
-                    if (ox + 1 < W) row0[ox + 1] = apply_act_scalar(s01 - s02 - s03 + b, act, pw);
+                    if (ox + 1 < OW) row0[ox + 1] = apply_act_scalar(s01 - s02 - s03 + b, act, pw);
                     if (row1) {
                         row1[ox] = apply_act_scalar(s10 + s11 + s12 + b, act, pw);
-                        if (ox + 1 < W) row1[ox + 1] = apply_act_scalar(s11 - s12 - s13 + b, act, pw);
+                        if (ox + 1 < OW) row1[ox + 1] = apply_act_scalar(s11 - s12 - s13 + b, act, pw);
                     }
                 }
             }
@@ -3028,18 +3037,61 @@ static void gemm_i8_neon_sdot(
 
 static inline int32_t can_use_i8(const MegaOp *op, int64_t N, int32_t cpu_flags) {
     if (!op->wq || !op->wscale || (op->cout & 3)) return 0;
+    int64_t K = (int64_t)op->cin_g * op->kh * op->kw;
 #ifdef __x86_64__
     if (op->wsum_scaled == NULL) return 0;
     if (cpu_flags & (4 | 8)) return N >= 16;
-    return (cpu_flags & 1) && op->cout >= 64 && op->cin_g >= 64 && N >= 128;
+    return (cpu_flags & 1) && op->cout >= 32 && K >= 64 && N >= 96;
 #elif defined(__ARM_NEON)
     if (cpu_flags & 4) return N >= 16;
-    return (cpu_flags & 2) && op->cout >= 64 && op->cin_g >= 64 && N >= 192;
+    return (cpu_flags & 2) && op->cout >= 24 && K >= 64 && N >= 32;
 #else
     (void)N;
+    (void)K;
     (void)cpu_flags;
     return 0;
 #endif
+}
+
+static void op_cha(
+    const float * restrict inp,
+    const float * restrict w,
+    const float * restrict bias,
+    float * restrict out,
+    float * restrict scratch,
+    int32_t C,
+    int32_t HW,
+    int32_t cpu_flags
+) {
+    float *gap = scratch;
+    float *gate = scratch + C;
+    float inv_hw = 1.0f / (float)HW;
+    for (int32_t c = 0; c < C; c++) {
+        const float *src = inp + (size_t)c * HW;
+        float sum = 0.0f;
+        int32_t i = 0;
+#ifdef __ARM_NEON
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        for (; i + 4 <= HW; i += 4) acc = vaddq_f32(acc, vld1q_f32(src + i));
+        sum = vaddvq_f32(acc);
+#endif
+        for (; i < HW; i++) sum += src[i];
+        gap[c] = sum * inv_hw;
+    }
+    gemv_f32(w, gap, bias, gate, C, C, cpu_flags);
+    for (int32_t c = 0; c < C; c++) {
+        float g = gate[c] * (1.0f / 6.0f) + 0.5f;
+        if (g < 0.0f) g = 0.0f;
+        else if (g > 1.0f) g = 1.0f;
+        const float *src = inp + (size_t)c * HW;
+        float *dst = out + (size_t)c * HW;
+        int32_t i = 0;
+#ifdef __ARM_NEON
+        float32x4_t vg = vdupq_n_f32(g);
+        for (; i + 4 <= HW; i += 4) vst1q_f32(dst + i, vmulq_f32(vld1q_f32(src + i), vg));
+#endif
+        for (; i < HW; i++) dst[i] = src[i] * g;
+    }
 }
 
 static inline int64_t i8_scratch_floats(int64_t K) {
@@ -3212,6 +3264,10 @@ int64_t megann_run_graph(
             out.c = in0.c;
             out.h = (sh - op->kh) / op->stride + 1;
             out.w = (sw - op->kw) / op->stride + 1;
+        } else if (op->op == OP_CHA) {
+            if (!op->w || (op->has_bias && !op->b) || op->cout != in0.c || op->cin_g != in0.c) return -3;
+            int64_t need = (int64_t)in0.c * 2;
+            if (need > scratch_floats) scratch_floats = need;
         } else if (op->op != OP_ACT) {
             return -3;
         }
@@ -3253,7 +3309,7 @@ int64_t megann_run_graph(
 
         if (op->op == OP_CONV_WINO) {
             const float *bias = op->has_bias ? op->b : NULL;
-            conv3x3_wino2x2_s1p1(inp, op->w, bias, op->act_w, out, scratch, in0.c, op->cout, in0.h, in0.w, op->act, op->prelu_size, sgemm_mode, sgemm_ptr, cpu_flags);
+            conv3x3_wino2x2_s1(inp, op->w, bias, op->act_w, out, scratch, in0.c, op->cout, in0.h, in0.w, op->pt, op->act, op->prelu_size, sgemm_mode, sgemm_ptr, cpu_flags);
         } else if (op->op == OP_CONV) {
             const float *bias = op->has_bias ? op->b : NULL;
             if (op->groups == op->cout && op->cin_g == 1 && (op->kh > 1 || op->kw > 1 || op->stride > 1 || op->pt || op->pl || op->pb || op->pr)) {
@@ -3375,6 +3431,8 @@ int64_t megann_run_graph(
             memcpy(out, inp + (size_t)op->kh * plane, (size_t)(op->kw - op->kh) * plane * sizeof(float));
         } else if (op->op == OP_AVGPOOL) {
             op_avgpool(inp, out, in0.c, in0.h, in0.w, op->kh, op->stride, op->pt, op->pl, op->pb, op->pr);
+        } else if (op->op == OP_CHA) {
+            op_cha(inp, op->w, op->has_bias ? op->b : NULL, out, scratch, in0.c, in0.h * in0.w, cpu_flags);
         } else if (op->op == OP_ACT) {
             apply_bias_act_range(inp, out, NULL, op->act_w, in0.c, in0.h * in0.w, op->act, op->prelu_size, cpu_flags);
         }

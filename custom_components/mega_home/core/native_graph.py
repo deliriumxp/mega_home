@@ -13,9 +13,9 @@ _IS_ARM64 = platform.machine().lower() in ("aarch64", "arm64")
 _OP_CODES = {
     "conv": 1, "focus": 2, "maxpool": 3, "upsample2": 4,
     "add": 5, "concat": 6, "flatten": 7, "fc": 8, "act": 9,
-    "slice": 10, "avgpool": 11, "conv_wino": 12,
+    "slice": 10, "avgpool": 11, "conv_wino": 12, "cha": 13,
 }
-_GRAPH_OPS = ("conv", "focus", "maxpool", "avgpool", "upsample2", "add", "concat", "flatten", "fc", "slice")
+_GRAPH_OPS = ("conv", "focus", "maxpool", "avgpool", "upsample2", "add", "concat", "flatten", "fc", "slice", "cha")
 _STANDALONE_ACTS = ("relu", "silu", "sigmoid", "prelu", "relu6")
 _ACT_CODES = {"none": 0, "relu": 1, "silu": 2, "sigmoid": 3, "prelu": 4, "relu6": 5}
 
@@ -117,11 +117,11 @@ def _pack_conv(np: Any, cop: MegaOp, item: dict[str, Any], keep_refs: list[Any],
         kh, kw = item["k"]
         cop.groups, cop.kh, cop.kw = 1, int(kh), int(kw)
         cop.cout, cop.cin_g = w.shape[0], w.shape[1] // (int(kh) * int(kw))
-        # Winograd F(2x2, 3x3) выгоден при cin,cout >= 48 (2.25x экономия MAC на Cortex-A53 и x86).
+        # Winograd F(2x2, 3x3) выгоден при cin,cout >= 48 (или pad=0, cin >= 32, cout >= 48: 2.25x экономия MAC без потерь точности OCR).
         if (
             cop.kh == 3 and cop.kw == 3 and cop.stride == 1
-            and cop.pt == 1 and cop.pl == 1 and cop.pb == 1 and cop.pr == 1
-            and cop.cin_g >= 48 and cop.cout >= 48
+            and cop.pt == cop.pl == cop.pb == cop.pr and cop.pt in (0, 1)
+            and ((cop.cin_g >= 48 and cop.cout >= 48) or (cop.pt == 0 and cop.cin_g >= 32 and cop.cout >= 48))
         ):
             g_mat = np.array(
                 [[1.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [0.0, 0.0, 1.0]],
@@ -132,6 +132,8 @@ def _pack_conv(np: Any, cop: MegaOp, item: dict[str, Any], keep_refs: list[Any],
             u = np.einsum("ai,ocik,bk->aboc", g_mat, w4, g_mat).reshape(16, cop.cout, cop.cin_g)
             w = np.ascontiguousarray(u, dtype=np.float32)
             cop.op = _OP_CODES["conv_wino"]
+        elif allow_i8 and cop.cout >= 16 and (cop.cout % 4) == 0 and w.shape[1] >= 32 and cop.cout * w.shape[1] >= 1024:
+            w_i8 = w
     elif "dw" in item:
         dw = item["dw"]
         if "dk" in item:
@@ -182,6 +184,13 @@ def _pack_op(np: Any, cop: MegaOp, op_name: str, item: dict[str, Any], keep_refs
         if "bias" in item:
             cop.b, _ = _bind_vec(np, item["bias"], keep_refs)
             cop.has_bias = 1
+    elif op_name == "cha":
+        w = np.ascontiguousarray(item["w1"], dtype=np.float32)
+        keep_refs.append(w)
+        cop.w, cop.cout, cop.cin_g = w.ctypes.data, w.shape[0], w.shape[1]
+        if "bias" in item:
+            cop.b, _ = _bind_vec(np, item["bias"], keep_refs)
+            cop.has_bias = 1
 
 
 def build_plan(np: Any, graph: dict[str, Any]) -> dict[str, Any] | None:
@@ -217,7 +226,7 @@ def build_plan(np: Any, graph: dict[str, Any]) -> dict[str, Any] | None:
             is_1d[out_tid] = is_1d[in_tids[0]]
 
         reused = -1
-        if op_name in ("add", *_STANDALONE_ACTS, "flatten"):
+        if op_name in ("add", *_STANDALONE_ACTS, "flatten", "cha"):
             for cand in in_tids:
                 if cand != 0 and cand not in outputs and last_use.get(cand, -1) == sidx:
                     reused = tid_to_slot[cand]
@@ -233,7 +242,7 @@ def build_plan(np: Any, graph: dict[str, Any]) -> dict[str, Any] | None:
         for k, tid in enumerate(in_tids):
             cop.in_tid[k], cop.in_slot[k] = tid, tid_to_slot[tid]
         cop.out_tid, cop.out_slot = out_tid, out_slot
-        _pack_op(np, cop, op_name, item, keep_refs, allow_i8=(in_tids[0] != 0 and out_tid not in outputs))
+        _pack_op(np, cop, op_name, item, keep_refs, allow_i8=(in_tids[0] != 0 and out_tid not in outputs and "cct" not in graph))
 
     if next_slot > 64:
         return None

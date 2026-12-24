@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 
 from aiohttp import web
 
-from . import frame_analyze, host_load, nn, recorder_events
+from . import frame_analyze, host_load, nn, pose, recorder_events
 
 if TYPE_CHECKING:
     from .recorder import Recorder
@@ -115,8 +115,9 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
                     face_profiles=recorder.faces, known_plates=recorder.plates,
                     face_tune=pipe.faces.tune if pipe is not None else None,
                     plate_tune=pipe.plates.tune if pipe is not None else None,
-                    pose_threshold=pipe.poses.threshold if pipe is not None else 0.30,
+                    pose_threshold=pipe.poses.threshold if pipe is not None else 0.25,
                     pose_size=pipe.poses.size if pipe is not None else None,
+                    pose_max_people=pipe.poses.max_people if pipe is not None else pose.DEFAULT_MAX_PEOPLE,
                 )
                 data, spent = await recorder.env.run(fn)
             except (OSError, ValueError):

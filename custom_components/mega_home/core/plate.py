@@ -58,6 +58,7 @@ _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "long_motion_s": ("longMotionSec", 8.0, 2.0, 60.0, False),
     "motion_margin": ("motionMargin", 0.10, 0.0, 0.40, False),
     "motion_win_s": ("motionWinSec", 3.0, 0.5, 15.0, False),
+    "roi_max_frac": ("roiMaxFrac", 0.72, 0.0, 0.95, False),
     "parked_hits": ("parkedHits", 3, 1, 10, True),
     "parked_recheck_s": ("parkedRecheckSec", 12.0, 2.0, 120.0, False),
     "shot_width": ("shotWidth", 480, 160, 1280, True),
@@ -318,6 +319,33 @@ def _norm_iou(a: list[float], b: list[float]) -> float:
     return inter / union if union > 0.0 else 0.0
 
 
+def _motion_roi(
+    motion_boxes: list[list[float]] | None,
+    margin: float,
+    max_frac: float,
+) -> tuple[float, float, float, float] | None:
+    """Объединить зоны движения с запасом в ROI `[x0, y0, x1, y1]`, если он заметно меньше кадра."""
+    if not motion_boxes or max_frac <= 0.0:
+        return None
+    pad = max(margin, 0.12)
+    x0 = max(0.0, min(b[0] for b in motion_boxes) - pad)
+    y0 = max(0.0, min(b[1] for b in motion_boxes) - pad)
+    x1 = min(1.0, max(b[0] + b[2] for b in motion_boxes) + pad)
+    y1 = min(1.0, max(b[1] + b[3] for b in motion_boxes) + pad)
+    min_span = 0.42
+    if x1 - x0 < min_span:
+        cx = (x0 + x1) * 0.5
+        x0 = min(max(0.0, cx - min_span * 0.5), 1.0 - min_span)
+        x1 = x0 + min_span
+    if y1 - y0 < min_span:
+        cy = (y0 + y1) * 0.5
+        y0 = min(max(0.0, cy - min_span * 0.5), 1.0 - min_span)
+        y1 = y0 + min_span
+    if (x1 - x0) > max_frac or (y1 - y0) > max_frac:
+        return None
+    return (x0, y0, x1, y1)
+
+
 def _overlaps_motion(box: list[float], motion_boxes: list[list[float]], margin: float) -> bool:
     x0, y0, x1, y1 = box[0], box[1], box[0] + box[2], box[1] + box[3]
     for mb in motion_boxes:
@@ -377,7 +405,23 @@ def recognize_jpeg(
 
     det_model = load_graph(np, DET_MODEL)
     t_det = time.perf_counter()
-    found = detect_plates(np, det_model, det_img, score_thr=cfg.threshold, mask=mask, det_w=cfg.det_width, det_h=cfg.det_height)
+    roi = _motion_roi(motion_boxes, float(cfg.motion_margin), float(cfg.roi_max_frac))
+    if roi is not None:
+        rx0, ry0, rx1, ry1 = roi
+        dw_img, dh_img = det_img.size
+        cx0, cy0 = int(rx0 * dw_img), int(ry0 * dh_img)
+        cx1, cy1 = max(cx0 + 16, int(round(rx1 * dw_img))), max(cy0 + 16, int(round(ry1 * dh_img)))
+        roi_img = det_img.crop((cx0, cy0, min(dw_img, cx1), min(dh_img, cy1)))
+        roi_w = _align32(int(round(cfg.det_width * (rx1 - rx0))), 256)
+        roi_h = _align32(int(round(cfg.det_height * (ry1 - ry0))), 160)
+        raw_found = detect_plates(np, det_model, roi_img, score_thr=cfg.threshold, mask=None, det_w=roi_w, det_h=roi_h)
+        found = [
+            (sc, (b[0] + cx0, b[1] + cy0, b[2] + cx0, b[3] + cy0))
+            for sc, b in raw_found
+            if not _masked((b[0] + cx0, b[1] + cy0, b[2] + cx0, b[3] + cy0), dw_img, dh_img, mask)
+        ]
+    else:
+        found = detect_plates(np, det_model, det_img, score_thr=cfg.threshold, mask=mask, det_w=cfg.det_width, det_h=cfg.det_height)
     if shrunk and found:
         sx, sy = w / max(det_img.width, 1), h / max(det_img.height, 1)
         found = [(sc, (b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy)) for sc, b in found]

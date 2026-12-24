@@ -713,6 +713,12 @@ def test_размер_ядра_не_растёт_прикладной_логик
     модуль `core/frame_analyze.py` и маршрут `GET/POST /analyze-frame` службы `recorder` для прогона выбранных
     детекторов (`person`, `face`, `plate`, `pose`) по переданному JPEG-кадру при просмотре записи.
     Замер — 20 820; планка — +42.
+    ⚠ 20 862 → 21 036 (0.7.51, двухэтапные позы RTMPose-t + ускорение движка `_megann` и ROI номеров),
+    п. 2 закрытого списка — переход поз на двухэтапный `RTMPose-t` (SimCC) по вырезам людей (`core/pose.py`,
+    `core/pose_watch.py`), поддержка операции внимания по каналам `OP_CHA`, INT8 на `3×3` и Winograd `pad=0`
+    (`core/nn.py`, `core/native_graph.py`), вырез ROI по движению в `core/plate.py` (`roiMaxFrac`), общий декод
+    кадра и исправление склейки списков рамок в `core/frame_analyze.py`.
+    Замер — 20 994; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 20862
+    assert total <= 21036

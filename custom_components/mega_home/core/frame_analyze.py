@@ -1,13 +1,12 @@
 """Разовый анализ кадра JPEG по запросу просмотра архива (`POST /analyze-frame`).
 
 Запускает только запрошенные зрителем слои (`person`, `face`, `plate`, `pose`) поверх уже
-загруженных моделей `core/`, возвращая ту же форму ответа, что `/live-detect`.
+загруженных моделей `core/`, декодируя JPEG один раз и переиспользуя рамки людей для поз.
 """
 
 from __future__ import annotations
 
 import dataclasses
-import io
 import time
 from typing import Any
 
@@ -15,16 +14,6 @@ from . import face, person, plate, pose
 
 MAX_FRAME_BYTES = 128 * 1024
 ALL_KINDS = ("person", "face", "plate", "pose")
-
-
-def _jpeg_width(raw: bytes) -> int:
-    try:
-        from PIL import Image  # noqa: PLC0415
-
-        with Image.open(io.BytesIO(raw)) as img:
-            return int(img.size[0])
-    except Exception:
-        return 1280
 
 
 def _scale_face_tune(tune: Any, img_w: int) -> Any:
@@ -84,33 +73,43 @@ def analyze_jpeg(
     person_threshold: float = 0.35,
     face_tune: Any = None,
     plate_tune: Any = None,
-    pose_threshold: float = 0.30,
+    pose_threshold: float = 0.25,
     pose_size: tuple[int, int] | None = None,
+    pose_max_people: int = pose.DEFAULT_MAX_PEOPLE,
 ) -> tuple[dict[str, Any], float]:
     """Прогнать запрошенные детекторы по одному JPEG-кадру (в исполнителе)."""
     t0 = time.thread_time()
     out: dict[str, Any] = {}
-    img_w = _jpeg_width(raw) if ("face" in kinds or "plate" in kinds) else 1280
+    # Один общий декод JPEG для всех слоёв кадра (и сразу валидирует битые байты → OSError/ValueError).
+    img_rgb, img_w, img_h, _ = person.open_frame(raw)
 
-    if "person" in kinds and person.MODEL.is_file():
-        pmodel = person.load(np)
+    want_person = "person" in kinds and person.MODEL.is_file()
+    want_pose = "pose" in kinds and pose.available()
+    pose_people: list[tuple[float, float, float, float]] | None = None
+
+    if (want_person or want_pose) and person.MODEL.is_file():
+        pmodel = person.load(np, variant="fast" if (not want_person and pose._IS_ARM) else "accurate")
         found_people: list[tuple[float, float, float, float]] = []
+        thr = min(person_threshold, pose_threshold) if want_pose else person_threshold
         person.detect_objects(
             np,
             pmodel,
-            raw,
+            img_rgb,
             person.DEFAULT_CLASSES,
-            threshold=person_threshold,
+            threshold=thr,
             people=found_people,
             people_all=True,
-            scale_from=(1000, 1000),
+            scale_from=(img_w, img_h),
         )
-        out["personBoxes"] = [
-            [round(float(x0) / 1000.0, 4), round(float(y0) / 1000.0, 4),
-             round(float(x1 - x0) / 1000.0, 4), round(float(y1 - y0) / 1000.0, 4)]
-            for x0, y0, x1, y1 in found_people
-            if x1 > x0 and y1 > y0
-        ]
+        pose_people = found_people
+        if want_person:
+            inv_w, inv_h = 1.0 / max(float(img_w), 1.0), 1.0 / max(float(img_h), 1.0)
+            out["personBoxes"] = [
+                [round(float(x0) * inv_w, 4), round(float(y0) * inv_h, 4),
+                 round(float(x1 - x0) * inv_w, 4), round(float(y1 - y0) * inv_h, 4)]
+                for x0, y0, x1, y1 in found_people
+                if x1 > x0 and y1 > y0
+            ]
 
     if "face" in kinds and face.DET_MODEL.is_file() and face.REC_MODEL.is_file():
         res = face.recognize_jpeg(np, raw, face_profiles, tune=_scale_face_tune(face_tune, img_w))
@@ -124,7 +123,7 @@ def analyze_jpeg(
             match = item.get("match")
             if isinstance(match, dict) and match.get("name"):
                 fnames.append({"id": str(match.get("id") or match["name"]), "name": str(match["name"]), "box": nbox})
-        for extra in (res.get("boxOnly") or ()) + (res.get("keepBoxes") or ()):
+        for extra in (*list(res.get("boxOnly") or ()), *list(res.get("keepBoxes") or ())):
             nbox = _norm_box(extra)
             if nbox:
                 fboxes.append(nbox)
@@ -146,15 +145,22 @@ def analyze_jpeg(
                     "label": str(item.get("label") or ""),
                     "box": nbox,
                 })
-        for extra in (res.get("boxOnly") or ()) + (res.get("parkedBoxes") or ()):
+        for extra in (*list(res.get("boxOnly") or ()), *list(res.get("parkedBoxes") or ())):
             nbox = _norm_box(extra)
             if nbox:
                 pboxes.append(nbox)
         out["plateBoxes"] = pboxes
         out["plates"] = pitems
 
-    if "pose" in kinds and pose.available():
+    if want_pose:
         pose_model = pose.load(np, size=pose_size)
-        out["poses"] = pose.detect_poses(np, pose_model, raw, threshold=pose_threshold)
+        out["poses"] = pose.detect_poses(
+            np,
+            pose_model,
+            img_rgb,
+            threshold=pose_threshold,
+            max_people=pose_max_people,
+            person_boxes=pose_people,
+        )
 
     return out, time.thread_time() - t0

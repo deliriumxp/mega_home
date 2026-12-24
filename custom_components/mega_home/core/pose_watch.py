@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 _DEFAULT_STEP_S = 0.6 if pose._IS_ARM else 0.4
 _DEFAULT_TTL_S = 4.0
-_DEFAULT_THR = 0.30
+_DEFAULT_THR = 0.25
 _MIN_PACE_MULT = 1.25
 
 
@@ -27,10 +27,16 @@ def _num(cfg: dict[str, Any], key: str, default: float, lo: float, hi: float) ->
     return min(max(v, lo), hi) if math.isfinite(v) else default
 
 
-def _infer(np: Any, raw: bytes, size: tuple[int, int] | None, threshold: float) -> tuple[list[dict[str, Any]], float]:
+def _infer(
+    np: Any,
+    raw: bytes,
+    size: tuple[int, int] | None,
+    threshold: float,
+    max_people: int = pose.DEFAULT_MAX_PEOPLE,
+) -> tuple[list[dict[str, Any]], float]:
     t0 = time.thread_time()
     model = pose.load(np, size=size)
-    items = pose.detect_poses(np, model, raw, threshold=threshold)
+    items = pose.detect_poses(np, model, raw, threshold=threshold, max_people=max_people)
     return items, time.thread_time() - t0
 
 
@@ -45,6 +51,7 @@ class PoseWatch:
         self.threshold = _num(cfg, "threshold", _DEFAULT_THR, 0.1, 0.9)
         self.step_s = _num(cfg, "stepSec", _DEFAULT_STEP_S, 0.15, 5.0)
         self.ttl_s = _num(cfg, "ttlSec", _DEFAULT_TTL_S, 1.0, 15.0)
+        self.max_people = int(_num(cfg, "maxPeople", float(pose.DEFAULT_MAX_PEOPLE), 1, 12))
         w = int(_num(cfg, "width", 0, 0, 640))
         h = int(_num(cfg, "height", 0, 0, 480))
         self.size = (w, h) if (w >= 128 and h >= 96 and w % 32 == 0 and h % 32 == 0) else None
@@ -107,7 +114,7 @@ class PoseWatch:
                     raw, last_stamp = shot
                     async with rec.face_sem:
                         t0 = time.monotonic()
-                        items, spent = await rec.env.run(_infer, np, raw, self.size, self.threshold)
+                        items, spent = await rec.env.run(_infer, np, raw, self.size, self.threshold, self.max_people)
                         elapsed = time.monotonic() - t0
                     host_load.spent(f"pose:{self.pipe.plan.id}", spent)
                     if time.monotonic() >= self._live_until:

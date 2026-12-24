@@ -389,3 +389,37 @@ def test_откат_noexec_и_проверки_среды(monkeypatch: pytest.Mo
         _reset_engine(m)
         m.setattr(platform, "machine", lambda: "mips64")
         assert native_nn.get_engine() is None
+
+
+def test_cha_и_winograd_без_паддинга_совпадают_с_numpy() -> None:
+    rng = np.random.default_rng(77)
+    # 1. ChannelAttention (OP_CHA)
+    c, h, w = 48, 16, 12
+    x = rng.standard_normal((c, h, w)).astype(np.float32)
+    w_cha = rng.standard_normal((c, c)).astype(np.float32) * 0.1
+    b_cha = rng.standard_normal((c,)).astype(np.float32) * 0.2
+    g_cha = {"ops": [{"op": "cha", "in": [0], "out": 1, "w1": np.ascontiguousarray(w_cha), "bias": b_cha, "drop": ()}], "outputs": [1]}
+    plan = native_nn.compile_graph(np, g_cha)
+    assert plan is not None
+    out_nat = native_nn.run_graph(np, plan, x)[0]
+    out_ref = nn.run_graph(np, g_cha, x)[0]
+    assert np.allclose(out_nat, out_ref, atol=1e-4)
+
+    # 2. Winograd F(2x2, 3x3) с pad=0 (используется в OCR номеров)
+    x2 = rng.standard_normal((32, 31, 63)).astype(np.float32)
+    w2 = rng.standard_normal((48, 32 * 9)).astype(np.float32) * 0.08
+    b2 = rng.standard_normal((48, 1, 1)).astype(np.float32) * 0.1
+    g_wino = {
+        "ops": [
+            {"op": "conv", "in": [0], "out": 1, "s": 1, "p": [0, 0, 0, 0], "g": 1, "w2": np.ascontiguousarray(w2), "k": (3, 3), "bias": b2, "drop": ()},
+            {"op": "relu", "in": [1], "out": 2, "drop": (1,)},
+        ],
+        "outputs": [2],
+        "cct": {},
+    }
+    plan2 = native_nn.compile_graph(np, g_wino)
+    assert plan2 is not None and plan2["c_ops"][0].op == 12
+    out_nat2 = native_nn.run_graph(np, plan2, x2)[0]
+    out_ref2 = nn.run_graph(np, g_wino, x2)[0]
+    assert out_nat2.shape == out_ref2.shape == (48, 29, 61)
+    assert np.allclose(out_nat2, out_ref2, atol=1e-4)

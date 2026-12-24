@@ -289,16 +289,17 @@ def test_plate_relative_size_and_motion_filter(monkeypatch):
     assert ocr_calls == []
 
     # 3. Крупная табличка (120x40 на 1080p = 6.25% ширины) вне зоны движения не запускает OCR.
+    no_roi = plate.tune_of({"roiMaxFrac": 0.0})
     monkeypatch.setattr(plate, "detect_plates", lambda *_a, **_kw: [(0.85, (400.0, 250.0, 460.0, 270.0))])
-    r_static = plate.recognize_jpeg(np, raw, {}, motion_boxes=[[0.0, 0.0, 0.1, 0.1]])
+    r_static = plate.recognize_jpeg(np, raw, {}, tune=no_roi, motion_boxes=[[0.0, 0.0, 0.1, 0.1]])
     assert r_static["plates"] == [] and len(r_static["parkedBoxes"]) == 1
     assert ocr_calls == []
 
     # 4. Та же табличка в зоне движения — проходит в OCR; при skip_ocr_boxes — пропускается.
-    r_moving = plate.recognize_jpeg(np, raw, {}, motion_boxes=[[0.38, 0.42, 0.18, 0.2]])
+    r_moving = plate.recognize_jpeg(np, raw, {}, tune=no_roi, motion_boxes=[[0.38, 0.42, 0.18, 0.2]])
     assert len(r_moving["plates"]) == 1 and len(ocr_calls) == 1
     nbox = r_moving["plates"][0]["box"]
-    r_cooldown = plate.recognize_jpeg(np, raw, {}, motion_boxes=[[0.38, 0.42, 0.18, 0.2]], skip_ocr_boxes=[nbox])
+    r_cooldown = plate.recognize_jpeg(np, raw, {}, tune=no_roi, motion_boxes=[[0.38, 0.42, 0.18, 0.2]], skip_ocr_boxes=[nbox])
     assert r_cooldown["plates"] == [] and len(r_cooldown["parkedBoxes"]) == 1 and len(ocr_calls) == 1
 
 
@@ -359,7 +360,7 @@ def test_plate_битый_jpeg_припаркованные_не_вытесня�
     moving_box = (0.70, (400.0, 350.0, 460.0, 370.0))
     monkeypatch.setattr(plate, "detect_plates", lambda *_a, **_kw: [*parked_boxes, moving_box])
     monkeypatch.setattr(plate, "read_plate", lambda *_a, **_kw: ("А123ВС77", 0.90, 0.80))
-    res = plate.recognize_jpeg(np, raw, {}, tune=plate.tune_of({"maxPlates": 4}), motion_boxes=[[0.38, 0.60, 0.18, 0.20]])
+    res = plate.recognize_jpeg(np, raw, {}, tune=plate.tune_of({"maxPlates": 4, "roiMaxFrac": 0.0}), motion_boxes=[[0.38, 0.60, 0.18, 0.20]])
     assert len(res["plates"]) == 1 and res["plates"][0]["number"] == "А123ВС77"
     assert len(res["parkedBoxes"]) == 4
 
@@ -371,3 +372,33 @@ def test_plate_битый_jpeg_припаркованные_не_вытесня�
     watch = plate_watch.PlateWatch(pipe)  # type: ignore[arg-type]
     watch._motion_boxes = [(1.0, [[0.1, 0.1, 0.2, 0.2]])]  # noqa: SLF001
     assert watch._recent_motion(10.0, watch.tune) is None  # noqa: SLF001
+
+
+def test_plate_roi_вырезает_область_движения_и_пересчитывает_координаты(monkeypatch):
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1920, 1080), (40, 50, 60)).save(buf, "JPEG")
+    raw = buf.getvalue()
+    seen: list[tuple[tuple[int, int], int, int]] = []
+    ocr_boxes: list[tuple[float, float, float, float]] = []
+
+    monkeypatch.setattr(plate, "load_graph", lambda *_a, **_kw: {})
+
+    def fake_det(_np, _m, img, **kw):
+        seen.append((img.size, int(kw["det_w"]), int(kw["det_h"])))
+        cx, cy = img.width * 0.5, img.height * 0.5
+        return [(0.9, (cx - 30.0, cy - 10.0, cx + 30.0, cy + 10.0))]
+
+    monkeypatch.setattr(plate, "detect_plates", fake_det)
+    monkeypatch.setattr(plate, "read_plate", lambda _np, _m, _img, box: (ocr_boxes.append(box), ("В777ОР77", 0.9, 0.8))[1])
+
+    res = plate.recognize_jpeg(np, raw, {}, motion_boxes=[[0.40, 0.45, 0.15, 0.15]])
+    assert len(seen) == 1
+    roi_size, det_w, det_h = seen[0]
+    assert roi_size[0] < 600 and det_w < 640 and det_h < 384
+    assert len(res["plates"]) == 1 and res["plates"][0]["number"] == "В777ОР77"
+    bx, by, bw, bh = res["plates"][0]["box"]
+    assert 0.35 < bx < 0.55 and 0.40 < by < 0.60 and bw > 0.05 and bh > 0.02
+    assert len(ocr_boxes) == 1 and ocr_boxes[0][0] > 700.0
