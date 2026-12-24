@@ -186,7 +186,7 @@ class PoseWatch:
                     if picked and picked[1] != last_stamp and time.time() - picked[1] < max(self.ttl_s, 5.0):
                         raw, last_stamp, frame_mono = picked
                         recent_boxes = getattr(self.pipe, "recent_person_boxes", None)
-                        pboxes = recent_boxes(max(self.step_s * 1.25, 0.65)) if recent_boxes is not None else None
+                        pboxes = recent_boxes(min(self.step_s, 0.30)) if recent_boxes is not None else None
                         t0 = time.monotonic()
                         variant = self.active_model()
                         extra: tuple[Any, ...] = (pboxes, variant, self._tracker) if pboxes is not None else (None, variant, self._tracker)

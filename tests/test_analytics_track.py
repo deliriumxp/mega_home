@@ -243,3 +243,30 @@ def test_video_pipeline_пишет_в_трек_время_захвата_кад�
     # person_present не удерживается старым флагом _person_active после ухода рамки.
     pipe._person_active = True  # noqa: SLF001
     assert pipe.person_present() is False
+
+
+def test_video_pipeline_не_пишет_устаревшую_позу_в_строку_свежей_рамки_человека(tmp_path: Path) -> None:
+    from mega_home.core import video_pipeline
+
+    plan = SimpleNamespace(
+        id="cam-kor",
+        streams={},
+        record=None,
+        detect=SimpleNamespace(params={"person": {"classes": {"person": [0]}}, "pose": {"enabled": True}}),
+    )
+    pipe = video_pipeline.CameraPipeline(SimpleNamespace(publish=lambda *_a, **_kw: None), plan, tmp_path)
+    pipe.poses.bg_enabled = True
+    pipe.analytics.recorded_kinds = ["person", "pose"]
+    now_m = time.monotonic()
+    # Поза снята 0.6 с назад, а рамка человека уже обновилась в новом месте.
+    pipe.poses._items = [{"box": [0.2, 0.4, 0.14, 0.55], "score": 0.72, "kpts": [[0.25, 0.5, 0.7]] * 17}]  # noqa: SLF001
+    pipe.poses._updated_at = now_m  # noqa: SLF001
+    pipe.poses._captured_at = now_m - 0.6  # noqa: SLF001
+    pipe._person_captured_at = now_m - 0.1  # noqa: SLF001
+    pipe._person_tracker.update([[0.3, 0.7, 0.14, 0.3]], now_m, 0.5, 5.0)  # noqa: SLF001
+    pipe._record_analytics()  # noqa: SLF001
+
+    rows = [r for r in pipe.analytics.take() if not r.get("m")]
+    assert len(rows) == 1
+    assert rows[0]["pb"] == [[0.3, 0.7, 0.14, 0.3]]
+    assert "p" not in rows[0]

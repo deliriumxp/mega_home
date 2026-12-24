@@ -280,6 +280,10 @@ class CameraPipeline:
         pl_boxes = self.plates.live_boxes() if self.plates.enabled else None
         pl_list = self.plates.live_items() if self.plates.enabled else None
         pose_items = self.poses.live_items() if self.poses.bg_enabled else None
+        # Если человек быстро идёт, рамки людей обновляются чаще фоновых поз: не пишем старую позу
+        # с новой меткой времени поверх ушедшей рамки (иначе скелет в архиве отстаёт на секунду).
+        if pose_items and p_boxes and self._person_captured_at - self.poses.captured_at > 0.12:
+            pose_items = None
         objs = sorted(self._active_objects) if self._active_objects else None
         has_any = bool(p_boxes or f_boxes or f_list or pl_boxes or pl_list or pose_items or objs)
         at_s = self._capture_wall_s(
