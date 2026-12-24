@@ -116,7 +116,9 @@ class Recorder:
         self.face_sem = asyncio.Semaphore(1)
         self.plate_sem = asyncio.Semaphore(1)
         self.detect_sem = asyncio.Semaphore(1)
+        self.live_detect_sem = asyncio.Semaphore(1)
         self.pose_sem = asyncio.Semaphore(1)
+        self.live_pose_sem = asyncio.Semaphore(1)
         self.analyze_sem = asyncio.Semaphore(1)
         self._last_local_analytics_flush = 0.0
 

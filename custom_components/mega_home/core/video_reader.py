@@ -14,8 +14,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
 from .go2rtc_embed import RTSP_PORT
 from .motion import HEIGHT, PERSON_WIDTH, WIDTH
@@ -233,3 +237,36 @@ def reader_command(binary: str, nice: str, spec: ReaderSpec, tune: PreviewTune, 
     for label, output in maps:
         argv += ["-map", label, *output]
     return argv
+
+
+async def rtsp_locked(source: str) -> bool:
+    """Камера отвечает «заблокировано» на `OPTIONS` — запрос БЕЗ учётки, входом он не считается и блокировку не
+    продлевает (RFC 2326 §10.1: `OPTIONS` не требует авторизации). Ответ камеры .90.147: `RTSP/1.0 400 Server is
+    locked` и на `OPTIONS`, и на `DESCRIBE`. Не RTSP, нет ответа, другой ответ — не блокировка: решает обычный повтор."""
+    url = urlsplit(source)
+    if url.scheme != "rtsp" or not url.hostname:
+        return False
+    target = f"rtsp://{url.hostname}:{url.port or 554}{url.path or '/'}"
+    writer = None
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(url.hostname, url.port or 554), 5)
+        writer.write(f"OPTIONS {target} RTSP/1.0\r\nCSeq: 1\r\n\r\n".encode())
+        await writer.drain()
+        status = await asyncio.wait_for(reader.readline(), 5)
+    except (OSError, asyncio.TimeoutError, ValueError):
+        return False
+    finally:
+        if writer is not None:
+            writer.close()
+    return status.startswith(b"RTSP/") and b"locked" in status.lower()
+
+
+async def pipe_reader(loop: Any, fd: int) -> tuple[asyncio.StreamReader, Any]:
+    reader = asyncio.StreamReader(limit=2**24)
+    transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), os.fdopen(fd, "rb", 0))
+    return reader, transport
+
+
+async def discard_stream(reader: asyncio.StreamReader) -> None:
+    while await reader.read(65536):
+        pass

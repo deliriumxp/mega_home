@@ -453,3 +453,59 @@ def test_analyze_jpeg_передаёт_декодированный_кадр_в_
     assert opens[0] == 1
     assert face._open_for_detect(img, 320)[0] is img  # noqa: SLF001
     assert plate._open_for_detect(img, 320, 320)[0] is img  # noqa: SLF001
+
+
+def test_pose_watch_живой_камеры_идёт_вне_фоновой_очереди_берёт_свежий_кадр_и_сохраняет_captured_at(monkeypatch: Any) -> None:
+    import asyncio
+    import time
+    from types import SimpleNamespace
+    from mega_home.core import pose_watch
+
+    async def _run() -> None:
+        bg_sem = asyncio.Semaphore(1)
+        live_sem = asyncio.Semaphore(1)
+        await bg_sem.acquire()  # Фоновая очередь занята другой камерой.
+        seen: list[Any] = []
+
+        def fake_infer(_np: Any, raw: Any, *_a: Any) -> tuple[list[dict[str, Any]], float]:
+            seen.append(raw)
+            return [{"box": [0.2, 0.1, 0.2, 0.7], "score": 0.9, "kpts": [[0.3, 0.3, 0.9]] * 17}], 0.01
+
+        monkeypatch.setattr(pose_watch, "_infer", fake_infer)
+        arr = np.zeros((180, 320, 3), dtype=np.uint8)
+        cap_mono = time.monotonic() - 0.12
+
+        class _Env:
+            async def run(self, fn: Any, *args: Any) -> Any:
+                return fn(*args)
+
+        class _Pipe:
+            plan = SimpleNamespace(id="cam_live", detect=SimpleNamespace(params={"pose": {"stepSec": 0.2}}))
+            rec = SimpleNamespace(env=_Env(), pose_sem=bg_sem, live_pose_sem=live_sem, face_sem=bg_sem)
+
+            def fresh_frame(self) -> tuple[Any, float, float]:
+                return arr, time.time(), cap_mono
+
+            def latest_raw(self) -> None:
+                return None
+
+            def latest(self) -> None:
+                return None
+
+            def recent_person_boxes(self, _max_age: float) -> None:
+                return None
+
+            def note_live_change(self) -> None:
+                pass
+
+        pw = pose_watch.PoseWatch(_Pipe())  # type: ignore[arg-type]
+        pw.watch(time.monotonic() + 1.0)
+        for _ in range(40):
+            if seen:
+                break
+            await asyncio.sleep(0.02)
+        assert seen == [arr]
+        assert abs(pw.captured_at - cap_mono) < 1e-6
+        pw.close()
+
+    asyncio.run(_run())

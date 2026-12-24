@@ -741,6 +741,13 @@ def test_размер_ядра_не_растёт_прикладной_логик
     переиспользуемый пул `net_quality.py`, явный список модулей Asterisk `autoload = no` (`sip_bridge.py`) и
     общий декод кадра в `frame_analyze.py`/`face.py`/`plate.py`.
     Замер — 21 933; планка — +42.
+    ⚠ 21 975 → 22 102 (0.8.1, сон при затяжном движении, разрежение пустого движения и снижение задержки живых
+    рамок/скелетов), п. 2 закрытого списка — стартовый разгон и сон на ключевых кадрах при затяжном движении и
+    короткий `probeHoldSec` в `AdaptiveGate`, разрежение проверки объектов при длительном пустом движении
+    (`motion.py`), отдельные очереди `live_detect_sem`/`live_pose_sem` для открытой камеры (`recorder.py`),
+    взятие свежего кадра после ожидания семафора, слив устаревших кадров в `_av_frames`, согласование шага на
+    средней частоте и отдача возраста кадра `personAgeMs`/`poseAgeMs` (`video_av.py`, `video_pipeline.py`, `pose_watch.py`).
+    Замер — 22 060; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 21975
+    assert total <= 22102

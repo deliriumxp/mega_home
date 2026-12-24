@@ -74,6 +74,11 @@ class PoseWatch:
         self._bg_until = 0.0
         self._items: list[dict[str, Any]] = []
         self._updated_at = 0.0
+        self._captured_at = 0.0
+
+    @property
+    def captured_at(self) -> float:
+        return self._captured_at if (self._items and time.monotonic() - self._updated_at <= self.ttl_s) else 0.0
 
     def active_model(self) -> str:
         chosen = (self._override_model if time.monotonic() < self._live_until else None) or self.model_variant
@@ -122,6 +127,7 @@ class PoseWatch:
             return []
         if time.monotonic() - self._updated_at > self.ttl_s:
             self._items = []
+            self._captured_at = 0.0
             return []
         return list(self._items)
 
@@ -133,6 +139,7 @@ class PoseWatch:
     def close(self) -> None:
         self._live_until = 0.0
         self._bg_until = 0.0
+        self._captured_at = 0.0
         if self.task is not None:
             self.task.cancel()
             self.task = None
@@ -143,6 +150,18 @@ class PoseWatch:
     def _deadline(self) -> float:
         return max(self._live_until, self._bg_until if self.bg_enabled else 0.0)
 
+    def _pick_local_frame(self) -> tuple[Any, float, float] | None:
+        fresh_fn = getattr(self.pipe, "fresh_frame", None)
+        if fresh_fn is not None:
+            got = fresh_fn()
+            if got is not None:
+                return got
+        latest_raw = getattr(self.pipe, "latest_raw", None)
+        shot = latest_raw() if latest_raw is not None else self.pipe.latest()
+        if shot is None:
+            return None
+        return shot[0], shot[1], time.monotonic()
+
     async def _run(self) -> None:
         rec = self.pipe.rec
         try:
@@ -150,28 +169,37 @@ class PoseWatch:
             last_stamp = 0.0
             while time.monotonic() < self._deadline():
                 began = time.monotonic()
-                latest_raw = getattr(self.pipe, "latest_raw", None)
-                shot = latest_raw() if latest_raw is not None else self.pipe.latest()
-                if shot is None:
-                    shot = await self.pipe.hi_res_jpeg(timeout_s=2.0)
+                watching = began < self._live_until
+                # Живая открытая камера идёт отдельной очередью, чтобы фоновые позы других камер не тормозили её.
+                sem = (getattr(rec, "live_pose_sem", None) if watching else None) or getattr(rec, "pose_sem", rec.face_sem)
+                fallback_shot: tuple[Any, float, float] | None = None
+                if self._pick_local_frame() is None:
+                    hi = await self.pipe.hi_res_jpeg(timeout_s=2.0)
+                    if hi is not None:
+                        fallback_shot = (hi[0], hi[1], time.monotonic())
                 elapsed = 0.0
-                if shot and shot[1] != last_stamp and time.time() - shot[1] < max(self.ttl_s, 5.0):
-                    raw, last_stamp = shot
-                    recent_boxes = getattr(self.pipe, "recent_person_boxes", None)
-                    pboxes = recent_boxes(min(self.step_s, 0.35)) if recent_boxes is not None else None
-                    sem = getattr(rec, "pose_sem", rec.face_sem)
-                    async with sem:
+                items: list[dict[str, Any]] | None = None
+                frame_mono = 0.0
+                async with sem:
+                    # Берём самый свежий кадр и рамки людей уже ПОСЛЕ входа в очередь нейросети.
+                    picked = self._pick_local_frame() or fallback_shot
+                    if picked and picked[1] != last_stamp and time.time() - picked[1] < max(self.ttl_s, 5.0):
+                        raw, last_stamp, frame_mono = picked
+                        recent_boxes = getattr(self.pipe, "recent_person_boxes", None)
+                        pboxes = recent_boxes(min(self.step_s, 0.35)) if recent_boxes is not None else None
                         t0 = time.monotonic()
                         variant = self.active_model()
                         extra: tuple[Any, ...] = (pboxes, variant, self._tracker) if pboxes is not None else (None, variant, self._tracker)
                         items, spent = await rec.env.run(_infer, np, raw, self.size, self.threshold, self.max_people, *extra)
                         elapsed = time.monotonic() - t0
-                    host_load.spent(f"pose:{self.pipe.plan.id}", spent)
+                        host_load.spent(f"pose:{self.pipe.plan.id}", spent)
+                if items is not None:
                     if time.monotonic() >= self._deadline():
                         break
                     changed = bool(items) or bool(self._items)
                     self._items = items
                     self._updated_at = time.monotonic()
+                    self._captured_at = frame_mono if items else 0.0
                     if items and self.bg_enabled:
                         self._bg_until = max(self._bg_until, self._updated_at + self.tail_s)
                     if changed:

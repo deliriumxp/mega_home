@@ -484,3 +484,32 @@ def test_длинный_опрос_live_detect_просыпается_мгнов
             assert second["seq"] > seq and len(second["personBoxes"]) == 1
 
     asyncio.run(scenario())
+
+
+def test_долгое_пустое_движение_разрежает_проверку_людей_и_сбрасывается_на_rising() -> None:
+    from mega_home.core import person as ps
+
+    watching = [False]
+    watch = ps.PersonWatch(every=0.5, threshold=0.5, frames=2, hold=30.0)
+    run = mo.MotionLoop(
+        np,
+        {"fps": 8, "frames": 2, "person": {"every": 0.5, "longMotionSec": 8.0, "noiseStepSec": 2.5}},
+        emit=lambda *_a: None,
+        live_watch=lambda: watching[0],
+        person=(watch, object(), mo.PersonTune()),
+    )
+    run.active = True
+    run._motion_started = 100.0
+    run._last_detect = watch.checked = 105.0
+    # В первые 8 с пустого движения проверяем с шагом `every` (0.5 с).
+    assert run._detect_due(105.5) is True
+    # После 8 с пустого движения шаг разрежается до `noiseStepSec` (2.5 с).
+    run._last_detect = watch.checked = 110.0
+    assert run._detect_due(111.0) is False
+    assert run._detect_due(112.5) is True
+    # При первом попадании (`hits == 1`) или живом просмотре снова проверяем на `every` (0.5 с).
+    watch.hits = 1
+    assert run._detect_due(110.5) is True
+    watch.hits = 0
+    watching[0] = True
+    assert run._detect_due(110.5) is True

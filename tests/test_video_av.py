@@ -473,3 +473,116 @@ def test_av_reader_детекция_в_потоке_камеры_не_будит
         assert all(isinstance(b, video_av.AvFrameRef) and b.frame.reformats == 0 for _, _, b in delivered)
 
     asyncio.run(_run())
+
+
+def test_adaptive_gate_затяжное_движение_на_коротком_gop_уходит_в_ключевые_и_будится_на_rising() -> None:
+    tune = video_av.tune_of({
+        "adaptive": {
+            "warmupSec": 1.0,
+            "idleAfterSec": 6.0,
+            "activeBurstSec": 3.0,
+            "probeHoldSec": 1.5,
+            "sustainedKeyMaxGopSec": 2.5,
+        },
+    })
+    gate = video_av.AdaptiveGate(tune, start_at=0.0)
+    assert gate.on_packet(True, 10_000, 0.0) == "decode"
+    assert gate.on_packet(True, 10_000, 1.2) == "decode_key"
+    assert gate.active is False
+
+    # Начало движения: стартовый разгон 3.0 с на полном декоде.
+    assert gate.on_packet(False, 200, 2.0, motion_active=True) == "wake_gop"
+    assert gate.on_packet(False, 200, 4.5, motion_active=True) == "decode"
+    # После 3.0 с разгона при продолжающемся движении — переход на ключевые кадры (экономия 4–5× CPU).
+    assert gate.on_packet(False, 200, 5.1, motion_active=True) == "skip"
+    assert gate.active is False
+    assert gate.on_packet(True, 10_000, 6.0, motion_active=True) == "decode_key"
+    # Всплески P-пакетов в режиме затяжного движения не будят полный декод.
+    assert gate.on_packet(False, 5_000, 6.1, motion_active=True) == "skip"
+    assert gate.on_packet(False, 5_000, 6.2, motion_active=True) == "skip"
+    assert gate.active is False
+    # Кандидат объекта (`rising=True`) будит немедленно для быстрого подтверждения, затем снова сон.
+    assert gate.on_packet(False, 200, 7.0, motion_active=True, rising=True) == "wake_gop"
+    assert gate.active is True
+    assert gate.on_packet(False, 200, 8.6, motion_active=True, rising=False) == "skip"
+    assert gate.active is False
+    # После паузы >= idleAfterSec новое движение снова получает свежий 3-секундный разгон.
+    assert gate.on_packet(False, 200, 16.0, motion_active=True) == "wake_gop"
+    assert gate.active is True
+
+    # При `allow_sustained_key=False` (локальные лица/номера) затяжное движение остаётся на полном декоде.
+    local_gate = video_av.AdaptiveGate(tune, start_at=0.0, allow_sustained_key=False)
+    local_gate.on_packet(True, 10_000, 0.0)
+    local_gate.on_packet(True, 10_000, 1.2)
+    assert local_gate.on_packet(False, 200, 2.0, motion_active=True) == "wake_gop"
+    assert local_gate.on_packet(False, 200, 6.0, motion_active=True) == "decode"
+
+
+def test_adaptive_gate_одиночный_шумный_кадр_держит_только_probe_hold() -> None:
+    tune = video_av.tune_of({"adaptive": {"warmupSec": 1.0, "idleAfterSec": 8.0, "probeHoldSec": 1.2}})
+    gate = video_av.AdaptiveGate(tune, start_at=0.0)
+    gate.on_packet(True, 10_000, 0.0)
+    gate.on_packet(True, 10_000, 1.2)
+    assert gate.active is False
+    # Одиночный неподтверждённый кадр движения (`motion_probe=True`) будит только на 1.2 с, а не на 8 с.
+    assert gate.on_packet(False, 200, 2.0, motion_probe=True) == "wake_gop"
+    assert gate.on_packet(False, 200, 2.5, motion_probe=False) == "decode"
+    assert gate.on_packet(False, 200, 3.3, motion_probe=False) == "skip"
+    assert gate.active is False
+
+
+def test_живая_камера_идёт_в_своей_очереди_берёт_свежий_кадр_после_семафора_и_отдаёт_возраст(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+    from mega_home.core.video_pipeline import CameraPipeline
+
+    async def _run() -> None:
+        bg_sem = asyncio.Semaphore(1)
+        live_sem = asyncio.Semaphore(1)
+        # Имитируем занятую фоновую очередь других камер.
+        await bg_sem.acquire()
+        seen_frames: list[Any] = []
+
+        def fake_detect(_np: Any, _model: Any, frame: Any, *_a: Any, **_kw: Any) -> Any:
+            seen_frames.append(frame)
+            return {"person": (0.9, (10.0, 10.0, 80.0, 90.0))}, None, [(10.0, 10.0, 80.0, 90.0)], 0.001
+
+        monkeypatch.setattr(motion, "_detect_objects", fake_detect)
+        monkeypatch.setattr(motion, "_person_shot", lambda frame, *_a: seen_frames.append(("shot", frame)) or b"jpg")
+        base_now = video_av.time.monotonic()
+        fresh = video_av.AvFrameRef(object(), 640, 360, captured_at=base_now - 0.25)
+        stale = video_av.AvFrameRef(object(), 640, 360, captured_at=base_now - 1.25)
+
+        params = {"fps": 5, "frames": 1, "person": {"every": 0.5, "classes": {"person": [0]}}}
+        plan = types.SimpleNamespace(id="live1", streams={}, detect=types.SimpleNamespace(params=params), record=None)
+        rec = types.SimpleNamespace(publish=Mock(), detect_sem=bg_sem, live_detect_sem=live_sem)
+        pipe = CameraPipeline(rec, plan, tmp_path)
+        pipe.touch_live_watch()
+        watch = person.PersonWatch(every=0.5, threshold=0.5, frames=1, hold=30.0)
+        run = motion.MotionLoop(
+            np, params, emit=pipe.emit, on_person_boxes=pipe.person_boxes,
+            live_watch=lambda: True, detect_sem=bg_sem, live_detect_sem=live_sem,
+            fresh_frame=lambda: fresh, person=(watch, object(), motion.PersonTune()),
+        )
+        pipe._loops["sub"] = run
+        # Живая камера не блокируется занятым bg_sem и берёт свежий кадр (fresh) и для сети, и для снимка.
+        await asyncio.wait_for(run.step_detected(0.1, [(10, 10, 80, 90)], stale), timeout=1.0)
+        assert seen_frames == [fresh, ("shot", fresh)]
+        # Очередь `_av_frames` сливает устаревшие кадры, сохраняя движение и самый свежий `big`.
+        q: asyncio.Queue[tuple[float | None, list[Any], Any | None]] = asyncio.Queue()
+        got: list[tuple[float | None, list[Any], Any | None]] = []
+
+        class _FakeRun:
+            async def step_detected(self, s: float | None, bx: list[Any], b: Any | None) -> None:
+                got.append((s, bx, b))
+
+        q.put_nowait((0.05, [(1, 1, 2, 2)], stale))
+        q.put_nowait((0.0, [], fresh))
+        task = asyncio.create_task(pipe._av_frames(q, _FakeRun(), "sub"))  # type: ignore[arg-type]
+        await asyncio.sleep(0.02)
+        task.cancel()
+        assert got == [(0.05, [(1, 1, 2, 2)], fresh)]
+        # В ответе `live_detect` отдаётся возраст кадра `personAgeMs` (~250 мс).
+        det = pipe.live_detect(watch=False)
+        assert 200 <= det["personAgeMs"] <= 600
+
+    asyncio.run(_run())

@@ -43,10 +43,13 @@ _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "idle_after_s": ("idleAfterSec", 8.0, 2.0, 60.0, False),
     "warmup_s": ("warmupSec", 4.0, 1.0, 30.0, False),
     "wake_hold_s": ("wakeHoldSec", 4.0, 1.0, 30.0, False),
+    "active_burst_s": ("activeBurstSec", 3.0, 1.0, 30.0, False),
+    "probe_hold_s": ("probeHoldSec", 1.5, 0.3, 10.0, False),
     "spike_ratio": ("pSpikeRatio", 2.5, 1.3, 10.0, False),
     "spike_min_bytes": ("pSpikeMinBytes", 600, 100, 20_000, True),
     "spike_hits": ("pSpikeHits", 2, 1, 6, True),
     "p_spike_min_gop_s": ("pSpikeMinGopSec", 2.0, 0.5, 30.0, False),
+    "sustained_key_max_gop_s": ("sustainedKeyMaxGopSec", 2.5, 0.5, 10.0, False),
     "hold_key_max_gop_s": ("holdKeyMaxGopSec", 3.5, 0.5, 30.0, False),
     "max_gop_bytes": ("maxGopBytes", 4_000_000, 512_000, 16_000_000, True),
     "cbr_gop_s": ("cbrGopSec", 3.0, 1.0, 15.0, False),
@@ -90,10 +93,19 @@ def available() -> bool:
 class AdaptiveGate:
     """Конечный автомат переключения `ACTIVE` ↔ `IDLE` по движению, GOP и всплеску размера P-пакетов."""
 
-    def __init__(self, tune: Any, *, keyframes_only: bool = False, start_at: float = 0.0) -> None:
+    def __init__(
+        self,
+        tune: Any,
+        *,
+        keyframes_only: bool = False,
+        start_at: float = 0.0,
+        allow_sustained_key: bool = True,
+    ) -> None:
         self.tune, self.keyframes_only, self.start_at = tune, keyframes_only, start_at
+        self._allow_sustained_key = allow_sustained_key
         self.active = not keyframes_only
         self._active_until = start_at + tune.warmup_s
+        self._burst_until, self._last_motion_at = -1e9, -1e9
         self._key_at, self.gop_s = -1.0, 0.0
         self._p_win: deque[int] = deque(maxlen=64)
         self._p_base, self.cbr_flat, self._spike_hits = 0.0, False, 0
@@ -126,12 +138,12 @@ class AdaptiveGate:
         now: float,
         *,
         motion_active: bool = False,
+        motion_probe: bool = False,
         watching: bool = False,
         present: bool = False,
+        rising: bool = False,
     ) -> str:
         """Решение по пакету: `decode` | `decode_key` | `wake_gop` | `skip`."""
-        # При тихом удержании (`present` без свежего движения) на коротком GOP достаточно ключевых кадров (0.5–2 к/с).
-        busy = motion_active or watching or (present and self.gop_s > self.tune.hold_key_max_gop_s)
         if is_key:
             if self._key_at >= 0.0 and now > self._key_at:
                 dt = now - self._key_at
@@ -139,23 +151,35 @@ class AdaptiveGate:
             self._key_at, self._spike_hits = now, 0
             if self.keyframes_only:
                 return "decode_key"
-            if busy:
-                self.active = True
-                self._active_until = max(self._active_until, now + self.tune.idle_after_s)
-                return "decode"
+        elif self.keyframes_only:
+            return "skip"
+
+        # При затяжном движении на коротком GOP после стартового разгона (`active_burst_s`) достаточно ключевых кадров.
+        can_sustained_key = self._allow_sustained_key and 0.0 < self.gop_s <= self.tune.sustained_key_max_gop_s
+        if motion_active:
+            if self._last_motion_at < -1e8 or now - self._last_motion_at >= self.tune.idle_after_s:
+                self._burst_until = now + self.tune.active_burst_s
+            self._last_motion_at = now
+        motion_burst = motion_active and (not can_sustained_key or now < self._burst_until)
+        busy_full = watching or (present and self.gop_s > self.tune.hold_key_max_gop_s) or (motion_active and not can_sustained_key)
+        short_hold = motion_probe or rising
+        need_active = busy_full or motion_burst or short_hold
+        if need_active:
+            hold_until = now + self.tune.idle_after_s if busy_full else (self._burst_until if motion_burst else now + self.tune.probe_hold_s)
+            if short_hold:
+                hold_until = max(hold_until, now + self.tune.probe_hold_s)
+            was_idle = not self.active
+            self.active, self._spike_hits = True, 0
+            self._active_until = max(self._active_until, hold_until)
+            return "decode" if is_key else ("wake_gop" if was_idle else "decode")
+
+        if is_key:
             if self.active and self._can_sleep(now):
                 self.active = False
             elif not self.active and not self._can_sleep(now):
                 self.active = True
             return "decode" if self.active else "decode_key"
 
-        if self.keyframes_only:
-            return "skip"
-        if busy:
-            was_idle = not self.active
-            self.active, self._spike_hits = True, 0
-            self._active_until = max(self._active_until, now + self.tune.idle_after_s)
-            return "wake_gop" if was_idle else "decode"
         if self.active:
             self._update_p_stats(size)
             if self._can_sleep(now):
@@ -163,8 +187,8 @@ class AdaptiveGate:
                 return "skip"
             return "decode"
 
-        # На коротком GOP ключевые кадры и так приходят каждые 0.5–2 с — всплески P-пакетов не будят полный декод.
-        if self.gop_s < self.tune.p_spike_min_gop_s:
+        # На коротком GOP и в режиме затяжного движения по ключевым кадрам всплески P-пакетов не будят полный декод.
+        if motion_active or self.gop_s < self.tune.p_spike_min_gop_s:
             self._spike_hits = 0
             self._update_p_stats(size)
             return "skip"
@@ -210,10 +234,11 @@ def reformat_frame(frame: Any, *, width: int, height: int, format: str) -> Any:
 class AvFrameRef:
     """Ленивая ссылка на декодированный `AVFrame`: `YUV→RGB` считается только при реальном запуске сети/снимка."""
 
-    __slots__ = ("frame", "width", "height")
+    __slots__ = ("frame", "width", "height", "captured_at")
 
-    def __init__(self, frame: Any, width: int, height: int) -> None:
+    def __init__(self, frame: Any, width: int, height: int, captured_at: float = 0.0) -> None:
         self.frame, self.width, self.height = frame, width, height
+        self.captured_at = captured_at if captured_at > 0.0 else time.monotonic()
 
     def reformat_rgb(self, width: int, height: int) -> Any:
         return reformat_frame(self.frame, width=width, height=height, format="rgb24").to_ndarray()
@@ -249,6 +274,7 @@ class AvReader:
         can_enqueue: Callable[[], bool] = lambda: True,
         is_motion_active: Callable[[], bool] = lambda: False, is_watching: Callable[[], bool] = lambda: False,
         is_present: Callable[[], bool] = lambda: False,
+        is_motion_probe: Callable[[], bool] = lambda: False, is_rising: Callable[[], bool] = lambda: False,
         detector: Any = None,
         on_motion_result: Callable[[float | None, list[Any], Any | None], None] | None = None,
         has_active_state: Callable[[], bool] | None = None,
@@ -257,10 +283,16 @@ class AvReader:
         self.load_key, self._loop, self._np = load_key, loop, np
         self._on_motion, self._on_latest, self._on_raw, self._on_progress, self._can_enqueue = on_motion_frame, on_latest, on_raw, on_progress, can_enqueue
         self._is_motion_active, self._is_watching, self._is_present = is_motion_active, is_watching, is_present
+        self._is_motion_probe, self._is_rising = is_motion_probe, is_rising
         self._detector, self._on_motion_result = detector, on_motion_result
-        self._has_active_state = has_active_state or (lambda: is_motion_active() or is_present() or is_watching())
+        self._has_active_state = has_active_state or (lambda: is_motion_active() or is_motion_probe() or is_present() or is_watching())
         self.stop_ev, self.done, self.error = threading.Event(), asyncio.Event(), ""
         self._thread: threading.Thread | None = None
+        self._latest_ref: tuple[AvFrameRef, float] | None = None
+
+    def latest_ref(self) -> tuple[AvFrameRef, float] | None:
+        """Самый свежий декодированный кадр (без копии и swscale) и время снятия `time.time()`."""
+        return self._latest_ref
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name=f"av-{self.spec.stream[:20]}", daemon=True)
@@ -288,7 +320,12 @@ class AvReader:
             # Всегда `NONREF`: в `IDLE` мы просто не зовём `cc.decode(pkt)` на P-пакетах, поэтому опорный
             # I-кадр остаётся в DPB декодера и прокрутка `gop_buf[1:]` при `wake_gop` проходит без ошибок.
             cc.skip_frame = "NONREF"
-            gate = AdaptiveGate(self.adaptive, keyframes_only=self.spec.keyframes_only, start_at=time.monotonic())
+            gate = AdaptiveGate(
+                self.adaptive,
+                keyframes_only=self.spec.keyframes_only,
+                start_at=time.monotonic(),
+                allow_sustained_key=self.spec.latest_fps <= 1.0,
+            )
             gop_buf: list[Any] = []
             gop_bytes, det_count = 0, 0
             det_step = (1.0 / self.spec.detect_fps) if self.spec.detect_fps else 0.0
@@ -306,13 +343,19 @@ class AvReader:
             def handle_frame(fr: Any, now_m: float, *, force_det: bool) -> None:
                 nonlocal last_det_at, last_latest_at, det_count
                 note_progress(now_m)
+                now_wall = time.time()
+                self._latest_ref = (AvFrameRef(fr, big_w, big_h, now_m), now_wall)
                 if muxer is not None:
-                    muxer.push(fr, time.time())
+                    muxer.push(fr, now_wall)
+                watching = self._is_watching()
+                # При живом просмотре поднимаем частоту кадров детекции до ≥ 8 Гц, чтобы средний шаг 0,5 с не сползал к 0,6 с.
+                eff_step = min(det_step, 0.125) if (watching and det_step > 0.0) else det_step
                 has_motion_cb = self._on_motion_result is not None or self._on_motion is not None
-                need_det = has_motion_cb and (force_det or (now_m - last_det_at >= det_step * 0.85)) and self._can_enqueue()
-                need_big = need_det and self.spec.person_width is not None and (det_count % self.spec.person_ratio == 0)
+                need_det = has_motion_cb and (force_det or (now_m - last_det_at >= eff_step * 0.85)) and self._can_enqueue()
+                # `AvFrameRef` ничего не стоит до реального запуска сети — передаём с каждым кадром, убирая расхождение шагов.
+                need_big = need_det and self.spec.person_width is not None
                 # При живом просмотре обновляем ленивый кадр с частотой декодера (0% CPU вхолостую), чтобы позы не ждали 2 с.
-                lf_fps = max(self.spec.latest_fps, self.spec.detect_fps or 4.0) if self._is_watching() else self.spec.latest_fps
+                lf_fps = max(self.spec.latest_fps, self.spec.detect_fps or 4.0) if watching else self.spec.latest_fps
                 need_lf = self._on_latest is not None and (now_m - last_latest_at >= 0.95 / lf_fps)
                 if need_lf and self._on_latest is not None:
                     last_latest_at = now_m
@@ -330,10 +373,10 @@ class AvReader:
                         if not share and not self._has_active_state():
                             return
                         boxes = [] if share is None else list(self._detector.boxes)
-                        big_ref = AvFrameRef(fr, big_w, big_h) if need_big else None
+                        big_ref = AvFrameRef(fr, big_w, big_h, now_m) if need_big else None
                         self._loop.call_soon_threadsafe(self._on_motion_result, share, boxes, big_ref)
                     elif self._on_motion is not None:
-                        big_ref = AvFrameRef(fr, big_w, big_h) if need_big else None
+                        big_ref = AvFrameRef(fr, big_w, big_h, now_m) if need_big else None
                         self._loop.call_soon_threadsafe(self._on_motion, gray, big_ref)
 
             for pkt in container.demux(st):
@@ -351,7 +394,9 @@ class AvReader:
                     gop_buf.clear()
                     gop_bytes = 0
                 action = gate.on_packet(
-                    is_key, psize, now_m, motion_active=self._is_motion_active(), watching=self._is_watching(), present=self._is_present(),
+                    is_key, psize, now_m,
+                    motion_active=self._is_motion_active(), motion_probe=self._is_motion_probe(),
+                    watching=self._is_watching(), present=self._is_present(), rising=self._is_rising(),
                 )
                 if action == "skip":
                     if not self.spec.keyframes_only and gop_bytes + psize <= self.adaptive.max_gop_bytes:

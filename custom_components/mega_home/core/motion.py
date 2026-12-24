@@ -51,6 +51,8 @@ class MotionLoop:
         on_object_best: Callable[[str, float, bytes | None], None] | None = None,
         live_watch: Callable[[], bool] | None = None,
         detect_sem: asyncio.Semaphore | None = None,
+        live_detect_sem: asyncio.Semaphore | None = None,
+        fresh_frame: Callable[[], Any | None] | None = None,
         load_key: str = "",
         person_load_key: str = "",
         person: tuple[Any, Any, PersonTune] | None = None,
@@ -58,6 +60,9 @@ class MotionLoop:
         self.np, self.emit, self.on_motion, self.on_share, self.on_person_shot, self.on_person_score, self.on_person_boxes, self.on_motion_boxes, self.on_object_best, self.live_watch, self.detect_sem, self.load_key = (
             np, emit, on_motion, on_share, on_person_shot, on_person_score, on_person_boxes, on_motion_boxes, on_object_best, live_watch, detect_sem, load_key,
         )
+        self.live_detect_sem, self.fresh_frame = live_detect_sem, fresh_frame
+        self.last_person_captured_at = 0.0
+        self._last_used_frame: Any = None
         self.person_load_key = person_load_key or load_key
         self.detector = Detector(
             np,
@@ -96,10 +101,12 @@ class MotionLoop:
             self.keep_threshold = None
             self.ratio = 1
         self.present_step_s, self.idle_step_s = _number(popts, "presentStepSec", 3.0, 0.5, 30.0), _number(popts, "idleStepSec", 5.0, 1.0, 60.0)
+        self.long_motion_s, self.noise_step_s = _number(popts, "longMotionSec", 8.0, 2.0, 120.0), _number(popts, "noiseStepSec", 2.5, 0.5, 30.0)
         self.big: deque[tuple[int, Any]] = deque(maxlen=4)
         self.boxes: deque[tuple[int, Any]] = deque(maxlen=4 * self.ratio)
         self.index = -1
         self.moving, self.peak, self.last_motion, self.active = 0, 0.0, 0.0, False
+        self._motion_started = -1e9
         self._last_detect = -1e9
         self._pending_motion: tuple[Any, Any] | None = None
         self._pending_idle: Any = None
@@ -113,23 +120,43 @@ class MotionLoop:
         if idle:
             interval = max(every, min(self.idle_step_s, min(w.hold for w in present) / 2.0)) if present else every
             return now - self._last_detect >= interval * person._DUE_JITTER  # noqa: SLF001
+        rising = any(not w.present and w.hits > 0 for w in self.watches.values())
+        # При длительном «пустом» движении без объектов (ветки, машины, блики) разрежаем проверку нейросетью.
+        if not present and not rising and self.active and self._motion_started > -1e8 and now - self._motion_started >= self.long_motion_s:
+            return now - self._last_detect >= max(every, self.noise_step_s) * person._DUE_JITTER  # noqa: SLF001
         if len(self.watches) == 1:
             return next(iter(self.watches.values())).due(now)
-        rising = any(not w.present and w.hits > 0 for w in self.watches.values())
         interval = max(every, min(max(every * 3.0, self.present_step_s), min(w.hold for w in present) / 3.0)) if present and not rising and all(now - w.started_at > person.BEST_SHOT_S for w in present) else every
         return now - self._last_detect >= interval * person._DUE_JITTER  # noqa: SLF001
 
     async def _run_detect(self, loop: Any, frame: Any, classes: dict[str, tuple[int, ...]], boxes: Any, min_thr: float, people_all: bool = False, keep_labels: frozenset[str] = frozenset()) -> Any:
-        extra: list[Any] = [people_all, keep_labels] if keep_labels else ([True] if people_all else [])
-        args = (_detect_objects, self.np, self.model, frame, classes, boxes, self.tune.min_size, min_thr, *extra)
-        kwargs: dict[str, Any] = {}
-        if self.keep_threshold is not None and self._prev_people:
-            kwargs = {"keep_threshold": self.keep_threshold, "prev_people": self._prev_people}
-        call = (lambda: _detect_objects(*args[1:], **kwargs)) if kwargs else None
-        if self.detect_sem is not None:
-            async with self.detect_sem:
-                return await loop.run_in_executor(None, call) if call is not None else await loop.run_in_executor(None, *args)
-        return await loop.run_in_executor(None, call) if call is not None else await loop.run_in_executor(None, *args)
+        def _exec(used_frame: Any) -> Any:
+            extra: list[Any] = [people_all, keep_labels] if keep_labels else ([True] if people_all else [])
+            args = (_detect_objects, self.np, self.model, used_frame, classes, boxes, self.tune.min_size, min_thr, *extra)
+            if self.keep_threshold is not None and self._prev_people:
+                kw = {"keep_threshold": self.keep_threshold, "prev_people": self._prev_people}
+                return loop.run_in_executor(None, lambda: _detect_objects(*args[1:], **kw))
+            return loop.run_in_executor(None, *args)
+
+        def _pick() -> Any:
+            # Берём самый свежий кадр уже ПОСЛЕ ожидания очереди, чтобы он не устаревал пока считались другие камеры.
+            if self.fresh_frame is not None and (people_all or boxes is None):
+                fresh = self.fresh_frame()
+                if fresh is not None:
+                    return fresh
+            return frame
+
+        sem = self.live_detect_sem if (people_all and self.live_detect_sem is not None) else self.detect_sem
+        if sem is not None:
+            async with sem:
+                used = _pick()
+                self._last_used_frame = used
+                self.last_person_captured_at = float(getattr(used, "captured_at", 0.0) or time.monotonic())
+                return await _exec(used)
+        used = _pick()
+        self._last_used_frame = used
+        self.last_person_captured_at = float(getattr(used, "captured_at", 0.0) or time.monotonic())
+        return await _exec(used)
 
     async def frame(self, raw: bytes) -> None:
         began = time.thread_time()
@@ -154,6 +181,7 @@ class MotionLoop:
                 self.last_motion, self.peak = now, max(self.peak, share)
             if not self.active and self.moving >= self.need:
                 self.active = True
+                self._motion_started = now
                 self._changed(True, {"state": "start", "share": round(share, 4)})
         if self.active and now - self.last_motion >= self.off_s:
             self._stop(now)
@@ -193,13 +221,17 @@ class MotionLoop:
                 hit = found.get(label)
                 value, best_box = hit if hit is not None else (0.0, None)
                 started = w.seen(value, now)
+                if value >= w.threshold:
+                    self._motion_started = now
                 if label == "person" and self.on_person_boxes is not None:
                     self.on_person_boxes(people if (watching or w.present) else [])
                 if started and best_box is not None:
-                    picture = await loop.run_in_executor(None, _person_shot, decoded if decoded is not None else frame, best_box, self.tune)
+                    shot_src = decoded if decoded is not None else (self._last_used_frame or frame)
+                    picture = await loop.run_in_executor(None, _person_shot, shot_src, best_box, self.tune)
                     self.emit(label, {label: "start", "score": round(value, 3)}, ("image/jpeg", picture) if picture else None)
                 elif best_box is not None and w.better_shot(value, now):
-                    picture = await loop.run_in_executor(None, _person_shot, decoded if decoded is not None else frame, best_box, self.tune)
+                    shot_src = decoded if decoded is not None else (self._last_used_frame or frame)
+                    picture = await loop.run_in_executor(None, _person_shot, shot_src, best_box, self.tune)
                     if self.on_object_best is not None:
                         self.on_object_best(label, value, picture)
                     elif label == "person":
@@ -226,6 +258,7 @@ class MotionLoop:
         for label, w in self.watches.items():
             last_hit = w.last_hit
             if w.gone(now):
+                self._motion_started = now
                 ago = round(max(0.0, now - last_hit), 2) if last_hit > -1e8 else 0.0
                 self.emit(label, {label: "stop", "ago": ago}, None)
                 if label == "person" and not watching and self.on_person_boxes is not None:
@@ -236,6 +269,7 @@ class MotionLoop:
         """Источник встал: окно записи и метка ленты не висят открытыми посреди движения."""
         self._pending_motion = None
         self._pending_idle = None
+        self._last_used_frame = None
         self._prev_people = ()
         if self.active:
             self._stop(force=True)
@@ -246,6 +280,7 @@ class MotionLoop:
 
     def _stop(self, now: float | None = None, *, force: bool = False) -> None:
         self.active = False
+        self._motion_started = -1e9
         self._pending_motion = None
         if force:
             self._last_detect = -1e9

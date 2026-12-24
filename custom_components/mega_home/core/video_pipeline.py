@@ -21,7 +21,7 @@ import shutil
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 import aiohttp
 
@@ -38,7 +38,7 @@ from .proc_runner import ProcessRunner, Refused
 from .recorder_preview import PreviewSink
 from .recorder_sink import RAM_DIR, RecordSink
 from .recorder_spec import cached_which
-from .video_reader import ReaderFds, ReaderSpec, reader_command, reader_plan
+from .video_reader import ReaderFds, ReaderSpec, discard_stream, pipe_reader, reader_command, reader_plan, rtsp_locked
 from .video_spec import CameraPlan, record_spec
 
 if TYPE_CHECKING:
@@ -86,6 +86,7 @@ class CameraPipeline:
         self._progress: dict[str, float] = {}
         self._preview_collect_at = 0.0
         self._loops: dict[str, motion.MotionLoop] = {}
+        self._av_readers: dict[str, video_av.AvReader] = {}
         self._consumers: dict[str, list[Any]] = {}
         self.faces = FaceWatch(self)
         self.plates = PlateWatch(self)
@@ -97,6 +98,7 @@ class CameraPipeline:
         self._active_frames: dict[str, dict[str, Any]] = {}
         self._person_tracker = BoxTracker()
         self._person_boxes_at = 0.0
+        self._person_captured_at = 0.0
         self._live_until = 0.0
         self._box_ttl_s = motion._number(opts, "boxTtlSec", 5.0, 1.0, 30.0)
         self._box_hold_s = motion._number(opts, "boxHoldSec", 0.0, 0.0, 10.0)
@@ -121,6 +123,14 @@ class CameraPipeline:
 
     def latest_raw(self) -> tuple[Any, float] | None:
         return self.frame.rgb()
+
+    def fresh_frame(self) -> tuple[Any, float, float] | None:
+        """Самый свежий декодированный `AvFrameRef` с метками `(ref, wall_ts, mono_ts)`."""
+        for reader in self._av_readers.values():
+            got = reader.latest_ref()
+            if got is not None:
+                return got[0], got[1], got[0].captured_at
+        return None
 
     def recent_person_boxes(self, max_age_s: float = 0.35) -> list[list[float]] | None:
         if not self._people_enabled:
@@ -283,6 +293,8 @@ class CameraPipeline:
         ]
         now = time.monotonic()
         self._person_boxes_at = now
+        cap = max((getattr(lp, "last_person_captured_at", 0.0) for lp in self._loops.values()), default=0.0)
+        self._person_captured_at = (cap if cap > 0.0 else now) if norm else 0.0
         if norm and self.poses.bg_enabled:
             self.poses.trigger(now)
         if self._person_tracker.update(norm, now, self._box_hold_s, self._box_ttl_s):
@@ -293,14 +305,20 @@ class CameraPipeline:
             self.touch_live_watch(pose=pose, pose_model=pose_model)
         now = time.monotonic()
         boxes = self._person_tracker.current(now)
+        pose_items = self.poses.live_items() if self.poses.available else []
+        pose_cap = self.poses.captured_at if pose_items else 0.0
+        person_age = int(round(max(0.0, now - self._person_captured_at) * 1000)) if (boxes and self._person_captured_at > 0.0) else None
+        pose_age = int(round(max(0.0, now - pose_cap) * 1000)) if pose_cap > 0.0 else None
         return {
             "seq": self._live_seq,
             "person": self._person_active,
             "personBox": boxes[0] if self._person_active and boxes else None,
             **({"personBoxes": boxes} if self._people_enabled else {}),
+            **({"personAgeMs": person_age} if person_age is not None else {}),
             **({"faceBoxes": self.faces.live_boxes()} if self.faces.threshold is not None else {}),
             **({"plateBoxes": self.plates.live_boxes()} if self.plates.enabled else {}),
-            **({"poses": self.poses.live_items(), "poseModel": self.poses.active_model(), "poseModels": self.poses.available_models()} if self.poses.available else {}),
+            **({"poses": pose_items, "poseModel": self.poses.active_model(), "poseModels": self.poses.available_models()} if self.poses.available else {}),
+            **({"poseAgeMs": pose_age} if pose_age is not None else {}),
             "faces": [
                 {"id": pid, "name": name, "box": self.faces.boxes.get(pid)}
                 for pid, name in self.faces.names.items()
@@ -446,7 +464,7 @@ class CameraPipeline:
                 consumers += await self._detection(spec, proc, loop, person_r)
                 person_r = None
             if latest_r is not None:
-                reader, transport = await _pipe_reader(loop, latest_r)
+                reader, transport = await pipe_reader(loop, latest_r)
                 latest_r = None
                 consumers += [transport, asyncio.ensure_future(pump(reader, self.frame, lambda: self._mark(spec.key)))]
         except BaseException:
@@ -474,7 +492,10 @@ class CameraPipeline:
             on_person_shot=self.person_shot, on_person_score=self.person_score, on_person_boxes=self.person_boxes,
             on_motion_boxes=self.motion_boxes if self.plates.enabled else None,
             on_object_best=self.object_best, live_watch=lambda: time.monotonic() < self._live_until,
-            detect_sem=getattr(self.rec, "detect_sem", None), load_key=f"cam:{self.plan.id}:{spec.key}",
+            detect_sem=getattr(self.rec, "detect_sem", None),
+            live_detect_sem=getattr(self.rec, "live_detect_sem", None),
+            fresh_frame=lambda: (got[0] if (got := self.fresh_frame()) is not None else None),
+            load_key=f"cam:{self.plan.id}:{spec.key}",
             person_load_key=f"person:{self.plan.id}", person=(watch, model, tune) if watch is not None else None,
         )
         self._loops[spec.key] = run
@@ -498,7 +519,7 @@ class CameraPipeline:
         self._progress[spec.key] = time.monotonic()
         params = self.plan.detect.params if self.plan.detect else None
         adaptive = video_av.tune_of(params)
-        return video_av.AvReader(
+        reader = video_av.AvReader(
             spec, self.rec.preview, adaptive, load_key=load_key, loop=loop, np=np,
             on_motion_frame=None,
             detector=run.detector if run is not None else None,
@@ -509,19 +530,30 @@ class CameraPipeline:
             can_enqueue=(
                 lambda q=queue: q.qsize() < (video_av._MAX_LIVE_QUEUE if time.monotonic() < self._live_until else video_av._MAX_QUEUE)
             ) if queue is not None else (lambda: True),
-            is_motion_active=(
-                lambda r=run, lp=loop, idle_s=adaptive.idle_after_s: r.moving > 0 or (r.active and (lp.time() - r.last_motion) < idle_s)
-            ) if run is not None else (lambda: False),
+            is_motion_active=(lambda r=run: r.active and r.moving > 0) if run is not None else (lambda: False),
+            is_motion_probe=(lambda r=run: (not r.active) and r.moving > 0) if run is not None else (lambda: False),
             is_watching=lambda: time.monotonic() < self._live_until,
             is_present=(lambda r=run: any(w.present for w in r.watches.values())) if run is not None else (lambda: False),
+            is_rising=(lambda r=run: any(not w.present and w.hits > 0 for w in r.watches.values())) if run is not None else (lambda: False),
             has_active_state=(
                 lambda r=run: r.active or r.moving > 0 or any(w.present for w in r.watches.values()) or time.monotonic() < self._live_until
             ) if run is not None else (lambda: False),
         )
+        self._av_readers[spec.key] = reader
+        return reader
 
     async def _av_frames(self, queue: asyncio.Queue[tuple[float | None, list[Any], Any | None]], run: motion.MotionLoop, key: str) -> None:
         while True:
             share, boxes, big = await queue.get()
+            # В очереди держим только самый свежий кадр: не считаем устаревшие, но сохраняем факт движения из пропущенных.
+            while not queue.empty():
+                ns, nbx, nbig = queue.get_nowait()
+                if ns:
+                    share, boxes = ns, nbx
+                elif ns is not None and share is None:
+                    share, boxes = ns, nbx
+                if nbig is not None:
+                    big = nbig
             self._mark(key)
             await run.step_detected(share, boxes, big)
 
@@ -546,12 +578,12 @@ class CameraPipeline:
             if watch is not None:
                 tasks.append(asyncio.ensure_future(motion._person_frames(loop, np, person_r, run.big, jpeg=spec.person_jpeg, on_frame=on_latest)))  # noqa: SLF001
             elif spec.share_latest and spec.person_jpeg:
-                reader, transport = await _pipe_reader(loop, person_r)
+                reader, transport = await pipe_reader(loop, person_r)
                 tasks += [transport, asyncio.ensure_future(pump(reader, self.frame, lambda: self._mark(spec.key)))]
             else:
                 # Сеть «человек» не загрузилась — трубу всё равно читать: непрочитанная остановила бы ffmpeg.
-                reader, transport = await _pipe_reader(loop, person_r)
-                tasks += [transport, asyncio.ensure_future(_discard(reader))]
+                reader, transport = await pipe_reader(loop, person_r)
+                tasks += [transport, asyncio.ensure_future(discard_stream(reader))]
         return tasks
 
     async def _frames(self, proc: asyncio.subprocess.Process, run: motion.MotionLoop, key: str) -> None:
@@ -587,6 +619,7 @@ class CameraPipeline:
         return self._progress.get(spec.key, 0.0)
 
     def _retire(self, key: str) -> None:
+        self._av_readers.pop(key, None)
         run = self._loops.pop(key, None)
         if run is not None:
             self.faces.close()
@@ -596,6 +629,7 @@ class CameraPipeline:
             self._active_frames.clear()
             self._person_tracker.clear()
             self._person_boxes_at = 0.0
+            self._person_captured_at = 0.0
             self.note_live_change()
             self.rec.running(self.plan.id, SOURCE, False)
         for item in self._consumers.pop(key, []):
@@ -606,36 +640,3 @@ class CameraPipeline:
         out: dict[str, Any] = self.record.state() if self.record is not None else {"mode": None}
         why = "; ".join([self.why] * bool(self.why) + [f"{key}: {runner.why}" for key, runner in self.runners.items() if runner.why])
         return {**out, "readers": why, "frameAt": round(frame_at, 3) if frame_at is not None else None, "recording": self.record_on}
-
-
-async def rtsp_locked(source: str) -> bool:
-    """Камера отвечает «заблокировано» на `OPTIONS` — запрос БЕЗ учётки, входом он не считается и блокировку не
-    продлевает (RFC 2326 §10.1: `OPTIONS` не требует авторизации). Ответ камеры .90.147: `RTSP/1.0 400 Server is
-    locked` и на `OPTIONS`, и на `DESCRIBE`. Не RTSP, нет ответа, другой ответ — не блокировка: решает обычный повтор."""
-    url = urlsplit(source)
-    if url.scheme != "rtsp" or not url.hostname:
-        return False
-    target = f"rtsp://{url.hostname}:{url.port or 554}{url.path or '/'}"
-    writer = None
-    try:
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(url.hostname, url.port or 554), 5)
-        writer.write(f"OPTIONS {target} RTSP/1.0\r\nCSeq: 1\r\n\r\n".encode())
-        await writer.drain()
-        status = await asyncio.wait_for(reader.readline(), 5)
-    except (OSError, asyncio.TimeoutError, ValueError):
-        return False
-    finally:
-        if writer is not None:
-            writer.close()
-    return status.startswith(b"RTSP/") and b"locked" in status.lower()
-
-
-async def _pipe_reader(loop: Any, fd: int) -> tuple[asyncio.StreamReader, Any]:
-    reader = asyncio.StreamReader(limit=2**24)
-    transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), os.fdopen(fd, "rb", 0))
-    return reader, transport
-
-
-async def _discard(reader: asyncio.StreamReader) -> None:
-    while await reader.read(65536):
-        pass
