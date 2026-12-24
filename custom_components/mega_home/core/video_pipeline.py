@@ -221,12 +221,12 @@ class CameraPipeline:
         if ev is not None:
             ev.set()
 
-    def touch_live_watch(self, *, pose: bool = False) -> None:
+    def touch_live_watch(self, *, pose: bool = False, pose_model: str | None = None) -> None:
         self._live_until = time.monotonic() + self._live_watch_s
         self.faces.watch(self._live_until)
         self.plates.watch(self._live_until)
         if pose:
-            self.poses.watch(self._live_until)
+            self.poses.watch(self._live_until, model=pose_model)
 
     async def wait_live(self, after: int, timeout: float) -> None:
         if after != self._live_seq or timeout <= 0.0:
@@ -252,9 +252,9 @@ class CameraPipeline:
         if self._person_tracker.update(norm, now, self._box_hold_s, self._box_ttl_s):
             self.note_live_change()
 
-    def live_detect(self, *, watch: bool = False, pose: bool = False) -> dict[str, Any]:
+    def live_detect(self, *, watch: bool = False, pose: bool = False, pose_model: str | None = None) -> dict[str, Any]:
         if watch:
-            self.touch_live_watch(pose=pose)
+            self.touch_live_watch(pose=pose, pose_model=pose_model)
         now = time.monotonic()
         boxes = self._person_tracker.current(now)
         return {
@@ -264,7 +264,7 @@ class CameraPipeline:
             **({"personBoxes": boxes} if self._people_enabled else {}),
             **({"faceBoxes": self.faces.live_boxes()} if self.faces.threshold is not None else {}),
             **({"plateBoxes": self.plates.live_boxes()} if self.plates.enabled else {}),
-            **({"poses": self.poses.live_items()} if self.poses.available else {}),
+            **({"poses": self.poses.live_items(), "poseModel": self.poses.active_model(), "poseModels": self.poses.available_models()} if self.poses.available else {}),
             "faces": [
                 {"id": pid, "name": name, "box": self.faces.boxes.get(pid)}
                 for pid, name in self.faces.names.items()

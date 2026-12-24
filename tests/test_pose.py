@@ -68,6 +68,7 @@ def test_маршруты_analyze_frame_работают_через_host_run_б�
             assert r_post.status == 200
             body_post = await r_post.json()
             assert isinstance(body_post.pop("computeMs"), int)
+            assert body_post.pop("poseModel") == "accurate"
             assert body_post == {
                 "personBoxes": [],
                 "faceBoxes": [],
@@ -101,7 +102,7 @@ def test_pose_watch_работает_только_по_запросу_и_сбр�
         calls = 0
         sample = [{"box": [0.1, 0.2, 0.3, 0.6], "score": 0.85, "kpts": [[0.25, 0.3, 0.9]] * 17}]
 
-        def fake_infer(_np: Any, _raw: bytes, _size: Any, _thr: float, _max_p: int = 4) -> tuple[list[dict[str, Any]], float]:
+        def fake_infer(_np: Any, _raw: bytes, _size: Any, _thr: float, _max_p: int = 4, *_rest: Any) -> tuple[list[dict[str, Any]], float]:
             nonlocal calls
             calls += 1
             return sample, 0.01
@@ -325,7 +326,7 @@ def test_pose_watch_переиспользует_свежие_рамки_люд�
         arr = np.zeros((180, 320, 3), dtype=np.uint8)
         seen_args: list[tuple[Any, Any]] = []
 
-        def fake_infer(_np: Any, frame: Any, _size: Any, _thr: float, _max_p: int = 4, pboxes: Any = None) -> tuple[list[dict[str, Any]], float]:
+        def fake_infer(_np: Any, frame: Any, _size: Any, _thr: float, _max_p: int = 4, pboxes: Any = None, *_rest: Any) -> tuple[list[dict[str, Any]], float]:
             seen_args.append((frame, pboxes))
             return [{"box": [0.1, 0.2, 0.2, 0.5], "score": 0.9, "kpts": [[0.2, 0.3, 0.9]] * 17}], 0.005
 
@@ -367,3 +368,64 @@ def test_pose_watch_переиспользует_свежие_рамки_люд�
         assert seen_args[0][1] == [[0.1, 0.2, 0.2, 0.5]]
 
     asyncio.run(run())
+
+
+def test_лёгкая_модель_поз_fast_загружается_в_megann_и_выдаёт_17_точек() -> None:
+    assert pose.available_models() == ["accurate", "fast"]
+    model = pose.load(np, variant="fast")
+    assert model["head"] == "heatmap"
+    assert model["variant"] == "fast"
+    assert model["graph"].get("_native") is not None
+    rng = np.random.default_rng(7)
+    img = Image.fromarray(rng.integers(0, 256, size=(270, 480, 3), dtype=np.uint8), mode="RGB")
+    items = pose.detect_poses(np, model, img, person_boxes=[[0.2, 0.1, 0.3, 0.7]])
+    assert len(items) == 1
+    assert len(items[0]["kpts"]) == 17
+    assert all(0.0 <= p[0] <= 1.0 and 0.0 <= p[1] <= 1.0 and 0.0 <= p[2] <= 1.0 for p in items[0]["kpts"])
+
+
+def test_pose_box_tracker_прогнозирует_скорость_откатывается_при_потере_и_сбрасывается_на_перемотке(monkeypatch: Any) -> None:
+    tracker = pose.PoseBoxTracker(refresh_every=3, max_age_s=1.2)
+    img = Image.new("RGB", (320, 180), (40, 40, 40))
+
+    def good_pose(cx: float) -> list[dict[str, Any]]:
+        kpts = [[cx + (i % 3 - 1) * 0.03, 0.2 + (i // 3) * 0.1, 0.85] for i in range(17)]
+        return [{"box": [cx - 0.08, 0.15, 0.16, 0.6], "score": 0.85, "kpts": kpts}]
+
+    calls: list[Any] = []
+    phase = 0
+
+    def fake_detect(_np: Any, _model: Any, _frame: Any, **kw: Any) -> list[dict[str, Any]]:
+        calls.append(kw.get("person_boxes"))
+        if phase == 0:
+            return good_pose(0.30)
+        if phase == 1:
+            return good_pose(0.42)
+        if phase == 2:
+            # Симулируем быстрый рывок: по предсказанному кропу низкая уверенность → немедленный откат на YOLOX.
+            if kw.get("person_boxes") is not None:
+                return [{"box": [0.4, 0.15, 0.16, 0.6], "score": 0.12, "kpts": [[0.4, 0.2, 0.1]] * 17}]
+            return good_pose(0.70)
+        return good_pose(0.72)
+
+    monkeypatch.setattr(pose, "detect_poses", fake_detect)
+
+    # Кадр 0: холодный старт → полный YOLOX (person_boxes=None).
+    p0, tr0 = pose.detect_poses_tracked(np, {}, img, tracker, now=10.0, video_ts=10.0)
+    assert not tr0 and len(p0) == 1 and calls[-1] is None
+
+    # Кадр 1: трекинг по рамке (без YOLOX).
+    phase = 1
+    p1, tr1 = pose.detect_poses_tracked(np, {}, img, tracker, now=10.25, video_ts=10.25)
+    assert tr1 and len(p1) == 1 and calls[-1] is not None
+
+    # Кадр 2: прогноз смещён вправо по скорости; при потере уверенности откатывается на YOLOX в том же кадре.
+    phase = 2
+    pred = tracker.predict(10.50, video_ts=10.50)
+    assert pred is not None and pred[0][0] + pred[0][2] * 0.5 > 0.45
+    p2, tr2 = pose.detect_poses_tracked(np, {}, img, tracker, now=10.50, video_ts=10.50)
+    assert not tr2 and len(p2) == 1
+    assert calls[-2] is not None and calls[-1] is None
+
+    # Перемотка назад сбрасывает трекер и требует полный YOLOX.
+    assert tracker.predict(10.75, video_ts=5.0) is None

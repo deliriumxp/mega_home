@@ -108,11 +108,21 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
             after, wait = None, 0.0
         watch_on = request.query.get("watch") not in ("0", "false")
         pose_on = watch_on and request.query.get("pose") in ("1", "true")
+        raw_pm = request.query.get("poseModel", "")
+        pose_model = raw_pm if raw_pm in pose.VARIANTS else None
         if after is not None and wait > 0.0 and after == pipeline.live_seq:
             if watch_on:
-                pipeline.touch_live_watch(pose=pose_on)
+                if pose_model is not None:
+                    pipeline.touch_live_watch(pose=pose_on, pose_model=pose_model)
+                else:
+                    pipeline.touch_live_watch(pose=pose_on)
             await pipeline.wait_live(after, wait)
-        return web.json_response(pipeline.live_detect(watch=watch_on, pose=pose_on), headers={"Cache-Control": "no-store"})
+        data = (
+            pipeline.live_detect(watch=watch_on, pose=pose_on, pose_model=pose_model)
+            if pose_model is not None
+            else pipeline.live_detect(watch=watch_on, pose=pose_on)
+        )
+        return web.json_response(data, headers={"Cache-Control": "no-store"})
 
     def _camera_kinds(pipe: Any, avail: set[str]) -> list[str]:
         out: list[str] = []
@@ -129,13 +139,19 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
             out.append("pose")
         return out
 
+    pose_trackers: dict[str, pose.PoseBoxTracker] = {}
+
     async def analyze_kinds(_request: web.Request) -> web.Response:
         avail = frame_analyze.available_kinds()
         avail_set = set(avail)
         pipes = getattr(recorder, "pipelines", None) or {}
         steps = {cid: _camera_step_ms(pipe) for cid, pipe in pipes.items()}
         cam_kinds = {cid: _camera_kinds(pipe, avail_set) for cid, pipe in pipes.items()}
-        return web.json_response({"kinds": avail, "steps": steps, "cameraKinds": cam_kinds}, headers={"Cache-Control": "no-store"})
+        cam_pose = {cid: getattr(getattr(pipe, "poses", None), "model_variant", "accurate") for cid, pipe in pipes.items()}
+        return web.json_response(
+            {"kinds": avail, "steps": steps, "cameraKinds": cam_kinds, "poseModels": pose.available_models(), "cameraPoseModel": cam_pose},
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def analyze_frame(request: web.Request) -> web.Response:
         raw = await request.read()
@@ -150,6 +166,26 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
         params = pipe.plan.detect.params if pipe is not None and pipe.plan.detect else {}
         p_cfg = params.get("person") if isinstance(params.get("person"), dict) else {}
         p_variant = p_cfg.get("model") if isinstance(p_cfg.get("model"), str) else None
+        raw_pm = request.query.get("poseModel", "")
+        pose_variant = raw_pm if raw_pm in pose.VARIANTS else getattr(getattr(pipe, "poses", None), "model_variant", "accurate")
+        vt_raw = request.query.get("vt")
+        video_ts: float | None = None
+        if vt_raw is not None:
+            try:
+                v_num = float(vt_raw)
+                if v_num >= 0.0:
+                    video_ts = v_num
+            except ValueError:
+                video_ts = None
+        tracker: pose.PoseBoxTracker | None = None
+        if "pose" in kinds and video_ts is not None:
+            tkey = f"{cam or '_'}|{pose_variant}"
+            tracker = pose_trackers.get(tkey)
+            if tracker is None:
+                if len(pose_trackers) >= 16:
+                    pose_trackers.clear()
+                tracker = pose.PoseBoxTracker()
+                pose_trackers[tkey] = tracker
         np = await recorder.env.run(nn.import_numpy)
         sem = getattr(recorder, "analyze_sem", recorder.face_sem)
         async with sem:
@@ -164,6 +200,9 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
                     pose_threshold=pipe.poses.threshold if pipe is not None else 0.25,
                     pose_size=pipe.poses.size if pipe is not None else None,
                     pose_max_people=pipe.poses.max_people if pipe is not None else pose.DEFAULT_MAX_PEOPLE,
+                    pose_variant=pose_variant,
+                    pose_tracker=tracker,
+                    video_ts=video_ts,
                 )
                 data, spent = await recorder.env.run(fn)
             except (OSError, ValueError):
@@ -171,6 +210,8 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
             compute_ms = max(1, int(round((time.monotonic() - t0) * 1000)))
         host_load.spent(f"analyze:{cam or 'frame'}", spent)
         extra: dict[str, Any] = {"computeMs": compute_ms}
+        if "pose" in kinds:
+            extra["poseModel"] = pose_variant
         if pipe is not None:
             extra["stepMs"] = _camera_step_ms(pipe)
         return web.json_response({**data, **extra}, headers={"Cache-Control": "no-store"})

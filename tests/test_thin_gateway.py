@@ -725,6 +725,11 @@ def test_размер_ядра_не_растёт_прикладной_логик
     рамок людей в `pose_watch.py`, отдельные семафоры `pose_sem`/`analyze_sem` (`recorder.py`), выбор быстрой
     модели на ARM в `frame_analyze.py`, флаг `watch=0` и отдача `steps`/`stepMs` в `recorder_events_api.py`.
     Замер — 21 084; планка — +42.
+    ⚠ 21 126 → 21 430 (0.7.55, лёгкая модель поз PP-TinyPose, трекинг рамок и выбор модели), п. 2 закрытого списка —
+    операция `shuffle2` и лимит 1024 в `native_graph.py`/`nn.py`, декодер тепловых карт и `PoseBoxTracker` в `pose.py`,
+    выбор модели поз (`accurate`/`fast`) и трекинг в `pose_watch.py`, `frame_analyze.py`, `video_pipeline.py`,
+    `recorder_events_api.py` (включая `cameraKinds`/`computeMs` из 0.7.53 и `/day-bundle` из 0.7.54).
+    Замер — 21 388; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 21126
+    assert total <= 21430

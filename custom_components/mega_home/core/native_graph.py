@@ -13,9 +13,9 @@ _IS_ARM64 = platform.machine().lower() in ("aarch64", "arm64")
 _OP_CODES = {
     "conv": 1, "focus": 2, "maxpool": 3, "upsample2": 4,
     "add": 5, "concat": 6, "flatten": 7, "fc": 8, "act": 9,
-    "slice": 10, "avgpool": 11, "conv_wino": 12, "cha": 13,
+    "slice": 10, "avgpool": 11, "conv_wino": 12, "cha": 13, "shuffle2": 14,
 }
-_GRAPH_OPS = ("conv", "focus", "maxpool", "avgpool", "upsample2", "add", "concat", "flatten", "fc", "slice", "cha")
+_GRAPH_OPS = ("conv", "focus", "maxpool", "avgpool", "upsample2", "add", "concat", "flatten", "fc", "slice", "cha", "shuffle2")
 _STANDALONE_ACTS = ("relu", "silu", "sigmoid", "prelu", "relu6")
 _ACT_CODES = {"none": 0, "relu": 1, "silu": 2, "sigmoid": 3, "prelu": 4, "relu6": 5}
 
@@ -196,7 +196,7 @@ def _pack_op(np: Any, cop: MegaOp, op_name: str, item: dict[str, Any], keep_refs
 def build_plan(np: Any, graph: dict[str, Any]) -> dict[str, Any] | None:
     raw_outs = list(graph.get("outputs") or ())
     fused = _fuse_ops(graph["ops"], set(raw_outs))
-    if not fused or len(fused) >= 512 or not raw_outs:
+    if not fused or len(fused) >= 1024 or not raw_outs:
         return None
     out_list = _remap_tids(fused, raw_outs)
     if out_list is None:

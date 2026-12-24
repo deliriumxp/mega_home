@@ -145,6 +145,7 @@ enum {
     OP_AVGPOOL = 11,
     OP_CONV_WINO = 12,
     OP_CHA = 13,
+    OP_SHUFFLE2 = 14,
 };
 
 enum {
@@ -3124,7 +3125,7 @@ static void gemm_i8_fused(
 #endif
 }
 
-#define MAX_TENSORS 512
+#define MAX_TENSORS 1024
 #define MAX_SLOTS 64
 
 int64_t megann_run_graph(
@@ -3268,6 +3269,8 @@ int64_t megann_run_graph(
             if (!op->w || (op->has_bias && !op->b) || op->cout != in0.c || op->cin_g != in0.c) return -3;
             int64_t need = (int64_t)in0.c * 2;
             if (need > scratch_floats) scratch_floats = need;
+        } else if (op->op == OP_SHUFFLE2) {
+            if (in0.c <= 0 || (in0.c & 1)) return -3;
         } else if (op->op != OP_ACT) {
             return -3;
         }
@@ -3433,6 +3436,14 @@ int64_t megann_run_graph(
             op_avgpool(inp, out, in0.c, in0.h, in0.w, op->kh, op->stride, op->pt, op->pl, op->pb, op->pr);
         } else if (op->op == OP_CHA) {
             op_cha(inp, op->w, op->has_bias ? op->b : NULL, out, scratch, in0.c, in0.h * in0.w, cpu_flags);
+        } else if (op->op == OP_SHUFFLE2) {
+            int32_t half = in0.c >> 1;
+            size_t plane = (size_t)in0.h * in0.w;
+            size_t pbytes = plane * sizeof(float);
+            for (int32_t c = 0; c < half; c++) {
+                memcpy(out + (size_t)(c * 2) * plane, inp + (size_t)c * plane, pbytes);
+                memcpy(out + (size_t)(c * 2 + 1) * plane, inp + (size_t)(half + c) * plane, pbytes);
+            }
         } else if (op->op == OP_ACT) {
             apply_bias_act_range(inp, out, NULL, op->act_w, in0.c, in0.h * in0.w, op->act, op->prelu_size, cpu_flags);
         }

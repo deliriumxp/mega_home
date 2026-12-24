@@ -174,6 +174,8 @@ def _read_graph(np: Any, path: Path) -> dict[str, Any]:
                     arr = data[k].astype(np.float32)
                     simcc[k[6:]] = arr * data[f"{k}_s"].astype(np.float32).reshape([-1] + [1] * (arr.ndim - 1)) if f"{k}_s" in data else arr
             graph["simcc"] = simcc
+        if "heatmap" in meta:
+            graph["heatmap"] = dict(meta["heatmap"])
         from . import native_nn  # noqa: PLC0415
 
         native_plan = native_nn.compile_graph(np, graph)
@@ -353,6 +355,9 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
                 gate = gate + item["bias"]
             gate = np.clip(gate * np.float32(1.0 / 6.0) + np.float32(0.5), np.float32(0.0), np.float32(1.0))
             y = inp * gate.reshape(-1, 1, 1)
+        elif op == "shuffle2":
+            c, h, wi = inp.shape
+            y = np.ascontiguousarray(inp.reshape(2, c // 2, h, wi).transpose(1, 0, 2, 3).reshape(c, h, wi))
         elif op == "fc":
             y = inp @ item["wt"]
             if "bias" in item:
