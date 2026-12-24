@@ -429,3 +429,27 @@ def test_pose_box_tracker_прогнозирует_скорость_откаты
 
     # Перемотка назад сбрасывает трекер и требует полный YOLOX.
     assert tracker.predict(10.75, video_ts=5.0) is None
+
+
+def test_analyze_jpeg_передаёт_декодированный_кадр_в_face_и_plate_без_повторного_декода(monkeypatch: Any) -> None:
+    from mega_home.core import face, frame_analyze, plate
+
+    img = Image.new("RGB", (320, 180), (40, 60, 80))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG")
+    raw = buf.getvalue()
+
+    opens = [0]
+    orig_open = Image.open
+
+    def count_open(*args: Any, **kwargs: Any) -> Any:
+        opens[0] += 1
+        return orig_open(*args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", count_open)
+    out, _ = frame_analyze.analyze_jpeg(np, raw, {"face", "plate"})
+    assert "faceBoxes" in out and "plateBoxes" in out
+    # Один общий декод JPEG для всех детекторов (не 3 отдельные распаковки).
+    assert opens[0] == 1
+    assert face._open_for_detect(img, 320)[0] is img  # noqa: SLF001
+    assert plate._open_for_detect(img, 320, 320)[0] is img  # noqa: SLF001

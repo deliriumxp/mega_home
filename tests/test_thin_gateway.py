@@ -735,6 +735,12 @@ def test_размер_ядра_не_растёт_прикладной_логик
     фоновый режим `PoseWatch` с выбранной моделью, сброс и уборка в `recorder.py`, маршрут `GET /analytics` в
     `recorder_events_api.py` (включая правки `native_graph.py` из 0.7.56).
     Замер — 21 864; планка — +42.
+    ⚠ 21 906 → 21 975 (0.7.60–0.7.61, оптимизация видеоконвейера и процессов дома под ARM WB 8), п. 2 закрытого
+    списка — однопоточный ленивый `reformat`/`AvFrameRef`, детекция движения в потоке камеры и доработка сна
+    `AdaptiveGate` (`video_av.py`, `motion.py`, `person.py`, `video_pipeline.py`, `recorder_preview.py`),
+    переиспользуемый пул `net_quality.py`, явный список модулей Asterisk `autoload = no` (`sip_bridge.py`) и
+    общий декод кадра в `frame_analyze.py`/`face.py`/`plate.py`.
+    Замер — 21 933; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 21906
+    assert total <= 21975

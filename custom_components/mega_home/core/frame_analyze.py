@@ -135,7 +135,7 @@ def analyze_jpeg(
             ]
 
     if "face" in kinds and face.DET_MODEL.is_file() and face.REC_MODEL.is_file():
-        res = face.recognize_jpeg(np, raw, face_profiles, tune=_scale_face_tune(face_tune, img_w))
+        res = face.recognize_jpeg(np, img_rgb, face_profiles, tune=_scale_face_tune(face_tune, img_w))
         fboxes: list[list[float]] = []
         fnames: list[dict[str, Any]] = []
         for item in res.get("faces") or ():
@@ -154,7 +154,7 @@ def analyze_jpeg(
         out["faces"] = fnames
 
     if "plate" in kinds and plate.DET_MODEL.is_file() and plate.OCR_MODEL.is_file():
-        res = plate.recognize_jpeg(np, raw, known_plates or {}, tune=_scale_plate_tune(plate_tune, img_w))
+        res = plate.recognize_jpeg(np, img_rgb, known_plates or {}, tune=_scale_plate_tune(plate_tune, img_w))
         pboxes: list[list[float]] = []
         pitems: list[dict[str, Any]] = []
         for item in res.get("plates") or ():

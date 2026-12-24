@@ -188,3 +188,55 @@ def test_падение_asterisk_снимает_вызовы_и_планируе
     assert "137" in bridge.state()["why"]
     bridge.calls.stop.assert_awaited_once()
     assert "mega_home sip restart" in host.spawned
+
+
+def test_modules_conf_использует_явный_список_и_фильтрует_отсутствующие(tmp_path: Path) -> None:
+    full = sb._modules_conf(tmp_path / "nonexistent")
+    assert "autoload = no" in full
+    assert "load => chan_pjsip.so" in full
+    assert "load => res_ari_bridges.so" in full
+    assert "load => res_websocket_client.so" in full
+
+    mod_dir = tmp_path / "mods"
+    mod_dir.mkdir()
+    (mod_dir / "chan_pjsip.so").write_bytes(b"")
+    (mod_dir / "res_ari.so").write_bytes(b"")
+    filtered = sb._modules_conf(mod_dir)
+    assert "load => chan_pjsip.so" in filtered
+    assert "load => res_ari.so" in filtered
+    assert "res_websocket_client.so" not in filtered
+
+
+def test_смена_modules_conf_перезапускает_усыновлённый_asterisk(tmp_path: Path) -> None:
+    store = _store_with_dialplan(tmp_path / "assets")
+    host = FakeHost(root=tmp_path)
+    bridge = sb.SipBridge(host, store)
+    bridge._root = tmp_path / "sip"
+    (bridge._root / "etc").mkdir(parents=True)
+    (bridge._root / "etc" / "modules.conf").write_text("[modules]\nautoload = yes\n", encoding="utf-8")
+    bridge._dialplan_versions = sb._dialplan_versions(DIALPLAN_CONFIG)
+
+    ctl_cmds: list[str] = []
+    running = [True]
+
+    async def fake_binary():
+        return "/usr/sbin/asterisk"
+
+    async def fake_ctl(cmd: str):
+        ctl_cmds.append(cmd)
+        if cmd == "core stop gracefully":
+            running[0] = False
+            return ""
+        return "uptime" if running[0] else None
+
+    bridge._async_binary = fake_binary  # type: ignore[method-assign]
+    bridge._async_ctl = fake_ctl  # type: ignore[method-assign]
+    # После остановки старого процесса `_port_busy` вернёт порт, чтобы тест не запускал настоящий бинарник.
+    orig_busy = sb._port_busy
+    sb._port_busy = lambda: 5060  # type: ignore[assignment]
+    try:
+        asyncio.run(bridge._async_start())
+    finally:
+        sb._port_busy = orig_busy  # type: ignore[assignment]
+    assert "core stop gracefully" in ctl_cmds
+    assert "core reload" not in ctl_cmds

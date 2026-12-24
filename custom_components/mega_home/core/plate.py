@@ -277,7 +277,9 @@ def _plate_shot(img_rgb: Any, box: tuple[float, float, float, float], width: int
     return buf.getvalue()
 
 
-def _open_full(raw_jpeg: bytes) -> Any:
+def _open_full(raw_jpeg: Any) -> Any:
+    if not isinstance(raw_jpeg, (bytes, bytearray)) and hasattr(raw_jpeg, "size"):
+        return raw_jpeg
     from PIL import Image  # noqa: PLC0415
 
     opened = Image.open(io.BytesIO(raw_jpeg))
@@ -288,8 +290,10 @@ def _open_full(raw_jpeg: bytes) -> Any:
     return img
 
 
-def _open_for_detect(raw_jpeg: bytes, det_w: int, det_h: int) -> tuple[Any, int, int, bool]:
-    """Открыть JPEG под вход `YOLOv9-t` через `libjpeg draft()`; полный кадр догружается лишь при найденной табличке."""
+def _open_for_detect(raw_jpeg: Any, det_w: int, det_h: int) -> tuple[Any, int, int, bool]:
+    """Открыть JPEG под вход `YOLOv9-t` через `libjpeg draft()` (или переиспользовать готовый `PIL.Image`)."""
+    if not isinstance(raw_jpeg, (bytes, bytearray)) and hasattr(raw_jpeg, "size"):
+        return raw_jpeg, raw_jpeg.width, raw_jpeg.height, False
     from PIL import Image  # noqa: PLC0415
 
     opened = Image.open(io.BytesIO(raw_jpeg))

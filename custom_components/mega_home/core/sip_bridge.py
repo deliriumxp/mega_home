@@ -26,10 +26,31 @@ _DIALPLAN_FILES = {key: key.rsplit("/", 1)[1] for key in DIALPLAN_KEYS}
 PACKAGES = ("asterisk", "asterisk-srtp")
 INSTALL_TIMEOUT, READY_TIMEOUT, LOG_TAIL = 300.0, 30.0, 40
 RESTART_MIN_S, RESTART_MAX_S, HEALTHY_UPTIME_S = 2.0, 60.0, 30.0
-_NOLOAD = (
-    "chan_dahdi.so", "chan_mobile.so", "chan_unistim.so", "chan_iax2.so", "chan_console.so",
-    "res_corosync.so", "res_hep.so", "res_hep_pjsip.so", "res_hep_rtcp.so", "res_xmpp.so", "chan_motif.so",
+MODULES_DIR = Path("/usr/lib/asterisk/modules")
+# Явный список модулей Asterisk вместо `autoload = yes` (316 модулей → ~51): экономит ~23 МБ ОЗУ и ~16 потоков.
+_LOAD = (
+    "res_timing_timerfd.so", "res_crypto.so", "res_srtp.so",
+    "res_sorcery_config.so", "res_sorcery_memory.so", "res_sorcery_astdb.so",
+    "res_http_websocket.so", "res_websocket_client.so",
+    "res_stasis.so", "res_stasis_answer.so", "res_stasis_playback.so", "res_stasis_recording.so", "res_stasis_snoop.so",
+    "res_ari.so", "res_ari_model.so", "res_ari_applications.so", "res_ari_asterisk.so",
+    "res_ari_bridges.so", "res_ari_channels.so", "res_ari_events.so",
+    "res_pjproject.so", "res_pjsip.so", "res_pjsip_pubsub.so", "res_pjsip_session.so", "res_pjsip_sdp_rtp.so",
+    "res_pjsip_transport_websocket.so", "res_pjsip_endpoint_identifier_ip.so", "res_pjsip_endpoint_identifier_user.so",
+    "res_pjsip_authenticator_digest.so", "res_pjsip_outbound_authenticator_digest.so", "res_pjsip_outbound_registration.so",
+    "res_pjsip_caller_id.so", "res_pjsip_nat.so", "res_pjsip_header_funcs.so", "res_pjsip_dtmf_info.so", "res_pjsip_rfc3326.so",
+    "chan_pjsip.so", "res_rtp_asterisk.so",
+    "bridge_simple.so", "bridge_native_rtp.so", "bridge_softmix.so", "bridge_builtin_features.so",
+    "pbx_config.so", "app_stasis.so", "app_dial.so", "app_echo.so",
+    "func_callerid.so", "func_channel.so", "func_strings.so",
+    "codec_ulaw.so", "codec_alaw.so", "codec_a_mu.so", "codec_g722.so", "codec_resample.so",
 )
+
+
+def _modules_conf(mod_dir: Path = MODULES_DIR) -> str:
+    has_dir = mod_dir.is_dir()
+    mods = [m for m in _LOAD if not has_dir or (mod_dir / m).is_file()]
+    return "[modules]\nautoload = no\n" + "".join(f"load => {m}\n" for m in mods)
 
 
 def _dialplan_versions(config: dict[str, Any] | None) -> dict[str, str]:
@@ -69,7 +90,7 @@ def _infra_config(root: Path, *, rtp_start: int = RTP_START, rtp_end: int = RTP_
             f"astspooldir => {root}/spool\nastrundir => {root}/run\nastlogdir => {root}/log\n"
             f"astsbindir => /usr/sbin\n\n[options]\nverbose = 3\n"
         ),
-        "modules.conf": "[modules]\nautoload = yes\n" + "".join(f"noload => {m}\n" for m in _NOLOAD),
+        "modules.conf": _modules_conf(),
         # Только консоль: файловый лог рос без ротации; queue_log/CDR/CEL гасим явно.
         "logger.conf": "[general]\nqueue_log = no\n[logfiles]\nconsole => notice,warning,error,verbose\n",
         "cdr.conf": "[general]\nenable = no\n",
@@ -221,18 +242,28 @@ class SipBridge:
 
     async def _async_start(self, versions: dict[str, str] | None = None) -> None:
         binary = await self._async_binary()
+        mod_path = self._root / "etc" / "modules.conf"
+        prev_mods = await self._env.run(lambda: mod_path.read_text(encoding="utf-8") if mod_path.is_file() else "")
         if not binary or not await self._async_write(versions, clean_log=True):
             return
+        new_mods = await self._env.run(lambda: mod_path.read_text(encoding="utf-8") if mod_path.is_file() else "")
         if await self._async_ctl("core show uptime") is not None:
-            await self._async_ctl("core reload")
-            self._ready, self._adopted, self._why = True, True, ""
-            self._started_at, self._restart_delay = monotonic(), RESTART_MIN_S
-            self._drain = asyncio.ensure_future(self._watch_adopted())
-            await self._start_calls()
-            services.register("asterisk", HTTP_PORT)
-            host_load.track("sip", await self._env.run(host_load.find, str(self._root / "etc" / "asterisk.conf")))
-            LOGGER.info("SIP-мост: усыновлён Asterisk прошлого запуска")
-            return
+            if prev_mods and prev_mods != new_mods:
+                await self._async_ctl("core stop gracefully")
+                for _ in range(25):
+                    await asyncio.sleep(0.2)
+                    if await self._async_ctl("core show uptime") is None:
+                        break
+            else:
+                await self._async_ctl("core reload")
+                self._ready, self._adopted, self._why = True, True, ""
+                self._started_at, self._restart_delay = monotonic(), RESTART_MIN_S
+                self._drain = asyncio.ensure_future(self._watch_adopted())
+                await self._start_calls()
+                services.register("asterisk", HTTP_PORT)
+                host_load.track("sip", await self._env.run(host_load.find, str(self._root / "etc" / "asterisk.conf")))
+                LOGGER.info("SIP-мост: усыновлён Asterisk прошлого запуска")
+                return
         busy = await self._env.run(_port_busy)
         if busy:
             self._why = f"порт {busy} занят — мост не поднимаем"

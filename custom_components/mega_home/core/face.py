@@ -332,8 +332,11 @@ def _norm_box(fbox: tuple[float, float, float, float], full_w: int, full_h: int)
     return [nx, ny, nw, nh]
 
 
-def _open_for_detect(raw: bytes, detect_max_w: int) -> tuple[Any, int, int, bool]:
-    """Открыть JPEG под `detect_max_w` через `libjpeg draft()`; полный кадр догружается лишь при новом лице."""
+def _open_for_detect(raw: Any, detect_max_w: int, *, copy_if_img: bool = False) -> tuple[Any, int, int, bool]:
+    """Открыть JPEG под `detect_max_w` через `libjpeg draft()` (или переиспользовать уже декодированный `PIL.Image`)."""
+    if not isinstance(raw, (bytes, bytearray)) and hasattr(raw, "size"):
+        img = raw.copy() if copy_if_img else raw
+        return img, img.width, img.height, False
     from PIL import Image  # noqa: PLC0415
 
     opened = Image.open(io.BytesIO(raw))
@@ -392,7 +395,7 @@ def recognize_jpeg(
     if not DET_MODEL.is_file() or not REC_MODEL.is_file():
         return {"match": None, "face": None, "faces": [], "boxOnly": [], "keepBoxes": [], "detMs": 0.0, "recMs": 0.0, "spent": 0.0}
     try:
-        rgb, full_w, full_h, shrunk = _open_for_detect(raw, cfg.detect_max_w)
+        rgb, full_w, full_h, shrunk = _open_for_detect(raw, cfg.detect_max_w, copy_if_img=bool(mask))
         det_w, det_h = rgb.size
         excluded = _exclude(rgb, mask)
     except (OSError, ValueError):
