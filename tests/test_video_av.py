@@ -564,24 +564,32 @@ def test_живая_камера_идёт_в_своей_очереди_берё�
             fresh_frame=lambda: fresh, person=(watch, object(), motion.PersonTune()),
         )
         pipe._loops["sub"] = run
-        # Живая камера не блокируется занятым bg_sem и берёт свежий кадр (fresh) и для сети, и для снимка.
+        # Живая камера не блокируется занятым bg_sem: при движении использует согласованную пару (кадр, motion_boxes),
+        # а при живом просмотре без motion_boxes берёт свежий кадр (fresh) уже после ожидания семафора.
         await asyncio.wait_for(run.step_detected(0.1, [(10, 10, 80, 90)], stale), timeout=1.0)
-        assert seen_frames == [fresh, ("shot", fresh)]
-        # Очередь `_av_frames` сливает устаревшие кадры, сохраняя движение и самый свежий `big`.
+        assert seen_frames == [stale, ("shot", stale)]
+        seen_frames.clear()
+        run._last_detect = -1e9
+        await asyncio.wait_for(run.step_detected(0.0, [], stale), timeout=1.0)
+        assert seen_frames == [fresh]
+        # Очередь `_av_frames` проигрывает счётчики движения по промежуточным кадрам, а нейросеть пускает на самом свежем.
         q: asyncio.Queue[tuple[float | None, list[Any], Any | None]] = asyncio.Queue()
-        got: list[tuple[float | None, list[Any], Any | None]] = []
+        got: list[tuple[Any, ...]] = []
 
         class _FakeRun:
+            def note_motion(self, s: float | None, bx: list[Any] | None = None) -> None:
+                got.append(("note", s, bx))
+
             async def step_detected(self, s: float | None, bx: list[Any], b: Any | None) -> None:
-                got.append((s, bx, b))
+                got.append(("step", s, bx, b))
 
         q.put_nowait((0.05, [(1, 1, 2, 2)], stale))
         q.put_nowait((0.0, [], fresh))
         task = asyncio.create_task(pipe._av_frames(q, _FakeRun(), "sub"))  # type: ignore[arg-type]
         await asyncio.sleep(0.02)
         task.cancel()
-        assert got == [(0.05, [(1, 1, 2, 2)], fresh)]
-        # В ответе `live_detect` отдаётся возраст кадра `personAgeMs` (~250 мс).
+        assert got == [("note", 0.05, [(1, 1, 2, 2)]), ("step", 0.0, [], fresh)]
+        # В ответе `live_detect` отдаётся возраст кадра `personAgeMs` (~250 мс от fresh).
         det = pipe.live_detect(watch=False)
         assert 200 <= det["personAgeMs"] <= 600
 

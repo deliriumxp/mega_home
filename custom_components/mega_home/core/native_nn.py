@@ -225,6 +225,8 @@ def run_graph(np: Any, plan: dict[str, Any], x: Any, *, cpu_flags: int | None = 
     x_arr = np.ascontiguousarray(x, dtype=np.float32)
     c0, h0, w0 = x_arr.shape
     n_outs, flags = plan["n_outs"], eng.cpu_flags if cpu_flags is None else cpu_flags
+    if cpu_flags is not None and flags != 0 and bool(flags & 4) != bool(plan.get("arm_sdot")):
+        raise ValueError("флаг arm_sdot в cpu_flags не совпадает с упаковкой весов графа")
     offs, shs, arena = (_i64 * n_outs)(), (_i32 * (3 * n_outs))(), eng._acquire_arena()
     try:
         args = (plan["c_ops"], plan["n_ops"], plan["c_out_tids"], plan["c_out_slots"], n_outs, x_arr.ctypes.data, c0, h0, w0, plan["n_slots"])

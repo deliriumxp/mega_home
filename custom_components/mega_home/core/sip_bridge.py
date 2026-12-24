@@ -254,6 +254,16 @@ class SipBridge:
                     await asyncio.sleep(0.2)
                     if await self._async_ctl("core show uptime") is None:
                         break
+                if await self._async_ctl("core show uptime") is not None:
+                    await self._async_ctl("core stop now")
+                    for _ in range(15):
+                        await asyncio.sleep(0.2)
+                        if await self._async_ctl("core show uptime") is None:
+                            break
+                for _ in range(10):
+                    if not await self._env.run(_port_busy):
+                        break
+                    await asyncio.sleep(0.2)
             else:
                 await self._async_ctl("core reload")
                 self._ready, self._adopted, self._why = True, True, ""
@@ -268,6 +278,8 @@ class SipBridge:
         if busy:
             self._why = f"порт {busy} занят — мост не поднимаем"
             LOGGER.warning("SIP-мост: %s", self._why)
+            if self._wanted and (self._restart_task is None or self._restart_task.done()):
+                self._restart_task = self._env.spawn(self._delayed_restart(RESTART_MIN_S), "mega_home sip restart")
             return
         try:
             self._proc = await asyncio.create_subprocess_exec(

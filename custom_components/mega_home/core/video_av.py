@@ -38,6 +38,7 @@ from .video_reader import ReaderSpec, _height_16x9
 _AV_OK: bool | None = None
 _MAX_QUEUE = 12
 _MAX_LIVE_QUEUE = 2
+_REFORMAT_TLS = threading.local()
 
 _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "idle_after_s": ("idleAfterSec", 8.0, 2.0, 60.0, False),
@@ -190,7 +191,8 @@ class AdaptiveGate:
         # На коротком GOP и в режиме затяжного движения по ключевым кадрам всплески P-пакетов не будят полный декод.
         if motion_active or self.gop_s < self.tune.p_spike_min_gop_s:
             self._spike_hits = 0
-            self._update_p_stats(size)
+            if not motion_active:
+                self._update_p_stats(size)
             return "skip"
         thr = max(self._p_base * self.tune.spike_ratio, self._p_base + self.tune.spike_min_bytes)
         if self._p_base > 0.0 and size >= thr:
@@ -224,7 +226,18 @@ def _y_plane_to_motion(np: Any, frame: Any) -> bytes:
 
 
 def reformat_frame(frame: Any, *, width: int, height: int, format: str) -> Any:
-    """Однопоточное быстрое масштабирование `AVFrame` (убирает пул потоков libswscale на каждой камере)."""
+    """Однопоточное потокобезопасное масштабирование `AVFrame` через thread-local `VideoReformatter`."""
+    if type(frame).__module__.startswith("av."):
+        rf = getattr(_REFORMAT_TLS, "rf", None)
+        if rf is None:
+            from av.video.reformatter import VideoReformatter  # noqa: PLC0415
+
+            rf = VideoReformatter()
+            _REFORMAT_TLS.rf = rf
+        try:
+            return rf.reformat(frame, width=width, height=height, format=format, interpolation="FAST_BILINEAR", threads=1)
+        except TypeError:
+            return rf.reformat(frame, width=width, height=height, format=format)
     try:
         return frame.reformat(width=width, height=height, format=format, interpolation="FAST_BILINEAR", threads=1)
     except TypeError:
@@ -328,6 +341,7 @@ class AvReader:
             )
             gop_buf: list[Any] = []
             gop_bytes, det_count = 0, 0
+            prev_had_motion = False
             det_step = (1.0 / self.spec.detect_fps) if self.spec.detect_fps else 0.0
             last_det_at = last_latest_at = last_prog_at = -1e9
             last_cpu, last_report = time.thread_time(), time.monotonic()
@@ -341,7 +355,7 @@ class AvReader:
                     self._loop.call_soon_threadsafe(self._on_progress)
 
             def handle_frame(fr: Any, now_m: float, *, force_det: bool) -> None:
-                nonlocal last_det_at, last_latest_at, det_count
+                nonlocal last_det_at, last_latest_at, det_count, prev_had_motion
                 note_progress(now_m)
                 now_wall = time.time()
                 self._latest_ref = (AvFrameRef(fr, big_w, big_h, now_m), now_wall)
@@ -370,8 +384,10 @@ class AvReader:
                     det_count += 1
                     if self._detector is not None and self._on_motion_result is not None:
                         share = self._detector.detect(gray)
-                        if not share and not self._has_active_state():
+                        # Кадр с `0.0` сразу после ненулевого `share` пропускать нельзя — иначе `moving` не сбросится.
+                        if not share and not prev_had_motion and not self._has_active_state():
                             return
+                        prev_had_motion = bool(share)
                         boxes = [] if share is None else list(self._detector.boxes)
                         big_ref = AvFrameRef(fr, big_w, big_h, now_m) if need_big else None
                         self._loop.call_soon_threadsafe(self._on_motion_result, share, boxes, big_ref)
@@ -434,6 +450,7 @@ class AvReader:
                 self.error = str(err)
                 LOGGER.debug("Камера %s: PyAV декодер остановлен: %s", self.spec.stream, err)
         finally:
+            self._latest_ref = None
             if muxer is not None:
                 muxer.close()
             if container is not None:

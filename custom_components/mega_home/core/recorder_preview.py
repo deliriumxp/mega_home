@@ -310,6 +310,8 @@ class PreviewMuxer:
         self._last_pts = -1
         self._last_at = 0.0
         self._last_yuv: Any = None
+        rf_cls = getattr(getattr(getattr(av, "video", None), "reformatter", None), "VideoReformatter", None)
+        self._rf: Any = rf_cls() if callable(rf_cls) else None
         self._reset_list = True
 
     def _open_segment(self, now_wall: float) -> None:
@@ -367,10 +369,16 @@ class PreviewMuxer:
         if self._last_at > 0.0 and now_wall - self._last_at < (1.0 / self._fps) * 0.95:
             return
         if frame is not None:
-            try:
-                yuv = frame.reformat(width=self._w, height=self._h, format="yuv420p", interpolation="FAST_BILINEAR", threads=1)
-            except TypeError:
-                yuv = frame.reformat(width=self._w, height=self._h, format="yuv420p")
+            if self._rf is not None and type(frame).__module__.startswith("av."):
+                try:
+                    yuv = self._rf.reformat(frame, width=self._w, height=self._h, format="yuv420p", interpolation="FAST_BILINEAR", threads=1)
+                except TypeError:
+                    yuv = self._rf.reformat(frame, width=self._w, height=self._h, format="yuv420p")
+            else:
+                try:
+                    yuv = frame.reformat(width=self._w, height=self._h, format="yuv420p", interpolation="FAST_BILINEAR", threads=1)
+                except TypeError:
+                    yuv = frame.reformat(width=self._w, height=self._h, format="yuv420p")
             self._last_yuv = yuv
         elif self._last_yuv is not None:
             yuv = self._last_yuv

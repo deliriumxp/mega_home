@@ -160,7 +160,7 @@ class PoseWatch:
         shot = latest_raw() if latest_raw is not None else self.pipe.latest()
         if shot is None:
             return None
-        return shot[0], shot[1], time.monotonic()
+        return shot[0], shot[1], time.monotonic() - max(0.0, time.time() - shot[1])
 
     async def _run(self) -> None:
         rec = self.pipe.rec

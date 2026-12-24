@@ -3714,10 +3714,10 @@ static inline int32_t can_use_i8(const MegaOp *op, int64_t N, int32_t cpu_flags)
 }
 
 static void op_cha(
-    const float * restrict inp,
+    const float *inp,
     const float * restrict w,
     const float * restrict bias,
-    float * restrict out,
+    float *out,
     float * restrict scratch,
     int32_t C,
     int32_t HW,

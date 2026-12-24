@@ -12,6 +12,7 @@ import random
 import select
 import socket
 import struct
+import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -241,17 +242,22 @@ class NetQuality:
         self._timer: Any = None
         self._busy = False
         self._pool: ThreadPoolExecutor | None = None
+        self._pool_lock = threading.Lock()
+        self._stopped = False
 
     async def async_start(self) -> None:
+        self._stopped = False
         self._timer = self.env.every(timedelta(seconds=TICK_S), self.tick)
 
     async def async_stop(self) -> None:
         if self._timer is not None:
             self._timer()
             self._timer = None
-        if self._pool is not None:
-            self._pool.shutdown(wait=False)
-            self._pool = None
+        with self._pool_lock:
+            self._stopped = True
+            pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=False)
 
     async def tick(self, _now: Any) -> None:
         if self._busy:
@@ -270,9 +276,16 @@ class NetQuality:
         gateway = _gateway_ip()
         resolver = _resolver_ip()
         results: dict[str, dict[str, Any]] = {}
-        if self._pool is None:
-            self._pool = ThreadPoolExecutor(max_workers=max(1, min(MAX_TARGETS, len(targets))), thread_name_prefix="netq")
-        futs = {t["id"]: self._pool.submit(probe_target, t, gateway, resolver) for t in targets}
+        with self._pool_lock:
+            if self._stopped:
+                return gateway, results
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(max_workers=max(1, min(MAX_TARGETS, len(targets))), thread_name_prefix="netq")
+            pool = self._pool
+        try:
+            futs = {t["id"]: pool.submit(probe_target, t, gateway, resolver) for t in targets}
+        except RuntimeError:
+            return gateway, results
         for tid, fut in futs.items():
             res = fut.result()
             if res is not None:

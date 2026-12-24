@@ -544,16 +544,15 @@ class CameraPipeline:
 
     async def _av_frames(self, queue: asyncio.Queue[tuple[float | None, list[Any], Any | None]], run: motion.MotionLoop, key: str) -> None:
         while True:
-            share, boxes, big = await queue.get()
-            # В очереди держим только самый свежий кадр: не считаем устаревшие, но сохраняем факт движения из пропущенных.
+            batch = [await queue.get()]
             while not queue.empty():
-                ns, nbx, nbig = queue.get_nowait()
-                if ns:
-                    share, boxes = ns, nbx
-                elif ns is not None and share is None:
-                    share, boxes = ns, nbx
-                if nbig is not None:
-                    big = nbig
+                batch.append(queue.get_nowait())
+            # Промежуточные кадры учитываем только в лёгких счётчиках движения, а нейросеть считаем по самому свежему.
+            note = getattr(run, "note_motion", None)
+            if note is not None:
+                for s, bx, _b in batch[:-1]:
+                    note(s, bx)
+            share, boxes, big = batch[-1]
             self._mark(key)
             await run.step_detected(share, boxes, big)
 

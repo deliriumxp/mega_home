@@ -139,8 +139,8 @@ class MotionLoop:
             return loop.run_in_executor(None, *args)
 
         def _pick() -> Any:
-            # Берём самый свежий кадр уже ПОСЛЕ ожидания очереди, чтобы он не устаревал пока считались другие камеры.
-            if self.fresh_frame is not None and (people_all or boxes is None):
+            # Без фильтра `motion_boxes` (живой просмотр/удержание) берём самый свежий кадр уже ПОСЛЕ ожидания очереди.
+            if self.fresh_frame is not None and boxes is None:
                 fresh = self.fresh_frame()
                 if fresh is not None:
                     return fresh
@@ -164,6 +164,27 @@ class MotionLoop:
         host_load.spent(self.load_key, time.thread_time() - began)
         boxes = [] if share is None else list(self.detector.boxes)
         await self._step(share, boxes)
+
+    def note_motion(self, share: float | None, boxes: list[Any] | None = None) -> None:
+        """Учитывает пропущенный из-за слива очереди кадр движения без запуска нейросети."""
+        loop = asyncio.get_running_loop()
+        self.index += 1
+        now = loop.time()
+        if share is not None:
+            self.moving = self.moving + 1 if share else 0
+            if share:
+                self.last_motion, self.peak = now, max(self.peak, share)
+            if not self.active and self.moving >= self.need:
+                self.active = True
+                self._motion_started = now
+                self._changed(True, {"state": "start", "share": round(share, 4)})
+        if self.active and now - self.last_motion >= self.off_s:
+            self._stop(now)
+        if self.active and share:
+            if self.on_motion_boxes is not None and boxes:
+                self.on_motion_boxes(list(boxes))
+            if self.on_share is not None:
+                self.on_share(time.time(), share)
 
     async def step_detected(self, share: float | None, boxes: list[Any], big: Any = None) -> None:
         """Обработать результат детектора движения, уже посчитанный в потоке декодера камеры."""
@@ -203,6 +224,8 @@ class MotionLoop:
             self._pending_idle = pairs[-1][0]
         watching = self.live_watch is not None and self.live_watch()
         present = {lbl: w for lbl, w in self.watches.items() if w.present}
+        if not present and not watching:
+            self._pending_idle = None
         if self.watches and self.active and pairs and chosen is None:
             for w in self.watches.values():
                 w.miss()
@@ -239,6 +262,7 @@ class MotionLoop:
                             self.on_person_score(value)
                         if picture and self.on_person_shot is not None:
                             self.on_person_shot(picture)
+            self._last_used_frame = None
         elif motion_pick is None and idle_pick is not None and (present or (watching and self.on_person_boxes is not None)):
             active_cls = {lbl: self.classes[lbl] for lbl in present}
             if watching and self.on_person_boxes is not None and "person" in self.watches:
@@ -255,6 +279,7 @@ class MotionLoop:
                     w.seen(hit[0] if hit is not None else 0.0, now)
                 if "person" in active_cls and self.on_person_boxes is not None:
                     self.on_person_boxes(people)
+                self._last_used_frame = None
         for label, w in self.watches.items():
             last_hit = w.last_hit
             if w.gone(now):

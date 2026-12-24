@@ -286,5 +286,6 @@ def build_plan(np: Any, graph: dict[str, Any], *, arm_sdot: bool = False) -> dic
         "out_is_1d": tuple(is_1d[t] for t in out_list),
         "n_outs": n_outs,
         "n_slots": next_slot,
+        "arm_sdot": arm_sdot,
         "keep_refs": keep_refs,
     }
