@@ -279,7 +279,10 @@ def test_текущее_событие_и_живые_координаты_отд
                 body, cc = await fr.read(), fr.headers.get("Cache-Control", "")
                 live = await (await client.get("/live-detect?camera=onvif-aa")).json()
                 batch = await (await client.get("/live-detect")).json()
-                assert batch["cameras"]["onvif-aa"] == live
+                assert {k: v for k, v in batch["cameras"]["onvif-aa"].items() if k != "personAgeMs"} == {
+                    k: v for k, v in live.items() if k != "personAgeMs"
+                }
+                assert batch["cameras"]["onvif-aa"]["personAgeMs"] >= live["personAgeMs"]
                 assert camera.rec.live_signals() == {"onvif-aa": {"person": True, "faces": ["Кирилл"]}}
                 _motion(camera, False, BASE + 10)
                 pipeline.emit("person", {"person": "stop"}, None)
