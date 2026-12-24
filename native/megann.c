@@ -852,25 +852,38 @@ static inline void dw3x3_s1p1_neon_act(const float * restrict inp, const float *
                     float32x4_t a0 = vld1q_f32(r0);
                     float32x4_t a1 = vld1q_f32(r1);
                     float32x4_t a2 = vld1q_f32(r2);
-                    for (; x + 7 <= W; x += 4) {
-                        float32x4_t b0 = vld1q_f32(r0 + x + 3);
-                        float32x4_t b1 = vld1q_f32(r1 + x + 3);
-                        float32x4_t b2 = vld1q_f32(r2 + x + 3);
-                        float32x4_t s0 = vfmaq_f32(vb, a0, vw0);
-                        float32x4_t s1 = vmulq_f32(a1, vw3);
-                        float32x4_t s2 = vmulq_f32(a2, vw6);
-                        s0 = vfmaq_f32(s0, vextq_f32(a0, b0, 1), vw1);
-                        s1 = vfmaq_f32(s1, vextq_f32(a1, b1, 1), vw4);
-                        s2 = vfmaq_f32(s2, vextq_f32(a2, b2, 1), vw7);
-                        s0 = vfmaq_f32(s0, vextq_f32(a0, b0, 2), vw2);
-                        s1 = vfmaq_f32(s1, vextq_f32(a1, b1, 2), vw5);
-                        s2 = vfmaq_f32(s2, vextq_f32(a2, b2, 2), vw8);
-                        float32x4_t acc = vaddq_f32(s0, vaddq_f32(s1, s2));
-                        vst1q_f32(dst + x, apply_act4_neon(acc, act, vzero, vpw));
-                        a0 = b0;
-                        a1 = b1;
-                        a2 = b2;
+                    #define DW3S1_STEP(ACC, OFF) do { \
+                        float32x4_t b0 = vld1q_f32(r0 + (OFF)); \
+                        float32x4_t b1 = vld1q_f32(r1 + (OFF)); \
+                        float32x4_t b2 = vld1q_f32(r2 + (OFF)); \
+                        float32x4_t s0 = vfmaq_f32(vb, a0, vw0); \
+                        float32x4_t s1 = vmulq_f32(a1, vw3); \
+                        float32x4_t s2 = vmulq_f32(a2, vw6); \
+                        s0 = vfmaq_f32(s0, vextq_f32(a0, b0, 1), vw1); \
+                        s1 = vfmaq_f32(s1, vextq_f32(a1, b1, 1), vw4); \
+                        s2 = vfmaq_f32(s2, vextq_f32(a2, b2, 1), vw7); \
+                        s0 = vfmaq_f32(s0, vextq_f32(a0, b0, 2), vw2); \
+                        s1 = vfmaq_f32(s1, vextq_f32(a1, b1, 2), vw5); \
+                        s2 = vfmaq_f32(s2, vextq_f32(a2, b2, 2), vw8); \
+                        (ACC) = vaddq_f32(s0, vaddq_f32(s1, s2)); \
+                        a0 = b0; a1 = b1; a2 = b2; \
+                    } while (0)
+                    if (act == ACT_SILU) {
+                        for (; x + 11 <= W; x += 8) {
+                            float32x4_t acc0, acc1, o0, o1;
+                            DW3S1_STEP(acc0, x + 3);
+                            DW3S1_STEP(acc1, x + 7);
+                            fast_silu_x2_neon(acc0, acc1, &o0, &o1);
+                            vst1q_f32(dst + x, o0);
+                            vst1q_f32(dst + x + 4, o1);
+                        }
                     }
+                    for (; x + 7 <= W; x += 4) {
+                        float32x4_t acc;
+                        DW3S1_STEP(acc, x + 3);
+                        vst1q_f32(dst + x, apply_act4_neon(acc, act, vzero, vpw));
+                    }
+                    #undef DW3S1_STEP
                 }
                 for (; x < W - 1; x++) {
                     float s = b + r0[x-1]*w0 + r0[x]*w1 + r0[x+1]*w2 + r1[x-1]*w3 + r1[x]*w4 + r1[x+1]*w5 + r2[x-1]*w6 + r2[x]*w7 + r2[x+1]*w8;
@@ -1067,24 +1080,38 @@ static inline void dw3x3_s2p1_neon_act(const float * restrict inp, const float *
                     float32x4x2_t p0 = vld2q_f32(r0 + 1);
                     float32x4x2_t p1 = vld2q_f32(r1 + 1);
                     float32x4x2_t p2 = vld2q_f32(r2 + 1);
-                    for (; ox + 4 <= ow && 2 * ox + 15 <= W; ox += 4) {
-                        int32_t nx = ox * 2 + 7;
-                        float32x4x2_t n0 = vld2q_f32(r0 + nx);
-                        float32x4x2_t n1 = vld2q_f32(r1 + nx);
-                        float32x4x2_t n2 = vld2q_f32(r2 + nx);
-                        float32x4_t s0 = vfmaq_f32(vb, p0.val[0], vw0);
-                        float32x4_t s1 = vmulq_f32(p1.val[0], vw3);
-                        float32x4_t s2 = vmulq_f32(p2.val[0], vw6);
-                        s0 = vfmaq_f32(s0, p0.val[1], vw1);
-                        s1 = vfmaq_f32(s1, p1.val[1], vw4);
-                        s2 = vfmaq_f32(s2, p2.val[1], vw7);
-                        s0 = vfmaq_f32(s0, vextq_f32(p0.val[0], n0.val[0], 1), vw2);
-                        s1 = vfmaq_f32(s1, vextq_f32(p1.val[0], n1.val[0], 1), vw5);
-                        s2 = vfmaq_f32(s2, vextq_f32(p2.val[0], n2.val[0], 1), vw8);
-                        float32x4_t acc = vaddq_f32(s0, vaddq_f32(s1, s2));
-                        vst1q_f32(dst + ox, apply_act4_neon(acc, act, vzero, vpw));
-                        p0 = n0; p1 = n1; p2 = n2;
+                    #define DW3S2_STEP(ACC, NX) do { \
+                        float32x4x2_t n0 = vld2q_f32(r0 + (NX)); \
+                        float32x4x2_t n1 = vld2q_f32(r1 + (NX)); \
+                        float32x4x2_t n2 = vld2q_f32(r2 + (NX)); \
+                        float32x4_t s0 = vfmaq_f32(vb, p0.val[0], vw0); \
+                        float32x4_t s1 = vmulq_f32(p1.val[0], vw3); \
+                        float32x4_t s2 = vmulq_f32(p2.val[0], vw6); \
+                        s0 = vfmaq_f32(s0, p0.val[1], vw1); \
+                        s1 = vfmaq_f32(s1, p1.val[1], vw4); \
+                        s2 = vfmaq_f32(s2, p2.val[1], vw7); \
+                        s0 = vfmaq_f32(s0, vextq_f32(p0.val[0], n0.val[0], 1), vw2); \
+                        s1 = vfmaq_f32(s1, vextq_f32(p1.val[0], n1.val[0], 1), vw5); \
+                        s2 = vfmaq_f32(s2, vextq_f32(p2.val[0], n2.val[0], 1), vw8); \
+                        (ACC) = vaddq_f32(s0, vaddq_f32(s1, s2)); \
+                        p0 = n0; p1 = n1; p2 = n2; \
+                    } while (0)
+                    if (act == ACT_SILU) {
+                        for (; ox + 8 <= ow && 2 * ox + 23 <= W; ox += 8) {
+                            float32x4_t acc0, acc1, o0, o1;
+                            DW3S2_STEP(acc0, ox * 2 + 7);
+                            DW3S2_STEP(acc1, ox * 2 + 15);
+                            fast_silu_x2_neon(acc0, acc1, &o0, &o1);
+                            vst1q_f32(dst + ox, o0);
+                            vst1q_f32(dst + ox + 4, o1);
+                        }
                     }
+                    for (; ox + 4 <= ow && 2 * ox + 15 <= W; ox += 4) {
+                        float32x4_t acc;
+                        DW3S2_STEP(acc, ox * 2 + 7);
+                        vst1q_f32(dst + ox, apply_act4_neon(acc, act, vzero, vpw));
+                    }
+                    #undef DW3S2_STEP
                 }
                 for (; ox < ow; ox++) {
                     int32_t ix = ox * 2;
@@ -1195,9 +1222,9 @@ static void dw3x3_s2p1_fused(const float * restrict inp, const float * restrict 
 
 #ifdef __ARM_NEON
 __attribute__((noinline))
-static void dw3x3_s2p0_neon_act(const float * restrict inp, const float * restrict w, const float * restrict bias, const float * restrict act_w, float * restrict out, int32_t C, int32_t H, int32_t W, const int32_t act, int32_t prelu_size) {
+static void dw3x3_s2p0_neon_act(const float * restrict inp, const float * restrict w, const float * restrict bias, const float * restrict act_w, float * restrict out, int32_t C, int32_t H, int32_t W, int32_t pb, int32_t pr, const int32_t act, int32_t prelu_size) {
     float32x4_t vzero = vdupq_n_f32(0.0f);
-    int32_t oh = (H - 3) / 2 + 1, ow = (W - 3) / 2 + 1;
+    int32_t oh = (H + pb - 3) / 2 + 1, ow = (W + pr - 3) / 2 + 1;
     int32_t HW = H * W, OHW = oh * ow;
     for (int32_t c = 0; c < C; c++) {
         const float *ic = inp + (size_t)c * HW;
@@ -1211,33 +1238,52 @@ static void dw3x3_s2p0_neon_act(const float * restrict inp, const float * restri
         float32x4_t vw6 = vdupq_n_f32(w6), vw7 = vdupq_n_f32(w7), vw8 = vdupq_n_f32(w8);
         float32x4_t vb = vdupq_n_f32(b), vpw = vdupq_n_f32(pw);
         for (int32_t oy = 0; oy < oh; oy++) {
-            const float *r0 = ic + (size_t)(oy * 2) * W;
-            const float *r1 = r0 + W, *r2 = r1 + W;
+            int32_t iy = oy * 2;
+            const float *r0 = ic + (size_t)iy * W;
             float *dst = oc + (size_t)oy * ow;
-            int32_t ox = 0;
-            if (ox + 4 <= ow && 2 * ox + 16 <= W) {
-                float32x4x2_t p0 = vld2q_f32(r0), p1 = vld2q_f32(r1), p2 = vld2q_f32(r2);
-                for (; ox + 4 <= ow && 2 * ox + 16 <= W; ox += 4) {
-                    int32_t nx = ox * 2 + 8;
-                    float32x4x2_t n0 = vld2q_f32(r0 + nx), n1 = vld2q_f32(r1 + nx), n2 = vld2q_f32(r2 + nx);
-                    float32x4_t s0 = vfmaq_f32(vb, p0.val[0], vw0);
-                    float32x4_t s1 = vmulq_f32(p1.val[0], vw3);
-                    float32x4_t s2 = vmulq_f32(p2.val[0], vw6);
-                    s0 = vfmaq_f32(s0, p0.val[1], vw1);
-                    s1 = vfmaq_f32(s1, p1.val[1], vw4);
-                    s2 = vfmaq_f32(s2, p2.val[1], vw7);
-                    s0 = vfmaq_f32(s0, vextq_f32(p0.val[0], n0.val[0], 1), vw2);
-                    s1 = vfmaq_f32(s1, vextq_f32(p1.val[0], n1.val[0], 1), vw5);
-                    s2 = vfmaq_f32(s2, vextq_f32(p2.val[0], n2.val[0], 1), vw8);
-                    float32x4_t acc = vaddq_f32(s0, vaddq_f32(s1, s2));
-                    vst1q_f32(dst + ox, apply_act4_neon(acc, act, vzero, vpw));
-                    p0 = n0; p1 = n1; p2 = n2;
+            if (iy + 2 < H) {
+                const float *r1 = r0 + W, *r2 = r1 + W;
+                int32_t ox = 0;
+                if (ox + 4 <= ow && 2 * ox + 16 <= W) {
+                    float32x4x2_t p0 = vld2q_f32(r0), p1 = vld2q_f32(r1), p2 = vld2q_f32(r2);
+                    for (; ox + 4 <= ow && 2 * ox + 16 <= W; ox += 4) {
+                        int32_t nx = ox * 2 + 8;
+                        float32x4x2_t n0 = vld2q_f32(r0 + nx), n1 = vld2q_f32(r1 + nx), n2 = vld2q_f32(r2 + nx);
+                        float32x4_t s0 = vfmaq_f32(vb, p0.val[0], vw0);
+                        float32x4_t s1 = vmulq_f32(p1.val[0], vw3);
+                        float32x4_t s2 = vmulq_f32(p2.val[0], vw6);
+                        s0 = vfmaq_f32(s0, p0.val[1], vw1);
+                        s1 = vfmaq_f32(s1, p1.val[1], vw4);
+                        s2 = vfmaq_f32(s2, p2.val[1], vw7);
+                        s0 = vfmaq_f32(s0, vextq_f32(p0.val[0], n0.val[0], 1), vw2);
+                        s1 = vfmaq_f32(s1, vextq_f32(p1.val[0], n1.val[0], 1), vw5);
+                        s2 = vfmaq_f32(s2, vextq_f32(p2.val[0], n2.val[0], 1), vw8);
+                        float32x4_t acc = vaddq_f32(s0, vaddq_f32(s1, s2));
+                        vst1q_f32(dst + ox, apply_act4_neon(acc, act, vzero, vpw));
+                        p0 = n0; p1 = n1; p2 = n2;
+                    }
                 }
-            }
-            for (; ox < ow; ox++) {
-                int32_t ix = ox * 2;
-                float s = b + r0[ix]*w0 + r0[ix+1]*w1 + r0[ix+2]*w2 + r1[ix]*w3 + r1[ix+1]*w4 + r1[ix+2]*w5 + r2[ix]*w6 + r2[ix+1]*w7 + r2[ix+2]*w8;
-                dst[ox] = apply_act_scalar(s, act, pw);
+                for (; ox < ow; ox++) {
+                    int32_t ix = ox * 2;
+                    float s = b + r0[ix]*w0 + r1[ix]*w3 + r2[ix]*w6;
+                    if (ix + 1 < W) s += r0[ix+1]*w1 + r1[ix+1]*w4 + r2[ix+1]*w7;
+                    if (ix + 2 < W) s += r0[ix+2]*w2 + r1[ix+2]*w5 + r2[ix+2]*w8;
+                    dst[ox] = apply_act_scalar(s, act, pw);
+                }
+            } else {
+                const float *r1 = (iy + 1 < H) ? r0 + W : NULL;
+                for (int32_t ox = 0; ox < ow; ox++) {
+                    int32_t ix = ox * 2;
+                    float s = b + r0[ix]*w0;
+                    if (ix + 1 < W) s += r0[ix+1]*w1;
+                    if (ix + 2 < W) s += r0[ix+2]*w2;
+                    if (r1) {
+                        s += r1[ix]*w3;
+                        if (ix + 1 < W) s += r1[ix+1]*w4;
+                        if (ix + 2 < W) s += r1[ix+2]*w5;
+                    }
+                    dst[ox] = apply_act_scalar(s, act, pw);
+                }
             }
         }
     }
@@ -1512,8 +1558,8 @@ static void wino_out_avx2(
 #endif
 
 #ifdef __ARM_NEON
-__attribute__((always_inline))
-static inline void wino_out_neon_act(
+__attribute__((noinline))
+static void wino_out_neon_act(
     const float * restrict M,
     float * restrict out,
     const float * restrict bias,
@@ -1524,7 +1570,7 @@ static inline void wino_out_neon_act(
     int32_t tw,
     int32_t ty0,
     int32_t cur_th,
-    const int32_t act,
+    int32_t act,
     int32_t prelu_size
 ) {
     int32_t pt = cur_th * tw, HW = H * W;
@@ -1633,6 +1679,7 @@ static void conv3x3_wino2x2_s1(
     size_t max_v_step = (size_t)cin * max_pt + 16;
     float *V = scratch;
     float *M = scratch + (size_t)16 * max_v_step;
+    size_t u_step = (size_t)cout * cin;
 
     for (int32_t ty0 = 0; ty0 < th; ty0 += strip_th) {
         int32_t cur_th = th - ty0;
@@ -1744,7 +1791,6 @@ static void conv3x3_wino2x2_s1(
         }
 
         // 2. 16 матричных умножений в области Winograd
-        size_t u_step = (size_t)cout * cin;
         for (int32_t k = 0; k < 16; k++) {
             do_sgemm(sgemm_mode, sgemm_ptr, cout, pt, cin, U + (size_t)k * u_step, cin, V + (size_t)k * v_step, pt, M + (size_t)k * m_step, pt);
         }
@@ -1753,10 +1799,7 @@ static void conv3x3_wino2x2_s1(
 #ifdef __ARM_NEON
         (void)cpu_flags;
         (void)OHW;
-        if (act == ACT_SILU) wino_out_neon_act(M, out, bias, act_w, cout, OH, OW, tw, ty0, cur_th, ACT_SILU, prelu_size);
-        else if (act == ACT_RELU) wino_out_neon_act(M, out, bias, act_w, cout, OH, OW, tw, ty0, cur_th, ACT_RELU, prelu_size);
-        else if (act == ACT_NONE) wino_out_neon_act(M, out, bias, act_w, cout, OH, OW, tw, ty0, cur_th, ACT_NONE, prelu_size);
-        else wino_out_neon_act(M, out, bias, act_w, cout, OH, OW, tw, ty0, cur_th, act, prelu_size);
+        wino_out_neon_act(M, out, bias, act_w, cout, OH, OW, tw, ty0, cur_th, act, prelu_size);
 #elif defined(__x86_64__)
         if (cpu_flags & 1) {
             (void)OHW;
@@ -2206,6 +2249,48 @@ static void op_focus(const float * restrict inp, float * restrict out, int32_t C
 
 __attribute__((noinline))
 static void op_maxpool(const float * restrict inp, float * restrict out, float * restrict scratch, int32_t C, int32_t H, int32_t W, int32_t k, int32_t s, int32_t pt, int32_t pl, int32_t pb, int32_t pr) {
+    if (pt == 0 && pl == 0 && pb <= 1 && pr <= 1 && k == 2 && s == 1) {
+        int32_t oh = H + pb - 1, ow = W + pr - 1, HW = H * W, OHW = oh * ow;
+        for (int32_t c = 0; c < C; c++) {
+            const float *ic = inp + (size_t)c * HW;
+            float *oc = out + (size_t)c * OHW;
+            for (int32_t oy = 0; oy < oh; oy++) {
+                const float *r0 = ic + (size_t)oy * W;
+                const float *r1 = (oy + 1 < H) ? (r0 + W) : r0;
+                float *dst = oc + (size_t)oy * ow;
+                int32_t ox = 0;
+#ifdef __ARM_NEON
+                for (; ox + 8 <= ow && ox + 8 < W; ox += 8) {
+                    float32x4_t m0 = vmaxq_f32(vmaxq_f32(vld1q_f32(r0 + ox),     vld1q_f32(r0 + ox + 1)),
+                                               vmaxq_f32(vld1q_f32(r1 + ox),     vld1q_f32(r1 + ox + 1)));
+                    float32x4_t m1 = vmaxq_f32(vmaxq_f32(vld1q_f32(r0 + ox + 4), vld1q_f32(r0 + ox + 5)),
+                                               vmaxq_f32(vld1q_f32(r1 + ox + 4), vld1q_f32(r1 + ox + 5)));
+                    vst1q_f32(dst + ox, m0);
+                    vst1q_f32(dst + ox + 4, m1);
+                }
+                for (; ox + 4 <= ow && ox + 4 < W; ox += 4) {
+                    float32x4_t m0 = vmaxq_f32(vmaxq_f32(vld1q_f32(r0 + ox), vld1q_f32(r0 + ox + 1)),
+                                               vmaxq_f32(vld1q_f32(r1 + ox), vld1q_f32(r1 + ox + 1)));
+                    vst1q_f32(dst + ox, m0);
+                }
+#elif defined(__x86_64__)
+                for (; ox + 4 <= ow && ox + 4 < W; ox += 4) {
+                    __m128 m0 = _mm_max_ps(_mm_max_ps(_mm_loadu_ps(r0 + ox), _mm_loadu_ps(r0 + ox + 1)),
+                                           _mm_max_ps(_mm_loadu_ps(r1 + ox), _mm_loadu_ps(r1 + ox + 1)));
+                    _mm_storeu_ps(dst + ox, m0);
+                }
+#endif
+                for (; ox < ow; ox++) {
+                    float m = r0[ox];
+                    if (ox + 1 < W && r0[ox + 1] > m) m = r0[ox + 1];
+                    if (r1[ox] > m) m = r1[ox];
+                    if (ox + 1 < W && r1[ox + 1] > m) m = r1[ox + 1];
+                    dst[ox] = m;
+                }
+            }
+        }
+        return;
+    }
     if (pt == 0 && pl == 0 && pb == 0 && pr == 0 && k == 2 && s == 2) {
         int32_t oh = H / 2, ow = W / 2, HW = H * W, OHW = oh * ow;
         for (int32_t c = 0; c < C; c++) {
@@ -2393,6 +2478,25 @@ static void op_add(const float *a, const float *b, float *dst, const float *act_
 #elif defined(__ARM_NEON)
     (void)cpu_flags;
     float32x4_t vzero = vdupq_n_f32(0.0f);
+    if (act == ACT_NONE || act == ACT_RELU) {
+        size_t total = (size_t)C * HW, i = 0;
+        if (act == ACT_NONE) {
+            for (; i + 8 <= total; i += 8) {
+                vst1q_f32(dst + i,     vaddq_f32(vld1q_f32(a + i),     vld1q_f32(b + i)));
+                vst1q_f32(dst + i + 4, vaddq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)));
+            }
+            for (; i + 4 <= total; i += 4) vst1q_f32(dst + i, vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
+            for (; i < total; i++) dst[i] = a[i] + b[i];
+        } else {
+            for (; i + 8 <= total; i += 8) {
+                vst1q_f32(dst + i,     vmaxq_f32(vaddq_f32(vld1q_f32(a + i),     vld1q_f32(b + i)),     vzero));
+                vst1q_f32(dst + i + 4, vmaxq_f32(vaddq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)), vzero));
+            }
+            for (; i + 4 <= total; i += 4) vst1q_f32(dst + i, vmaxq_f32(vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)), vzero));
+            for (; i < total; i++) { float v = a[i] + b[i]; dst[i] = v > 0.0f ? v : 0.0f; }
+        }
+        return;
+    }
 #else
     (void)cpu_flags;
 #endif
@@ -3311,6 +3415,26 @@ static inline int64_t i8_scratch_floats(int64_t K) {
     return (int64_t)(2 * I8_NTILE) + ((int64_t)I8_NTILE * K8 + 3) / 4 + 16;
 }
 
+static inline int32_t conv3x3_strip_oh(int64_t K, int32_t cout, int32_t oh, int32_t ow, int32_t use_i8) {
+    int64_t need = K * oh * ow;
+    if (need <= 65536) return 0;
+    if (use_i8) {
+        // Держим полосу im2col <= 256 КБ (половина L2 Cortex-A53) для 3x3 int8 свёрток.
+        int32_t strip_oh = (int32_t)(65536 / (K * ow));
+        if (strip_oh < 1) strip_oh = 1;
+        if (strip_oh >= oh) return 0;
+        int64_t min_n = (I8_NTILE >= 64) ? 64 : 48;
+        return ((int64_t)strip_oh * ow >= min_n) ? strip_oh : 0;
+    }
+    if (K * cout <= 16384) {
+        int32_t strip_oh = (int32_t)(65536 / (K * ow));
+        if (strip_oh < 1) strip_oh = 1;
+        if (strip_oh >= oh) return 0;
+        return ((int64_t)strip_oh * ow >= 384) ? strip_oh : 0;
+    }
+    return 0;
+}
+
 static void gemm_i8_fused(
     const float * restrict inp, int32_t inp_ld,
     const MegaOp *op, const float * restrict bias,
@@ -3405,14 +3529,13 @@ int64_t megann_run_graph(
                 /* depthwise — без scratch */
             } else if (op->groups == 1 && (op->kh > 1 || op->kw > 1 || op->stride > 1 || op->pt || op->pl || op->pb || op->pr)) {
                 int64_t K = (int64_t)in0.c * op->kh * op->kw;
+                int32_t use_i8 = can_use_i8(op, (int64_t)oh * ow, cpu_flags);
                 int64_t need = K * oh * ow;
-                if (op->kh == 3 && op->kw == 3 && op->pt == 1 && op->pl == 1 && op->pb == 1 && op->pr == 1 && K * op->cout <= 16384 && need > 65536) {
-                    int32_t strip_oh = (int32_t)(65536 / (K * ow));
-                    if (strip_oh < 1) strip_oh = 1;
-                    if (strip_oh > oh) strip_oh = oh;
-                    if ((int64_t)strip_oh * ow >= 384) need = K * strip_oh * ow;
+                if (op->kh == 3 && op->kw == 3 && op->pt == 1 && op->pl == 1 && op->pb == 1 && op->pr == 1) {
+                    int32_t strip_oh = conv3x3_strip_oh(K, op->cout, oh, ow, use_i8);
+                    if (strip_oh > 0) need = K * strip_oh * ow;
                 }
-                if (can_use_i8(op, (int64_t)oh * ow, cpu_flags)) need += i8_scratch_floats(K);
+                if (use_i8) need += i8_scratch_floats(K);
                 if (need > scratch_floats) scratch_floats = need;
             } else if (op->groups == 1 && can_use_i8(op, (int64_t)oh * ow, cpu_flags)) {
                 int64_t need = i8_scratch_floats(in0.c);
@@ -3481,7 +3604,15 @@ int64_t megann_run_graph(
             int64_t need = (int64_t)in0.c * 2;
             if (need > scratch_floats) scratch_floats = need;
         } else if (op->op == OP_SHUFFLE2) {
-            if (in0.c <= 0 || (in0.c & 1)) return -3;
+            if (op->n_in == 2) {
+                TensorShape in1 = tshape[op->in_tid[1]];
+                if (in1.h != in0.h || in1.w != in0.w || in0.c + in1.c <= 0 || ((in0.c + in1.c) & 1)) return -3;
+                out.c = in0.c + in1.c;
+                out.h = in0.h;
+                out.w = in0.w;
+            } else if (op->n_in != 1 || in0.c <= 0 || (in0.c & 1)) {
+                return -3;
+            }
         } else if (op->op != OP_ACT) {
             return -3;
         }
@@ -3538,8 +3669,8 @@ int64_t megann_run_graph(
 #ifdef __ARM_NEON
                 } else if (op->kh == 5 && op->kw == 5 && op->stride == 1 && op->pt == 2 && op->pl == 2 && op->pb == 2 && op->pr == 2) {
                     dw5x5_s1p2_neon_fused(inp, op->w, bias, op->act_w, out, in0.c, in0.h, in0.w, op->act, op->prelu_size);
-                } else if (op->kh == 3 && op->kw == 3 && op->stride == 2 && !op->pt && !op->pl && !op->pb && !op->pr) {
-                    dw3x3_s2p0_neon_act(inp, op->w, bias, op->act_w, out, in0.c, in0.h, in0.w, op->act, op->prelu_size);
+                } else if (op->kh == 3 && op->kw == 3 && op->stride == 2 && !op->pt && !op->pl && op->pb <= 1 && op->pr <= 1) {
+                    dw3x3_s2p0_neon_act(inp, op->w, bias, op->act_w, out, in0.c, in0.h, in0.w, op->pb, op->pr, op->act, op->prelu_size);
 #endif
                 } else {
                     dw_gen_fused(inp, op->w, bias, op->act_w, out, in0.c, in0.h, in0.w, op->kh, op->kw, op->stride, op->pt, op->pl, ts.h, ts.w, op->act, op->prelu_size);
@@ -3566,9 +3697,8 @@ int64_t megann_run_graph(
                     }
                 } else if (op->kh == 3 && op->kw == 3 && op->pt == 1 && op->pl == 1 && op->pb == 1 && op->pr == 1) {
                     int64_t K = (int64_t)in0.c * 9, OHW = (int64_t)ts.h * ts.w;
-                    int32_t strip_oh = (K * op->cout <= 16384 && K * OHW > 65536) ? (int32_t)(65536 / (K * ts.w)) : 0;
-                    if (strip_oh > ts.h) strip_oh = ts.h;
-                    if (strip_oh >= 1 && (int64_t)strip_oh * ts.w >= 384) {
+                    int32_t strip_oh = conv3x3_strip_oh(K, op->cout, ts.h, ts.w, use_i8);
+                    if (strip_oh > 0) {
                         for (int32_t oy0 = 0; oy0 < ts.h; oy0 += strip_oh) {
                             int32_t cur_oh = ts.h - oy0;
                             if (cur_oh > strip_oh) cur_oh = strip_oh;
@@ -3635,7 +3765,11 @@ int64_t megann_run_graph(
                 off += cnt;
             }
         } else if (op->op == OP_FLATTEN) {
-            if (inp != out) memcpy(out, inp, (size_t)in0.c * in0.h * in0.w * sizeof(float));
+            if (op->out_slot == op->in_slot[0]) {
+                tptr[ot] = inp;
+            } else if (inp != out) {
+                memcpy(out, inp, (size_t)in0.c * in0.h * in0.w * sizeof(float));
+            }
         } else if (op->op == OP_FC) {
             int64_t K = (int64_t)in0.c * in0.h * in0.w;
             if (sgemm_mode && sgemm_ptr) {
@@ -3648,18 +3782,41 @@ int64_t megann_run_graph(
             }
         } else if (op->op == OP_SLICE) {
             size_t plane = (size_t)in0.h * in0.w;
-            memcpy(out, inp + (size_t)op->kh * plane, (size_t)(op->kw - op->kh) * plane * sizeof(float));
+            if (op->out_slot == op->in_slot[0]) {
+                tptr[ot] = inp + (size_t)op->kh * plane;
+            } else {
+                memcpy(out, inp + (size_t)op->kh * plane, (size_t)(op->kw - op->kh) * plane * sizeof(float));
+            }
         } else if (op->op == OP_AVGPOOL) {
             op_avgpool(inp, out, in0.c, in0.h, in0.w, op->kh, op->stride, op->pt, op->pl, op->pb, op->pr);
         } else if (op->op == OP_CHA) {
             op_cha(inp, op->w, op->has_bias ? op->b : NULL, out, scratch, in0.c, in0.h * in0.w, cpu_flags);
         } else if (op->op == OP_SHUFFLE2) {
-            int32_t half = in0.c >> 1;
             size_t plane = (size_t)in0.h * in0.w;
             size_t pbytes = plane * sizeof(float);
-            for (int32_t c = 0; c < half; c++) {
-                memcpy(out + (size_t)(c * 2) * plane, inp + (size_t)c * plane, pbytes);
-                memcpy(out + (size_t)(c * 2 + 1) * plane, inp + (size_t)(half + c) * plane, pbytes);
+            if (op->n_in == 2) {
+                const float *inp1 = tptr[op->in_tid[1]];
+                int32_t ca = in0.c, half = ts.c >> 1;
+                if (ca == half) {
+                    for (int32_t c = 0; c < half; c++) {
+                        memcpy(out + (size_t)(c * 2) * plane, inp + (size_t)c * plane, pbytes);
+                        memcpy(out + (size_t)(c * 2 + 1) * plane, inp1 + (size_t)c * plane, pbytes);
+                    }
+                } else {
+                    for (int32_t c = 0; c < half; c++) {
+                        const float *s0 = (c < ca) ? (inp + (size_t)c * plane) : (inp1 + (size_t)(c - ca) * plane);
+                        int32_t hi = half + c;
+                        const float *s1 = (hi < ca) ? (inp + (size_t)hi * plane) : (inp1 + (size_t)(hi - ca) * plane);
+                        memcpy(out + (size_t)(c * 2) * plane, s0, pbytes);
+                        memcpy(out + (size_t)(c * 2 + 1) * plane, s1, pbytes);
+                    }
+                }
+            } else {
+                int32_t half = in0.c >> 1;
+                for (int32_t c = 0; c < half; c++) {
+                    memcpy(out + (size_t)(c * 2) * plane, inp + (size_t)c * plane, pbytes);
+                    memcpy(out + (size_t)(c * 2 + 1) * plane, inp + (size_t)(half + c) * plane, pbytes);
+                }
             }
         } else if (op->op == OP_ACT) {
             apply_bias_act_range(inp, out, NULL, op->act_w, in0.c, in0.h * in0.w, op->act, op->prelu_size, cpu_flags);

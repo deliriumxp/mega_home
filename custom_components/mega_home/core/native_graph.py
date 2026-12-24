@@ -42,6 +42,18 @@ def _fuse_ops(orig_ops: list[dict[str, Any]], outputs: set[int]) -> list[dict[st
         cur = dict(orig_ops[i])
         if (
             i + 1 < len(orig_ops)
+            and cur["op"] == "concat"
+            and len(cur.get("in") or ()) == 2
+            and cur["out"] not in outputs
+            and use_cnt[cur["out"]] == 1
+            and orig_ops[i + 1]["op"] == "shuffle2"
+            and orig_ops[i + 1]["in"][0] == cur["out"]
+        ):
+            cur["op"] = "shuffle2"
+            cur["out"] = orig_ops[i + 1]["out"]
+            i += 2
+        elif (
+            i + 1 < len(orig_ops)
             and cur["op"] in ("conv", "add")
             and orig_ops[i + 1]["op"] in _STANDALONE_ACTS
             and orig_ops[i + 1]["in"][0] == cur["out"]
@@ -217,6 +229,7 @@ def build_plan(np: Any, graph: dict[str, Any], *, arm_sdot: bool = False) -> dic
         last_use[oid] = len(fused)
 
     tid_to_slot: dict[int, int] = {0: -1}
+    slot_last_use: dict[int, int] = {}
     is_1d: dict[int, bool] = {0: False}
     free_slots: list[int] = []
     next_slot = 0
@@ -232,17 +245,28 @@ def build_plan(np: Any, graph: dict[str, Any], *, arm_sdot: bool = False) -> dic
         else:
             is_1d[out_tid] = is_1d[in_tids[0]]
 
+        out_lu = last_use.get(out_tid, sidx)
         reused = -1
-        if op_name in ("add", *_STANDALONE_ACTS, "flatten", "cha"):
+        # Zero-copy alias для slice и flatten: разделяем слот входа без memcpy, продлевая время жизни слота.
+        if op_name in ("slice", "flatten") and in_tids[0] != 0 and out_tid not in outputs:
+            reused = tid_to_slot[in_tids[0]]
+        elif op_name in ("add", *_STANDALONE_ACTS, "cha"):
             for cand in in_tids:
-                if cand != 0 and cand not in outputs and last_use.get(cand, -1) == sidx:
-                    reused = tid_to_slot[cand]
-                    break
+                if cand != 0 and cand not in outputs:
+                    cslot = tid_to_slot[cand]
+                    if slot_last_use.get(cslot, -1) == sidx:
+                        reused = cslot
+                        break
         out_slot = reused if reused >= 0 else (heapq.heappop(free_slots) if free_slots else (next_slot := next_slot + 1) - 1)
         tid_to_slot[out_tid] = out_slot
+        slot_last_use[out_slot] = max(slot_last_use.get(out_slot, -1), out_lu)
+        freed_slots: set[int] = set()
         for cand in set(in_tids):
-            if cand != 0 and cand not in outputs and last_use.get(cand, -1) == sidx and tid_to_slot[cand] != out_slot:
-                heapq.heappush(free_slots, tid_to_slot[cand])
+            if cand != 0:
+                cslot = tid_to_slot[cand]
+                if cslot != out_slot and cslot not in freed_slots and slot_last_use.get(cslot, -1) == sidx:
+                    heapq.heappush(free_slots, cslot)
+                    freed_slots.add(cslot)
 
         cop = c_ops[sidx]
         cop.n_in = len(in_tids)

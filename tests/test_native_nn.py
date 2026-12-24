@@ -442,11 +442,62 @@ def test_depthwise_5x5_и_3x3_без_паддинга_совпадают_с_nump
     x5 = rng.standard_normal((24, 32, 24)).astype(np.float32)
     assert np.allclose(native_nn.run_graph(np, p5, x5)[0], nn.run_graph(np, g5, x5)[0], atol=1e-4, rtol=1e-4)
 
-    # DW 3x3 s2 p0 (слой OCR номеров)
+    # DW 3x3 s2 p0 и p=(0,0,1,1) + MaxPool 2x2 s1 p=(0,0,1,1) (слои OCR номеров)
     w3 = rng.normal(0.0, 0.2, size=(32, 1, 9)).astype(np.float32)
     b3 = rng.normal(0.0, 0.1, size=(32, 1, 1)).astype(np.float32)
-    g3 = {"ops": [{"op": "conv", "in": [0], "out": 1, "s": 2, "p": [0, 0, 0, 0], "g": 32, "dw": w3, "dk": (3, 3), "bias": b3, "drop": ()}], "outputs": [1]}
-    p3 = native_nn.compile_graph(np, g3)
-    assert p3 is not None
-    x3 = rng.standard_normal((32, 31, 63)).astype(np.float32)
-    assert np.allclose(native_nn.run_graph(np, p3, x3)[0], nn.run_graph(np, g3, x3)[0], atol=1e-4, rtol=1e-4)
+    for pad, shp in (([0, 0, 0, 0], (32, 31, 63)), ([0, 0, 1, 1], (32, 62, 126))):
+        g3 = {
+            "ops": [
+                {"op": "conv", "in": [0], "out": 1, "s": 2, "p": pad, "g": 32, "dw": w3, "dk": (3, 3), "bias": b3, "drop": ()},
+                {"op": "maxpool", "in": [1], "out": 2, "k": 2, "s": 1, "p": [0, 0, 1, 1]},
+            ],
+            "outputs": [2],
+        }
+        p3 = native_nn.compile_graph(np, g3)
+        assert p3 is not None
+        x3 = rng.standard_normal(shp).astype(np.float32)
+        assert np.allclose(native_nn.run_graph(np, p3, x3)[0], nn.run_graph(np, g3, x3)[0], atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("act", ["none", "relu", "silu"])
+def test_слияние_concat_shuffle2_и_zerocopy_slice_совпадают_с_numpy(act: str) -> None:
+    rng = np.random.default_rng(101)
+    # Паттерн ShuffleNet/pose_fast: zero-copy slice + concat+shuffle2 + zero-copy flatten + add.
+    w0 = rng.normal(0.0, 0.2, size=(64, 3)).astype(np.float32)
+    w1 = rng.normal(0.0, 0.15, size=(64, 64)).astype(np.float32)
+    b1 = rng.normal(0.0, 0.1, size=(64, 1, 1)).astype(np.float32)
+    w_br = rng.normal(0.0, 0.2, size=(32, 32)).astype(np.float32)
+    ops: list[dict[str, Any]] = [
+        {"op": "conv", "in": [0], "out": 1, "s": 1, "p": [0, 0, 0, 0], "w1": w0},
+        {"op": "relu", "in": [1], "out": 2},
+        {"op": "conv", "in": [2], "out": 3, "s": 1, "p": [0, 0, 0, 0], "w1": w1, "bias": b1},
+        {"op": "add", "in": [2, 3], "out": 4},
+    ]
+    cur = 4
+    if act != "none":
+        ops.append({"op": act, "in": [4], "out": 5})
+        cur = 5
+    ops.extend([
+        {"op": "slice", "in": [cur], "out": 6, "c0": 0, "c1": 32},
+        {"op": "slice", "in": [cur], "out": 7, "c0": 32, "c1": 64},
+        {"op": "conv", "in": [7], "out": 8, "s": 1, "p": [0, 0, 0, 0], "w1": w_br},
+        {"op": "concat", "in": [6, 8], "out": 9},
+        {"op": "shuffle2", "in": [9], "out": 10},
+        {"op": "flatten", "in": [10], "out": 11},
+        {"op": "fc", "in": [11], "out": 12, "wt": rng.normal(0.0, 0.05, size=(64 * 13 * 17, 8)).astype(np.float32)},
+    ])
+    graph = {"ops": ops, "outputs": [12]}
+    plan = native_nn.compile_graph(np, graph)
+    assert plan is not None
+    # Оба slice и flatten должны разделять слот со входом (zero-copy), concat+shuffle2 сливаются в 1 оп.
+    assert plan["c_ops"][3].out_slot == plan["c_ops"][3].in_slot[0]
+    assert plan["c_ops"][4].out_slot == plan["c_ops"][4].in_slot[0]
+    assert plan["c_ops"][6].op == 14 and plan["c_ops"][6].n_in == 2
+    assert plan["c_ops"][7].out_slot == plan["c_ops"][7].in_slot[0]
+
+    x = rng.standard_normal((3, 13, 17)).astype(np.float32)
+    ref = nn.run_graph(np, graph, x)[0]
+    got_fp = native_nn.run_graph(np, plan, x, cpu_flags=0)[0]
+    got_i8 = native_nn.run_graph(np, plan, x)[0]
+    assert np.allclose(got_fp, ref, atol=2e-4, rtol=1e-4)
+    assert _cos_sim(got_i8, ref) > 0.995
