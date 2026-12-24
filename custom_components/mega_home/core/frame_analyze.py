@@ -53,6 +53,10 @@ class AnalyzeTracker:
         self.last_at = now
         self.last_vt = video_ts
 
+    def touch(self, now: float, video_ts: float | None) -> None:
+        self.last_at = now
+        self.last_vt = video_ts
+
 
 def _scale_face_tune(tune: Any, img_w: int) -> Any:
     cfg = tune if tune is not None else face.FaceTune()
@@ -120,6 +124,7 @@ def analyze_jpeg(
     pose_tracker: pose.PoseBoxTracker | None = None,
     tracker: AnalyzeTracker | None = None,
     video_ts: float | None = None,
+    reset_tracker: bool = False,
 ) -> tuple[dict[str, Any], float]:
     """Прогнать запрошенные детекторы по одному JPEG-кадру (в исполнителе)."""
     t0 = time.thread_time()
@@ -133,9 +138,14 @@ def analyze_jpeg(
     tracked_poses: list[dict[str, Any]] | None = None
     now_m = time.monotonic()
 
+    # Пауза (`video_ts is None`) — одиночный кадр: трекер сбрасываем, чтобы не тянуть прошлый поток.
+    use_tracker = tracker if (tracker is not None and video_ts is not None) else None
     if tracker is not None:
-        tracker.check_continuity(now_m, video_ts)
-    active_pose_tracker = tracker.pose if tracker is not None else pose_tracker
+        if reset_tracker or video_ts is None:
+            tracker.reset()
+        else:
+            tracker.check_continuity(now_m, video_ts)
+    active_pose_tracker = use_tracker.pose if use_tracker is not None else (pose_tracker if video_ts is not None else None)
 
     if want_pose and active_pose_tracker is not None:
         predicted = active_pose_tracker.predict(now_m, video_ts=video_ts)
@@ -150,8 +160,8 @@ def analyze_jpeg(
                 active_pose_tracker.update(cand, now_m, full=False, video_ts=video_ts)
                 tracked_poses = cand
                 pboxes_norm = [item["box"] for item in cand]
-                if tracker is not None:
-                    tracker.note_people_norm(pboxes_norm, now_m, video_ts)
+                if use_tracker is not None:
+                    use_tracker.touch(now_m, video_ts)
                 if want_person:
                     out["personBoxes"] = pboxes_norm
 
@@ -160,7 +170,7 @@ def analyze_jpeg(
         pmodel = person.load(np, variant=variant)
         found_people: list[tuple[float, float, float, float]] = []
         thr = min(person_threshold, pose_threshold) if want_pose else person_threshold
-        prev_px = tracker.prev_people_px(img_w, img_h) if tracker is not None else ()
+        prev_px = use_tracker.prev_people_px(img_w, img_h) if use_tracker is not None else ()
         keep_thr = max(0.18, min(thr - 0.05, thr * 0.56)) if prev_px else None
         person.detect_objects(
             np,
@@ -182,8 +192,8 @@ def analyze_jpeg(
             for x0, y0, x1, y1 in found_people
             if x1 > x0 and y1 > y0
         ]
-        if tracker is not None:
-            tracker.note_people_norm(pboxes_norm, now_m, video_ts)
+        if use_tracker is not None:
+            use_tracker.note_people_norm(pboxes_norm, now_m, video_ts)
         if want_person:
             out["personBoxes"] = pboxes_norm
 

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import time
 from typing import TYPE_CHECKING, Any
@@ -140,6 +141,7 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
         return out
 
     analyze_trackers: dict[str, frame_analyze.AnalyzeTracker] = {}
+    analyze_locks: dict[str, asyncio.Lock] = {}
 
     async def analyze_kinds(_request: web.Request) -> web.Response:
         avail = frame_analyze.available_kinds()
@@ -203,23 +205,27 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
                     video_ts = v_num
             except ValueError:
                 video_ts = None
-        tracker: frame_analyze.AnalyzeTracker | None = None
+        tkey: str | None = None
+        reset_tracker = request.query.get("reset") in ("1", "true")
         if "person" in kinds or "pose" in kinds:
-            sid = request.query.get("sid", "")[:32]
+            sid = request.query.get("sid", "")[:48]
             tkey = f"{cam or '_'}|{pose_variant}|{sid}"
-            tracker = analyze_trackers.get(tkey)
-            if tracker is None:
-                if len(analyze_trackers) >= 24:
-                    analyze_trackers.pop(next(iter(analyze_trackers)))
-                tracker = frame_analyze.AnalyzeTracker()
-                analyze_trackers[tkey] = tracker
-            if request.query.get("reset") in ("1", "true"):
-                tracker.reset()
         np = await recorder.env.run(nn.import_numpy)
         sem = getattr(recorder, "analyze_sem", recorder.face_sem)
-        async with sem:
-            t0 = time.monotonic()
-            try:
+
+        async def _run_analyze() -> tuple[dict[str, Any], float, int]:
+            tracker: frame_analyze.AnalyzeTracker | None = None
+            if tkey is not None:
+                tracker = analyze_trackers.pop(tkey, None)
+                if tracker is None:
+                    while len(analyze_trackers) >= 24:
+                        evicted = next(iter(analyze_trackers))
+                        analyze_trackers.pop(evicted, None)
+                        analyze_locks.pop(evicted, None)
+                    tracker = frame_analyze.AnalyzeTracker()
+                analyze_trackers[tkey] = tracker
+            async with sem:
+                t0 = time.monotonic()
                 fn = functools.partial(
                     frame_analyze.analyze_jpeg, np, raw, kinds,
                     face_profiles=recorder.faces, known_plates=recorder.plates,
@@ -232,11 +238,23 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
                     pose_variant=pose_variant,
                     tracker=tracker,
                     video_ts=video_ts,
+                    reset_tracker=reset_tracker,
                 )
-                data, spent = await recorder.env.run(fn)
-            except (OSError, ValueError):
-                return web.json_response({"error": "некорректное изображение"}, status=400)
-            compute_ms = max(1, int(round((time.monotonic() - t0) * 1000)))
+                data_res, spent_res = await recorder.env.run(fn)
+                return data_res, spent_res, max(1, int(round((time.monotonic() - t0) * 1000)))
+
+        try:
+            if tkey is not None:
+                lock = analyze_locks.get(tkey)
+                if lock is None:
+                    lock = asyncio.Lock()
+                    analyze_locks[tkey] = lock
+                async with lock:
+                    data, spent, compute_ms = await _run_analyze()
+            else:
+                data, spent, compute_ms = await _run_analyze()
+        except (OSError, ValueError):
+            return web.json_response({"error": "некорректное изображение"}, status=400)
         host_load.spent(f"analyze:{cam or 'frame'}", spent)
         extra: dict[str, Any] = {"computeMs": compute_ms}
         if "pose" in kinds:

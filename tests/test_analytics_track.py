@@ -229,3 +229,17 @@ def test_video_pipeline_пишет_в_трек_время_захвата_кад�
     assert len(rows) == 1
     # Метка в треке сдвинута назад на возраст кадра (~450 мс), а не на момент после расчёта.
     assert before_wall * 1000 - rows[0]["t"] >= 300.0
+    t_active = rows[0]["t"]
+
+    # Уход человека пишет пустой маркер со строго большей меткой, не затирая последнюю активную строку.
+    pipe._person_tracker.clear()  # noqa: SLF001
+    pipe._person_captured_at = 0.0  # noqa: SLF001
+    pipe._record_analytics()  # noqa: SLF001
+    clear_rows = [r for r in pipe.analytics.take() if not r.get("m")]
+    assert len(clear_rows) == 1
+    assert clear_rows[0]["t"] > t_active
+    assert "pb" not in clear_rows[0]
+
+    # person_present не удерживается старым флагом _person_active после ухода рамки.
+    pipe._person_active = True  # noqa: SLF001
+    assert pipe.person_present() is False

@@ -542,3 +542,25 @@ def test_analyze_tracker_удерживает_сидящего_через_keep_t
     # Перемотка (скачок video_ts назад): трекер сбрасывается.
     frame_analyze.analyze_jpeg(np, raw, {"person"}, tracker=tr, video_ts=2.0)
     assert seen_keep[-1] == (None, ())
+
+    # Кадр паузы (video_ts=None) сбрасывает трекер и не оставляет хвоста для следующего кадра.
+    frame_analyze.analyze_jpeg(np, raw, {"person"}, tracker=tr, video_ts=2.5)
+    assert seen_keep[-1][0] is not None
+    frame_analyze.analyze_jpeg(np, raw, {"person"}, tracker=tr, video_ts=None)
+    assert seen_keep[-1] == (None, ())
+    assert tr.prev_people == []
+
+    # В ветке tracked_poses сжатые рамки поз не перезаписывают полные рамки prev_people.
+    tr.note_people_norm([[0.1, 0.1, 0.3, 0.8]], time.monotonic(), 5.0)
+    monkeypatch.setattr(pose, "available", lambda: True)
+    monkeypatch.setattr(pose, "load", lambda *_a, **_kw: {})
+    monkeypatch.setattr(tr.pose, "predict", lambda *_a, **_kw: [[0.1, 0.1, 0.3, 0.8]])
+    monkeypatch.setattr(tr.pose, "valid", lambda *_a, **_kw: True)
+    monkeypatch.setattr(tr.pose, "update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        pose,
+        "detect_poses",
+        lambda *_a, **_kw: [{"box": [0.15, 0.2, 0.12, 0.3], "score": 0.9, "kpts": [[0.2, 0.3, 0.9]] * 17}],
+    )
+    frame_analyze.analyze_jpeg(np, raw, {"person", "pose"}, tracker=tr, video_ts=5.25)
+    assert tr.prev_people == [(0.1, 0.1, 0.3, 0.8)]

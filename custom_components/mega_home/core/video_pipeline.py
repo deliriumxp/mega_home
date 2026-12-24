@@ -248,34 +248,52 @@ class CameraPipeline:
             ev.set()
 
     def person_present(self) -> bool:
-        return self._person_active or bool(self._person_tracker.current(time.monotonic()))
+        return bool(self._person_tracker.current(time.monotonic()))
 
-    def _capture_wall_s(self, now_m: float, now_wall: float) -> float:
-        caps = [c for c in (self._person_captured_at, self.poses.captured_at if self.poses.bg_enabled else 0.0) if c > 0.0]
-        if not caps:
-            return now_wall
-        lag = min(max(0.0, now_m - max(caps)), 2.0)
-        at_s = now_wall - lag
+    def _capture_wall_s(
+        self, now_m: float, now_wall: float, *, has_person: bool, has_pose: bool, has_any: bool,
+    ) -> float:
         last_ms = getattr(self.analytics, "_last_at_ms", 0)
-        return max(at_s, last_ms / 1000.0) if last_ms > 0 else at_s
+        min_s = (last_ms + 1) / 1000.0 if last_ms > 0 else 0.0
+        if not has_any:
+            return max(now_wall, min_s)
+        caps = [
+            c for c in (
+                self._person_captured_at if has_person else 0.0,
+                self.poses.captured_at if (has_pose and self.poses.bg_enabled) else 0.0,
+            ) if c > 0.0
+        ]
+        lag = min(max(0.0, now_m - max(caps)), 2.0) if caps else 0.0
+        return max(now_wall - lag, min_s)
 
     def _record_analytics(self) -> None:
         if not self.analytics.recorded_kinds:
             return
         now_m = time.monotonic()
         now_wall = time.time()
+        p_boxes = self._person_tracker.current(now_m) if self._people_enabled else None
+        f_boxes = self.faces.live_boxes() if self.faces.threshold is not None else None
+        f_list = (
+            [{"id": pid, "name": name, "box": self.faces.boxes.get(pid)} for pid, name in self.faces.names.items()]
+            if self.faces.threshold is not None else None
+        )
+        pl_boxes = self.plates.live_boxes() if self.plates.enabled else None
+        pl_list = self.plates.live_items() if self.plates.enabled else None
+        pose_items = self.poses.live_items() if self.poses.bg_enabled else None
+        objs = sorted(self._active_objects) if self._active_objects else None
+        has_any = bool(p_boxes or f_boxes or f_list or pl_boxes or pl_list or pose_items or objs)
+        at_s = self._capture_wall_s(
+            now_m, now_wall, has_person=bool(p_boxes), has_pose=bool(pose_items), has_any=has_any,
+        )
         self.analytics.note(
-            self._capture_wall_s(now_m, now_wall),
-            person_boxes=self._person_tracker.current(now_m) if self._people_enabled else None,
-            face_boxes=self.faces.live_boxes() if self.faces.threshold is not None else None,
-            faces=[
-                {"id": pid, "name": name, "box": self.faces.boxes.get(pid)}
-                for pid, name in self.faces.names.items()
-            ] if self.faces.threshold is not None else None,
-            plate_boxes=self.plates.live_boxes() if self.plates.enabled else None,
-            plates=self.plates.live_items() if self.plates.enabled else None,
-            poses=self.poses.live_items() if self.poses.bg_enabled else None,
-            objects=sorted(self._active_objects) if self._active_objects else None,
+            at_s,
+            person_boxes=p_boxes,
+            face_boxes=f_boxes,
+            faces=f_list,
+            plate_boxes=pl_boxes,
+            plates=pl_list,
+            poses=pose_items,
+            objects=objs,
         )
 
     def touch_live_watch(self, *, pose: bool = False, pose_model: str | None = None) -> None:

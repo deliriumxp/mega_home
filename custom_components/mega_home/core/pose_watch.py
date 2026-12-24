@@ -207,10 +207,6 @@ class PoseWatch:
                     self._captured_at = frame_mono if items else 0.0
                     if changed:
                         self._notify_live()
-                elif self.bg_enabled:
-                    person_on = getattr(self.pipe, "person_present", None)
-                    if person_on is not None and person_on():
-                        self._bg_until = max(self._bg_until, time.monotonic() + self.tail_s)
                 pause = max(self.step_s, elapsed * _MIN_PACE_MULT)
                 left = self._deadline() - time.monotonic()
                 if left <= 0.0:
