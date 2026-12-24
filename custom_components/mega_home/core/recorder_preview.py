@@ -367,7 +367,10 @@ class PreviewMuxer:
         if self._last_at > 0.0 and now_wall - self._last_at < (1.0 / self._fps) * 0.95:
             return
         if frame is not None:
-            yuv = frame.reformat(width=self._w, height=self._h, format="yuv420p")
+            try:
+                yuv = frame.reformat(width=self._w, height=self._h, format="yuv420p", interpolation="FAST_BILINEAR", threads=1)
+            except TypeError:
+                yuv = frame.reformat(width=self._w, height=self._h, format="yuv420p")
             self._last_yuv = yuv
         elif self._last_yuv is not None:
             yuv = self._last_yuv

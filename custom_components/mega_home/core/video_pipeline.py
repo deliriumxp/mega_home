@@ -84,6 +84,7 @@ class CameraPipeline:
         self.task: asyncio.Task[None] | None = None
         self.runners: dict[str, Any] = {}
         self._progress: dict[str, float] = {}
+        self._preview_collect_at = 0.0
         self._loops: dict[str, motion.MotionLoop] = {}
         self._consumers: dict[str, list[Any]] = {}
         self.faces = FaceWatch(self)
@@ -489,36 +490,40 @@ class CameraPipeline:
         loop = asyncio.get_running_loop()
         np = await loop.run_in_executor(None, nn.import_numpy) if spec.detect_fps is not None else None
         run: motion.MotionLoop | None = None
-        queue: asyncio.Queue[tuple[bytes, Any | None]] | None = None
+        queue: asyncio.Queue[tuple[float | None, list[Any], Any | None]] | None = None
         if spec.detect_fps is not None:
             run, _watch = await self._build_motion_loop(spec, loop, np)
             queue = asyncio.Queue()
             self._consumers[spec.key] = [asyncio.ensure_future(self._av_frames(queue, run, spec.key))]
         self._progress[spec.key] = time.monotonic()
         params = self.plan.detect.params if self.plan.detect else None
+        adaptive = video_av.tune_of(params)
         return video_av.AvReader(
-            spec, self.rec.preview, video_av.tune_of(params), load_key=load_key, loop=loop, np=np,
-            on_motion_frame=(lambda g, b, q=queue: q.put_nowait((g, b))) if queue is not None else None,
+            spec, self.rec.preview, adaptive, load_key=load_key, loop=loop, np=np,
+            on_motion_frame=None,
+            detector=run.detector if run is not None else None,
+            on_motion_result=(lambda s, bx, b, q=queue: q.put_nowait((s, bx, b))) if queue is not None else None,
             on_latest=self.frame.put_lazy if spec.latest else None,
             on_raw=self.frame.put_raw if spec.latest else None,
             on_progress=lambda: self._mark(spec.key),
             can_enqueue=(
                 lambda q=queue: q.qsize() < (video_av._MAX_LIVE_QUEUE if time.monotonic() < self._live_until else video_av._MAX_QUEUE)
             ) if queue is not None else (lambda: True),
-            is_motion_active=(lambda r=run: r.active or r.moving > 0) if run is not None else (lambda: False),
+            is_motion_active=(
+                lambda r=run, lp=loop, idle_s=adaptive.idle_after_s: r.moving > 0 or (r.active and (lp.time() - r.last_motion) < idle_s)
+            ) if run is not None else (lambda: False),
             is_watching=lambda: time.monotonic() < self._live_until,
             is_present=(lambda r=run: any(w.present for w in r.watches.values())) if run is not None else (lambda: False),
+            has_active_state=(
+                lambda r=run: r.active or r.moving > 0 or any(w.present for w in r.watches.values()) or time.monotonic() < self._live_until
+            ) if run is not None else (lambda: False),
         )
 
-    async def _av_frames(self, queue: asyncio.Queue[tuple[bytes, Any | None]], run: motion.MotionLoop, key: str) -> None:
-        big_idx = 0
+    async def _av_frames(self, queue: asyncio.Queue[tuple[float | None, list[Any], Any | None]], run: motion.MotionLoop, key: str) -> None:
         while True:
-            gray, big = await queue.get()
+            share, boxes, big = await queue.get()
             self._mark(key)
-            if big is not None and run.watches:
-                run.big.append((big_idx, big))
-                big_idx += 1
-            await run.frame(gray)
+            await run.step_detected(share, boxes, big)
 
     async def _detection(self, spec: ReaderSpec, proc: asyncio.subprocess.Process, loop: Any, person_r: int | None) -> list[Any]:
         np = await loop.run_in_executor(None, nn.import_numpy)
@@ -572,10 +577,13 @@ class CameraPipeline:
                 self.record.why = f"куски не разобраны: {err}"
                 return 0.0
         if spec.preview_dir is not None and self.preview is not None:
-            try:
-                await self.rec.env.run(self.preview.collect, False)
-            except Exception as err:  # noqa: BLE001
-                self.preview.why = f"превью не разобрано: {err}"
+            now_m = time.monotonic()
+            if now_m - self._preview_collect_at >= 15.0:
+                self._preview_collect_at = now_m
+                try:
+                    await self.rec.env.run(self.preview.collect, False)
+                except Exception as err:  # noqa: BLE001
+                    self.preview.why = f"превью не разобрано: {err}"
         return self._progress.get(spec.key, 0.0)
 
     def _retire(self, key: str) -> None:

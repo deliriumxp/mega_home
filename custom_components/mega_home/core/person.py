@@ -100,6 +100,14 @@ def open_frame(frame: Any, *, target_size: tuple[int, int] | None = None) -> tup
         rgb = opened if opened.mode == "RGB" else opened.convert("RGB")
         rgb.load()
         return rgb, orig_w, orig_h, True
+    if hasattr(frame, "reformat_rgb"):
+        orig_w, orig_h = int(frame.width), int(frame.height)
+        if target_size is not None:
+            mw, mh = target_size
+            sc = min(mw / max(orig_w, 1), mh / max(orig_h, 1))
+            nw, nh = max(1, min(mw, int(round(orig_w * sc)))), max(1, min(mh, int(round(orig_h * sc))))
+            return frame.reformat_rgb(nw, nh), orig_w, orig_h, False
+        return frame.reformat_rgb(orig_w, orig_h), orig_w, orig_h, False
     if hasattr(frame, "crop") and hasattr(frame, "width"):
         return frame, frame.width, frame.height, True
     h, w = frame.shape[:2]
@@ -174,7 +182,7 @@ def _prepare_input(np: Any, src: Any, w_px: int, h_px: int, is_pil: bool, mw: in
     else:
         if src.dtype == np.uint8 and src.ndim == 3 and src.shape[2] == 3 and eng is not None:
             return eng.prepare_letterbox(np, src, mw, mh, nw, nh), scale, pad_x, pad_y
-        resized = _resize_np(np, src, nw, nh)
+        resized = src.astype(np.float32) if (src.shape[1] == nw and src.shape[0] == nh) else _resize_np(np, src, nw, nh)
         if nw == mw and nh == mh:
             rgb = resized
         else:
@@ -249,7 +257,7 @@ def detect_objects(
     inp, scale, pad_x, pad_y = _prepare_input(np, src, w_px, h_px, is_pil, mw, mh)
     heads = nn.run_graph(np, model["graph"], inp)
     strides = model["graph"].get("strides") or (8, 16, 32)
-    full_src = None if (is_pil and (src.width != w_px or src.height != h_px)) else src
+    full_src = None if ((is_pil and (src.width != w_px or src.height != h_px)) or (not is_pil and (src.shape[1] != w_px or src.shape[0] != h_px))) else src
 
     motion_px: list[tuple[float, float, float, float]] | None = None
     if motion_boxes is not None:

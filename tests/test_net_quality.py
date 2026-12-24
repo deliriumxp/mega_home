@@ -105,6 +105,21 @@ def test_dns_разбор_ответа_и_кода_ошибки(monkeypatch: pyt
     assert net_quality._dns_probe("ya.ru", "1.1.1.1") is None  # noqa: SLF001
 
 
+def test_net_quality_переиспользует_один_пул_потоков(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(net_quality, "_gateway_ip", lambda: "192.168.1.1")
+    monkeypatch.setattr(net_quality, "_resolver_ip", lambda: "1.1.1.1")
+    monkeypatch.setattr(net_quality, "probe_target", lambda t, _gw, _res: {"kind": t["kind"], "host": "1.1.1.1", "method": "icmp", "ms": 2.0})
+    nq = net_quality.NetQuality(FakeHost())
+    nq._probe_batch([{"id": "gw", "kind": "gateway"}])  # noqa: SLF001
+    first_pool = nq._pool  # noqa: SLF001
+    assert first_pool is not None
+    nq._probe_batch([{"id": "gw", "kind": "gateway"}])  # noqa: SLF001
+    assert nq._pool is first_pool  # noqa: SLF001
+    import asyncio
+    asyncio.run(nq.async_stop())
+    assert nq._pool is None  # noqa: SLF001
+
+
 def test_маршрут_post_net_обновляет_цели_и_закрыт_от_бандла() -> None:
     load = host_load.HostLoad(FakeHost(), "ha")
     load.net.record_probe(100, "192.168.1.1", {"gw": {"kind": "gateway", "host": "192.168.1.1", "method": "icmp", "ms": 0.5}})

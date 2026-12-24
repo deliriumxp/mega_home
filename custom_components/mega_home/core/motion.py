@@ -132,13 +132,21 @@ class MotionLoop:
         return await loop.run_in_executor(None, call) if call is not None else await loop.run_in_executor(None, *args)
 
     async def frame(self, raw: bytes) -> None:
-        loop = asyncio.get_running_loop()
         began = time.thread_time()
         share = self.detector.detect(raw)
         host_load.spent(self.load_key, time.thread_time() - began)
+        boxes = [] if share is None else list(self.detector.boxes)
+        await self._step(share, boxes)
+
+    async def step_detected(self, share: float | None, boxes: list[Any], big: Any = None) -> None:
+        """Обработать результат детектора движения, уже посчитанный в потоке декодера камеры."""
+        await self._step(share, boxes, direct_big=big, use_direct=True)
+
+    async def _step(self, share: float | None, boxes: list[Any], *, direct_big: Any = None, use_direct: bool = False) -> None:
+        loop = asyncio.get_running_loop()
         self.index += 1
-        if self.watches:
-            self.boxes.append((self.index, [] if share is None else list(self.detector.boxes)))
+        if self.watches and not use_direct:
+            self.boxes.append((self.index, boxes))
         now = loop.time()
         if share is not None:
             self.moving = self.moving + 1 if share else 0
@@ -150,11 +158,14 @@ class MotionLoop:
         if self.active and now - self.last_motion >= self.off_s:
             self._stop(now)
         if self.active and share:
-            if self.on_motion_boxes is not None and self.detector.boxes:
-                self.on_motion_boxes(list(self.detector.boxes))
+            if self.on_motion_boxes is not None and boxes:
+                self.on_motion_boxes(list(boxes))
             if self.on_share is not None:
                 self.on_share(time.time(), share)
-        pairs = _person_pairs(self.big, self.boxes, self.ratio, self.index) if self.watches else ()
+        if use_direct:
+            pairs: Any = [(direct_big, boxes)] if (self.watches and direct_big is not None) else ()
+        else:
+            pairs = _person_pairs(self.big, self.boxes, self.ratio, self.index) if self.watches else ()
         chosen = next(((f, b) for f, b in reversed(pairs) if b), None) if (self.watches and self.active and pairs) else None
         if chosen is not None:
             self._pending_motion = chosen

@@ -46,6 +46,8 @@ _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "spike_ratio": ("pSpikeRatio", 2.5, 1.3, 10.0, False),
     "spike_min_bytes": ("pSpikeMinBytes", 600, 100, 20_000, True),
     "spike_hits": ("pSpikeHits", 2, 1, 6, True),
+    "p_spike_min_gop_s": ("pSpikeMinGopSec", 2.0, 0.5, 30.0, False),
+    "hold_key_max_gop_s": ("holdKeyMaxGopSec", 3.5, 0.5, 30.0, False),
     "max_gop_bytes": ("maxGopBytes", 4_000_000, 512_000, 16_000_000, True),
     "cbr_gop_s": ("cbrGopSec", 3.0, 1.0, 15.0, False),
 }
@@ -128,7 +130,8 @@ class AdaptiveGate:
         present: bool = False,
     ) -> str:
         """Решение по пакету: `decode` | `decode_key` | `wake_gop` | `skip`."""
-        busy = motion_active or watching or present
+        # При тихом удержании (`present` без свежего движения) на коротком GOP достаточно ключевых кадров (0.5–2 к/с).
+        busy = motion_active or watching or (present and self.gop_s > self.tune.hold_key_max_gop_s)
         if is_key:
             if self._key_at >= 0.0 and now > self._key_at:
                 dt = now - self._key_at
@@ -160,6 +163,11 @@ class AdaptiveGate:
                 return "skip"
             return "decode"
 
+        # На коротком GOP ключевые кадры и так приходят каждые 0.5–2 с — всплески P-пакетов не будят полный декод.
+        if self.gop_s < self.tune.p_spike_min_gop_s:
+            self._spike_hits = 0
+            self._update_p_stats(size)
+            return "skip"
         thr = max(self._p_base * self.tune.spike_ratio, self._p_base + self.tune.spike_min_bytes)
         if self._p_base > 0.0 and size >= thr:
             self._spike_hits += 1
@@ -191,9 +199,31 @@ def _y_plane_to_motion(np: Any, frame: Any) -> bytes:
     return img.filter(ImageFilter.BoxBlur(1)).tobytes()
 
 
+def reformat_frame(frame: Any, *, width: int, height: int, format: str) -> Any:
+    """Однопоточное быстрое масштабирование `AVFrame` (убирает пул потоков libswscale на каждой камере)."""
+    try:
+        return frame.reformat(width=width, height=height, format=format, interpolation="FAST_BILINEAR", threads=1)
+    except TypeError:
+        return frame.reformat(width=width, height=height, format=format)
+
+
+class AvFrameRef:
+    """Ленивая ссылка на декодированный `AVFrame`: `YUV→RGB` считается только при реальном запуске сети/снимка."""
+
+    __slots__ = ("frame", "width", "height")
+
+    def __init__(self, frame: Any, width: int, height: int) -> None:
+        self.frame, self.width, self.height = frame, width, height
+
+    def reformat_rgb(self, width: int, height: int) -> Any:
+        return reformat_frame(self.frame, width=width, height=height, format="rgb24").to_ndarray()
+
+
 def _to_rgb(src: Any, width: int, height: int) -> Any:
+    if isinstance(src, AvFrameRef):
+        return src.reformat_rgb(width, height)
     if hasattr(src, "reformat"):
-        return src.reformat(width=width, height=height, format="rgb24").to_ndarray()
+        return reformat_frame(src, width=width, height=height, format="rgb24").to_ndarray()
     return src
 
 
@@ -219,11 +249,16 @@ class AvReader:
         can_enqueue: Callable[[], bool] = lambda: True,
         is_motion_active: Callable[[], bool] = lambda: False, is_watching: Callable[[], bool] = lambda: False,
         is_present: Callable[[], bool] = lambda: False,
+        detector: Any = None,
+        on_motion_result: Callable[[float | None, list[Any], Any | None], None] | None = None,
+        has_active_state: Callable[[], bool] | None = None,
     ) -> None:
         self.spec, self.tune, self.adaptive = spec, tune, adaptive
         self.load_key, self._loop, self._np = load_key, loop, np
         self._on_motion, self._on_latest, self._on_raw, self._on_progress, self._can_enqueue = on_motion_frame, on_latest, on_raw, on_progress, can_enqueue
         self._is_motion_active, self._is_watching, self._is_present = is_motion_active, is_watching, is_present
+        self._detector, self._on_motion_result = detector, on_motion_result
+        self._has_active_state = has_active_state or (lambda: is_motion_active() or is_present() or is_watching())
         self.stop_ev, self.done, self.error = threading.Event(), asyncio.Event(), ""
         self._thread: threading.Thread | None = None
 
@@ -273,28 +308,33 @@ class AvReader:
                 note_progress(now_m)
                 if muxer is not None:
                     muxer.push(fr, time.time())
-                need_det = self._on_motion is not None and (force_det or (now_m - last_det_at >= det_step * 0.85)) and self._can_enqueue()
+                has_motion_cb = self._on_motion_result is not None or self._on_motion is not None
+                need_det = has_motion_cb and (force_det or (now_m - last_det_at >= det_step * 0.85)) and self._can_enqueue()
                 need_big = need_det and self.spec.person_width is not None and (det_count % self.spec.person_ratio == 0)
                 # При живом просмотре обновляем ленивый кадр с частотой декодера (0% CPU вхолостую), чтобы позы не ждали 2 с.
                 lf_fps = max(self.spec.latest_fps, self.spec.detect_fps or 4.0) if self._is_watching() else self.spec.latest_fps
                 need_lf = self._on_latest is not None and (now_m - last_latest_at >= 0.95 / lf_fps)
-                rgb: Any = None
-                if need_big:
-                    # Приводим к 16:9 до детекции и кропа: субпотоки D1 (704×576) сжаты по ширине.
-                    rgb = fr.reformat(width=big_w, height=big_h, format="rgb24").to_ndarray()
                 if need_lf and self._on_latest is not None:
                     last_latest_at = now_m
                     lw, lh = self.spec.latest_width, lf_h
-                    # Держим лёгкую ссылку на `AVFrame` (или готовый `rgb`): в покое 0% затрат на YUV→RGB и JPEG.
-                    src = rgb if rgb is not None else fr
-                    self._loop.call_soon_threadsafe(self._on_latest, lambda s=src, w=lw, h=lh: _encode_jpeg(s, w, h))
+                    # Держим лёгкую ссылку на `AVFrame`: в покое 0% затрат на YUV→RGB и JPEG.
+                    self._loop.call_soon_threadsafe(self._on_latest, lambda s=fr, w=lw, h=lh: _encode_jpeg(s, w, h))
                     if self._on_raw is not None:
-                        self._loop.call_soon_threadsafe(self._on_raw, lambda s=src, w=lw, h=lh: _to_rgb(s, w, h))
-                if need_det and self._on_motion is not None:
+                        self._loop.call_soon_threadsafe(self._on_raw, lambda s=fr, w=lw, h=lh: _to_rgb(s, w, h))
+                if need_det:
                     last_det_at = now_m
                     gray = _y_plane_to_motion(self._np, fr)
                     det_count += 1
-                    self._loop.call_soon_threadsafe(self._on_motion, gray, rgb if need_big else None)
+                    if self._detector is not None and self._on_motion_result is not None:
+                        share = self._detector.detect(gray)
+                        if not share and not self._has_active_state():
+                            return
+                        boxes = [] if share is None else list(self._detector.boxes)
+                        big_ref = AvFrameRef(fr, big_w, big_h) if need_big else None
+                        self._loop.call_soon_threadsafe(self._on_motion_result, share, boxes, big_ref)
+                    elif self._on_motion is not None:
+                        big_ref = AvFrameRef(fr, big_w, big_h) if need_big else None
+                        self._loop.call_soon_threadsafe(self._on_motion, gray, big_ref)
 
             for pkt in container.demux(st):
                 if self.stop_ev.is_set():

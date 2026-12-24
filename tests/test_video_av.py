@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from mega_home.core import latest_frame, motion, native_nn, recorder_preview, video_av
+from mega_home.core import latest_frame, motion, native_nn, person, recorder_preview, video_av
 from mega_home.core.video_reader import ReaderSpec
 
 
@@ -233,7 +233,7 @@ def test_av_reader_idle_skip_and_wake_gop_replay(monkeypatch: pytest.MonkeyPatch
         got_motion: list[tuple[bytes, Any]] = []
         got_latest: list[Any] = []
         prog = [0]
-        tune = video_av.tune_of({"adaptive": {"warmupSec": 1.0, "pSpikeHits": 2}})
+        tune = video_av.tune_of({"adaptive": {"warmupSec": 1.0, "pSpikeHits": 2, "pSpikeMinGopSec": 0.5}})
         reader = video_av.AvReader(
             spec, recorder_preview.PreviewTune(), tune,
             load_key="cam:1:sub", loop=loop, np=np,
@@ -248,8 +248,14 @@ def test_av_reader_idle_skip_and_wake_gop_replay(monkeypatch: pytest.MonkeyPatch
         assert skip_modes == ["NONREF"]
         # P12..P15 НЕ декодировались по одному в IDLE — они прокрутились только при wake_gop на P16!
         assert decoded_ids == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-        # Проверим, что после I11 был получен кадр движения + крупный 16:9 кадр `640×360`!
-        assert any(b is not None and b.shape == (360, 640, 3) for _, b in got_motion)
+        # Проверим, что крупный кадр передаётся лениво (`AvFrameRef`) без вызова `reformat()` в потоке декодера,
+        # а при открытии под модель ресайзится напрямую в размер входа сети (`256×144`), без промежуточного `640×360`!
+        refs = [b for _, b in got_motion if b is not None]
+        assert refs and all(isinstance(r, video_av.AvFrameRef) and r.frame.reformats == [] for r in refs)
+        small, ow, oh, is_pil = person.open_frame(refs[0], target_size=(256, 160))
+        assert (ow, oh, is_pil) == (640, 360, False) and small.shape == (144, 256, 3)
+        full, fw, fh, _ = person.open_frame(refs[0])
+        assert (fw, fh) == (640, 360) and full.shape == (360, 640, 3)
         assert len(got_latest) >= 2
         assert prog[0] >= 1
 
@@ -323,7 +329,7 @@ def test_av_reader_mid_gop_sleep_не_теряет_первый_p_пакет_п�
             key="sub", stream="cam1_sub", record_dir=None, detect_fps=5.0,
             person_width=None, person_ratio=1, preview_dir=None, latest=False, keyframes_only=False,
         )
-        tune = video_av.tune_of({"adaptive": {"warmupSec": 1.0, "pSpikeHits": 2}})
+        tune = video_av.tune_of({"adaptive": {"warmupSec": 1.0, "pSpikeHits": 2, "pSpikeMinGopSec": 0.5}})
         reader = video_av.AvReader(
             spec, recorder_preview.PreviewTune(), tune,
             load_key="cam:1:sub", loop=asyncio.get_running_loop(), np=np,
@@ -334,5 +340,136 @@ def test_av_reader_mid_gop_sleep_не_теряет_первый_p_пакет_п�
         reader.join(2.0)
         # Ни один P-пакет (включая P11, ставший первым в gop_buf после перехода ACTIVE→IDLE) не пропущен!
         assert decoded_ids == list(range(15))
+
+    asyncio.run(_run())
+
+
+def test_adaptive_gate_не_будит_по_всплеску_p_на_коротком_gop_и_спит_в_тихом_удержании() -> None:
+    tune = video_av.tune_of({"adaptive": {"warmupSec": 1.0, "pSpikeHits": 2, "pSpikeMinGopSec": 2.0, "holdKeyMaxGopSec": 3.5}})
+    gate = video_av.AdaptiveGate(tune, start_at=0.0)
+    # Короткий GOP = 1.0 с (как у домофонной камеры).
+    assert gate.on_packet(True, 10_000, 0.0) == "decode"
+    for i in range(1, 10):
+        gate.on_packet(False, 150, i * 0.1)
+    assert gate.on_packet(True, 10_000, 1.0) == "decode_key"
+    assert gate.active is False
+    # Серия всплесков P-пакетов на коротком GOP не должна будить полный декод!
+    for i in range(6):
+        assert gate.on_packet(False, 4_000, 2.1 + i * 0.05) == "skip"
+    assert gate.active is False
+    # Тихое удержание (`present=True`, `motion_active=False`) на коротком GOP остаётся на ключевых кадрах.
+    assert gate.on_packet(False, 200, 2.5, present=True) == "skip"
+    assert gate.on_packet(True, 10_000, 3.0, present=True) == "decode_key"
+    # Но живой просмотр (`watching=True`) будит немедленно.
+    assert gate.on_packet(False, 200, 3.1, watching=True) == "wake_gop"
+    assert gate.active is True
+
+    # А на длинном GOP (> holdKeyMaxGopSec) `present=True` удерживает ACTIVE.
+    long_gate = video_av.AdaptiveGate(tune, start_at=0.0)
+    long_gate.on_packet(True, 10_000, 0.0)
+    long_gate.on_packet(True, 10_000, 5.0)
+    assert long_gate.active is False
+    assert long_gate.on_packet(False, 200, 5.1, present=True) == "wake_gop"
+
+
+def test_reformat_frame_передаёт_threads_1_и_fast_bilinear() -> None:
+    seen: list[dict[str, Any]] = []
+
+    class _ModernFrame:
+        def reformat(self, **kw: Any) -> str:
+            seen.append(kw)
+            return "ok"
+
+    class _LegacyFrame:
+        def reformat(self, *, width: int, height: int, format: str) -> str:
+            seen.append({"width": width, "height": height, "format": format})
+            return "legacy"
+
+    assert video_av.reformat_frame(_ModernFrame(), width=256, height=144, format="rgb24") == "ok"
+    assert seen[-1] == {"width": 256, "height": 144, "format": "rgb24", "interpolation": "FAST_BILINEAR", "threads": 1}
+    assert video_av.reformat_frame(_LegacyFrame(), width=256, height=144, format="rgb24") == "legacy"
+
+
+def test_av_reader_детекция_в_потоке_камеры_не_будит_главный_цикл_в_покое(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakePlane:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+            self.line_size = arr.shape[1]
+            self.__array_interface__ = arr.__array_interface__
+
+    class _FakeFrame:
+        def __init__(self, arr: np.ndarray) -> None:
+            self.width, self.height = arr.shape[1], arr.shape[0]
+            self.planes = [_FakePlane(arr)]
+            self.reformats = 0
+
+        def reformat(self, **kw: Any) -> Any:
+            self.reformats += 1
+            return types.SimpleNamespace(to_ndarray=lambda: np.zeros((kw["height"], kw["width"], 3), dtype=np.uint8))
+
+    class _FakePkt:
+        def __init__(self, idx: int) -> None:
+            self.idx, self.dts, self.is_keyframe, self.size = idx, idx, True, 10_000
+
+    calm = np.full((180, 320), 130, dtype=np.uint8)
+    calm[:16, :] = 20
+    calm[-16:, :] = 240
+    calm2 = calm.copy()
+    calm2[80:96, 80:96] = 133
+    moved1 = calm.copy()
+    moved1[40:120, 80:180] = 230
+    moved2 = calm.copy()
+    moved2[40:120, 110:210] = 230
+    moved3 = calm.copy()
+    moved3[40:120, 140:240] = 230
+    # 25 спокойных кадров (калибровка + покой), затем 3 кадра со смещающимся объектом.
+    frames_seq = [calm if i % 2 == 0 else calm2 for i in range(25)] + [moved1, moved2, moved3]
+    fake_time = [0.0]
+
+    class _FakeCC:
+        thread_count = 0
+        options: dict[str, str] = {}
+        skip_frame = ""
+
+        def decode(self, pkt: _FakePkt) -> list[_FakeFrame]:
+            return [_FakeFrame(frames_seq[pkt.idx])]
+
+    class _FakeContainer:
+        def __init__(self) -> None:
+            self.cc = _FakeCC()
+            self.streams = types.SimpleNamespace(video=[types.SimpleNamespace(codec_context=self.cc)])
+
+        def demux(self, _st: Any) -> Any:
+            for idx in range(len(frames_seq)):
+                fake_time[0] = idx * 0.1
+                yield _FakePkt(idx)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "av", types.SimpleNamespace(open=lambda *_a, **_kw: _FakeContainer()))
+    monkeypatch.setattr(video_av.time, "monotonic", lambda: fake_time[0])
+
+    async def _run() -> None:
+        det = motion.Detector(np, need_boxes=True)
+        delivered: list[tuple[float | None, list[Any], Any]] = []
+        spec = ReaderSpec(
+            key="sub", stream="cam1_sub", record_dir=None, detect_fps=5.0,
+            person_width=640, person_ratio=1, preview_dir=None, latest=False, keyframes_only=True,
+        )
+        reader = video_av.AvReader(
+            spec, recorder_preview.PreviewTune(), video_av.tune_of(None),
+            load_key="cam:1:sub", loop=asyncio.get_running_loop(), np=np,
+            on_motion_frame=None, on_latest=None, on_progress=lambda: None,
+            detector=det, on_motion_result=lambda s, bx, b: delivered.append((s, bx, b)),
+            has_active_state=lambda: False,
+        )
+        reader.start()
+        await asyncio.wait_for(reader.done.wait(), timeout=5.0)
+        reader.join(2.0)
+        # 25 спокойных кадров НЕ будили главный цикл; доставлены только кадры с реальным движением и ленивым AvFrameRef.
+        assert 1 <= len(delivered) <= 3
+        assert all(s and s > 0.0 for s, _, _ in delivered)
+        assert all(isinstance(b, video_av.AvFrameRef) and b.frame.reformats == 0 for _, _, b in delivered)
 
     asyncio.run(_run())
