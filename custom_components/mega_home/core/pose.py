@@ -266,7 +266,7 @@ def detect_poses(
 class PoseBoxTracker:
     """Трекинг рамок людей по точкам скелета с прогнозом скорости и защитой от потери при быстром движении."""
 
-    def __init__(self, *, refresh_every: int = 3, max_age_s: float = 1.2) -> None:
+    def __init__(self, *, refresh_every: int = 5, max_age_s: float = 1.2) -> None:
         self.refresh_every = max(1, int(refresh_every))
         self.max_age_s = float(max_age_s)
         self._tracks: list[tuple[list[float], float, float]] = []

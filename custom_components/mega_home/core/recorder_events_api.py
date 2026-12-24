@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
-from . import frame_analyze, host_load, nn, pose, recorder_events
+from . import analytics_track, frame_analyze, host_load, nn, pose, recorder_events
 
 if TYPE_CHECKING:
     from .recorder import Recorder
@@ -149,9 +149,35 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
         cam_kinds = {cid: _camera_kinds(pipe, avail_set) for cid, pipe in pipes.items()}
         cam_pose = {cid: getattr(getattr(pipe, "poses", None), "model_variant", "accurate") for cid, pipe in pipes.items()}
         return web.json_response(
-            {"kinds": avail, "steps": steps, "cameraKinds": cam_kinds, "poseModels": pose.available_models(), "cameraPoseModel": cam_pose},
+            {
+                "kinds": avail,
+                "steps": steps,
+                "cameraKinds": cam_kinds,
+                "poseModels": pose.available_models(),
+                "cameraPoseModel": cam_pose,
+                "analytics": True,
+            },
             headers={"Cache-Control": "no-store"},
         )
+
+    async def analytics_range(request: web.Request) -> web.Response:
+        camera = request.query.get("camera", "")
+        pipe = (getattr(recorder, "pipelines", None) or {}).get(camera)
+        if pipe is None:
+            return web.json_response({"error": "такой камеры нет"}, status=404)
+        try:
+            start = float(request.query["from"])
+            stop = min(float(request.query["to"]), start + analytics_track.MAX_WINDOW_S)
+        except (KeyError, ValueError):
+            return web.json_response({"error": "нет чисел from и to"}, status=400)
+        if stop <= start:
+            return web.json_response({"error": "пустое окно"}, status=400)
+        root_fn = getattr(recorder, "analytics_root", None)
+        root, _ = root_fn(pipe) if root_fn is not None else (None, False)
+        from_ms, to_ms = int(round(start * 1000)), int(round(stop * 1000))
+        pending = pipe.analytics.pending_in(from_ms, to_ms) if getattr(pipe, "analytics", None) is not None else []
+        payload = await recorder.env.run(analytics_track.read, root, start, stop, pending)
+        return web.json_response({"camera": camera, **payload}, headers={"Cache-Control": "no-store"})
 
     async def analyze_frame(request: web.Request) -> web.Response:
         raw = await request.read()
@@ -221,3 +247,4 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
     app.router.add_get("/live-detect", live_detect)
     app.router.add_get("/analyze-frame", analyze_kinds)
     app.router.add_post("/analyze-frame", analyze_frame)
+    app.router.add_get("/analytics", analytics_range)

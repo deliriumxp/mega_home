@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import face, plate, services, storage
+from . import analytics_track, face, plate, services, storage
 from .const import LOGGER
 from .host import Host
 from .recorder_cache import RAM_PER_CAMERA, cap_bytes, memory_available, ram_fits, shed  # noqa: F401
@@ -118,6 +118,7 @@ class Recorder:
         self.detect_sem = asyncio.Semaphore(1)
         self.pose_sem = asyncio.Semaphore(1)
         self.analyze_sem = asyncio.Semaphore(1)
+        self._last_local_analytics_flush = 0.0
 
     def sinks(self) -> list[RecordSink]:
         """Запись всех камер — делят память кэша (`RecordSink.guard_once`) и уборку."""
@@ -320,12 +321,32 @@ class Recorder:
             self._size_scan = asyncio.ensure_future(self._fill_sizes_pass())
         if self._overview is None or self._overview.done():
             self._overview = asyncio.ensure_future(self._overview_pass())
-        # Сила движения (`activity.py`): корзины забираются в цикле событий — их пишет детектор, — а
-        # дописываются в ряд суток в исполнителе.
+        # Сила движения (`activity.py`) и единый трек аналитики (`analytics_track.py`): забираются в цикле
+        # событий и дописываются в исполнителе; при записи на флеш — не чаще раза в 5 минут.
+        local_due = now - self._last_local_analytics_flush >= 300.0
+        flushed_local = False
         for pipeline in list(self.pipelines.values()):
             rows = pipeline.activity.take(time.time())
             if rows and pipeline.record is not None and pipeline.record_on:
                 await self.env.run(pipeline.record.store_activity, rows)
+            pipeline.analytics.heartbeat(now)
+            root, is_local = self.analytics_root(pipeline)
+            if root is not None and (not is_local or local_due or pipeline.analytics.pending_count() >= 300):
+                arows = pipeline.analytics.take()
+                if arows:
+                    await self.env.run(analytics_track.append, root, arows)
+                    if is_local:
+                        flushed_local = True
+        if flushed_local:
+            self._last_local_analytics_flush = now
+        if local_due:
+            await self.env.run(
+                analytics_track.clean_root,
+                self.env.path("mega_home_analytics"),
+                now,
+                retain_days=analytics_track.EXTERNAL_RETAIN_DAYS,
+                max_bytes=analytics_track.LOCAL_MAX_BYTES,
+            )
 
     async def _run_pipelines(self, record_on: bool) -> None:
         """Конвейеры камер — с записью или без: смена хранилища перезапускает их с другим набором выходов."""
@@ -353,10 +374,36 @@ class Recorder:
                     await self.env.run(pipeline.preview.collect, True)
             except Exception as err:  # noqa: BLE001
                 LOGGER.warning("Запись %s: начатое не сохранилось: %s", pipeline.plan.id, err)
+        if collect:
+            root, _ = self.analytics_root(pipeline)
+            arows = pipeline.analytics.take()
+            if root is not None and arows:
+                try:
+                    await self.env.run(analytics_track.append, root, arows)
+                except Exception as err:  # noqa: BLE001
+                    LOGGER.warning("Аналитика %s: буфер не сохранился: %s", pipeline.plan.id, err)
+
+    def analytics_root(self, pipeline: CameraPipeline) -> tuple[Path | None, bool]:
+        """Каталог трека аналитики камеры и признак локального флеш-буфера."""
+        if pipeline.record is not None:
+            return (pipeline.record.index.root, False) if pipeline.record_on else (None, False)
+        if str(self.storage) and not self._storage_down and not self.problem():
+            return (self.storage / pipeline.plan.id, False)
+        return (self.env.path("mega_home_analytics") / pipeline.plan.id, True)
 
     def _clean_and_probe(self, now: float) -> dict[str, Any]:
         """Уборка архива и снимок диска/монтирования в одном вызове исполнителя."""
         res = clean(self.storage, self.sinks(), now, self.limit)
+        ext_ids = {p.plan.id for p in self.pipelines.values() if p.record is None}
+        if ext_ids and str(self.storage) and self.storage.is_dir():
+            cutoff = day_of(now - analytics_track.EXTERNAL_RETAIN_DAYS * 24 * 3600)
+            for cid in ext_ids:
+                cdir = self.storage / cid
+                if not cdir.is_dir():
+                    continue
+                for d in list(cdir.iterdir()):
+                    if d.is_dir() and analytics_track._DAY_RE.match(d.name) and d.name < cutoff:  # noqa: SLF001
+                        shutil.rmtree(d, ignore_errors=True)
         source, fs = storage.mount_of(self.storage, storage.mounted())
         return {**res, "mount": source or None, "fs": fs or None}
 

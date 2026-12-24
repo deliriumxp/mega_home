@@ -62,6 +62,8 @@ class PoseWatch:
         self.max_people = int(_num(cfg, "maxPeople", float(pose.DEFAULT_MAX_PEOPLE), 1, 12))
         raw_model = cfg.get("model")
         self.model_variant = raw_model if raw_model in pose.VARIANTS else "accurate"
+        self.bg_enabled = bool(cfg.get("enabled")) and self.available
+        self.tail_s = _num(cfg, "tailSec", 3.0, 0.5, 15.0)
         self._override_model: str | None = None
         self._tracker = pose.PoseBoxTracker()
         w = int(_num(cfg, "width", 0, 0, 640))
@@ -69,16 +71,34 @@ class PoseWatch:
         self.size = (w, h) if (w >= 128 and h >= 96 and w % 32 == 0 and h % 32 == 0) else None
         self.task: asyncio.Task[None] | None = None
         self._live_until = 0.0
+        self._bg_until = 0.0
         self._items: list[dict[str, Any]] = []
         self._updated_at = 0.0
 
     def active_model(self) -> str:
-        chosen = self._override_model or self.model_variant
+        chosen = (self._override_model if time.monotonic() < self._live_until else None) or self.model_variant
         avail = pose.available_models()
         return chosen if chosen in avail else (avail[0] if avail else "accurate")
 
     def available_models(self) -> list[str]:
         return pose.available_models()
+
+    def _ensure_task(self) -> None:
+        if self.task is not None:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self.task = asyncio.create_task(self._run())
+
+    def trigger(self, now_mono: float | None = None) -> None:
+        """Разбудить фоновую детекцию поз (только если включена в настройках камеры)."""
+        if not self.bg_enabled:
+            return
+        now = time.monotonic() if now_mono is None else now_mono
+        self._bg_until = max(self._bg_until, now + self.tail_s)
+        self._ensure_task()
 
     def watch(self, live_until: float, *, model: str | None = None) -> None:
         if not self.available:
@@ -87,18 +107,13 @@ class PoseWatch:
             self._override_model = model
             self._tracker.reset()
         self._live_until = max(self._live_until, live_until)
-        if self.task is None:
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
-                return
-            self.task = asyncio.create_task(self._run())
+        self._ensure_task()
 
     def stop_watch(self) -> None:
         self._live_until = 0.0
         self._override_model = None
         self._tracker.reset()
-        if self._items:
+        if time.monotonic() >= self._bg_until and self._items:
             self._items = []
             self._notify_live()
 
@@ -117,6 +132,7 @@ class PoseWatch:
 
     def close(self) -> None:
         self._live_until = 0.0
+        self._bg_until = 0.0
         if self.task is not None:
             self.task.cancel()
             self.task = None
@@ -124,12 +140,15 @@ class PoseWatch:
             self._items = []
             self._notify_live()
 
+    def _deadline(self) -> float:
+        return max(self._live_until, self._bg_until if self.bg_enabled else 0.0)
+
     async def _run(self) -> None:
         rec = self.pipe.rec
         try:
             np = await rec.env.run(nn.import_numpy)
             last_stamp = 0.0
-            while time.monotonic() < self._live_until:
+            while time.monotonic() < self._deadline():
                 began = time.monotonic()
                 latest_raw = getattr(self.pipe, "latest_raw", None)
                 shot = latest_raw() if latest_raw is not None else self.pipe.latest()
@@ -148,15 +167,17 @@ class PoseWatch:
                         items, spent = await rec.env.run(_infer, np, raw, self.size, self.threshold, self.max_people, *extra)
                         elapsed = time.monotonic() - t0
                     host_load.spent(f"pose:{self.pipe.plan.id}", spent)
-                    if time.monotonic() >= self._live_until:
+                    if time.monotonic() >= self._deadline():
                         break
                     changed = bool(items) or bool(self._items)
                     self._items = items
                     self._updated_at = time.monotonic()
+                    if items and self.bg_enabled:
+                        self._bg_until = max(self._bg_until, self._updated_at + self.tail_s)
                     if changed:
                         self._notify_live()
                 pause = max(self.step_s, elapsed * _MIN_PACE_MULT)
-                left = self._live_until - time.monotonic()
+                left = self._deadline() - time.monotonic()
                 if left <= 0.0:
                     break
                 await asyncio.sleep(min(max(0.05, pause - (time.monotonic() - began)), left))

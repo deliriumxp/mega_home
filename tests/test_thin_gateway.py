@@ -730,6 +730,11 @@ def test_размер_ядра_не_растёт_прикладной_логик
     выбор модели поз (`accurate`/`fast`) и трекинг в `pose_watch.py`, `frame_analyze.py`, `video_pipeline.py`,
     `recorder_events_api.py` (включая `cameraKinds`/`computeMs` из 0.7.53 и `/day-bundle` из 0.7.54).
     Замер — 21 388; планка — +42.
+    ⚠ 21 430 → 21 906 (0.7.57, фоновые позы и единый трек аналитики в хранилище), п. 2 закрытого списка —
+    модуль `core/analytics_track.py` (запись/чтение/уборка компактного трека рамок, лиц, номеров и поз),
+    фоновый режим `PoseWatch` с выбранной моделью, сброс и уборка в `recorder.py`, маршрут `GET /analytics` в
+    `recorder_events_api.py` (включая правки `native_graph.py` из 0.7.56).
+    Замер — 21 864; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 21430
+    assert total <= 21906

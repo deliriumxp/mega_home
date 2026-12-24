@@ -25,7 +25,7 @@ from urllib.parse import quote, urlsplit
 
 import aiohttp
 
-from . import go2rtc_streams, motion, nn, video_av
+from . import analytics_track, go2rtc_streams, motion, nn, video_av
 from .activity import ActivityBuckets
 from .const import LOGGER
 from .face_watch import FaceWatch
@@ -102,6 +102,18 @@ class CameraPipeline:
         self._live_watch_s = motion._number(opts, "liveWatchSec", 3.0, 1.0, 15.0)
         self._live_seq = 1
         self._live_wakeup: asyncio.Event | None = None
+        rec_kinds: list[str] = []
+        if self._people_enabled:
+            rec_kinds.append("person")
+        if self.faces.threshold is not None:
+            rec_kinds.append("face")
+        if self.plates.enabled:
+            rec_kinds.append("plate")
+        if self.poses.bg_enabled:
+            rec_kinds.append("pose")
+        self.analytics = analytics_track.AnalyticsTrack(
+            self.plan.id, rec_kinds, pose_model=self.poses.model_variant if self.poses.bg_enabled else None,
+        )
 
     def latest(self) -> tuple[bytes, float] | None:
         return self.frame.jpeg()
@@ -162,6 +174,8 @@ class CameraPipeline:
         self.activity.note(at, value)
         self.faces.pulse()
         self.plates.pulse()
+        if self.poses.bg_enabled and not self._people_enabled:
+            self.poses.trigger()
 
     def emit(self, event: str, data: dict[str, Any], file: tuple[str, bytes] | None) -> None:
         # `local` — запись по движению и лента внутри дома видят событие без менеджера.
@@ -217,9 +231,28 @@ class CameraPipeline:
 
     def note_live_change(self) -> None:
         self._live_seq += 1
+        self._record_analytics()
         ev, self._live_wakeup = self._live_wakeup, None
         if ev is not None:
             ev.set()
+
+    def _record_analytics(self) -> None:
+        if not self.analytics.recorded_kinds:
+            return
+        now_m = time.monotonic()
+        self.analytics.note(
+            time.time(),
+            person_boxes=self._person_tracker.current(now_m) if self._people_enabled else None,
+            face_boxes=self.faces.live_boxes() if self.faces.threshold is not None else None,
+            faces=[
+                {"id": pid, "name": name, "box": self.faces.boxes.get(pid)}
+                for pid, name in self.faces.names.items()
+            ] if self.faces.threshold is not None else None,
+            plate_boxes=self.plates.live_boxes() if self.plates.enabled else None,
+            plates=self.plates.live_items() if self.plates.enabled else None,
+            poses=self.poses.live_items() if self.poses.bg_enabled else None,
+            objects=sorted(self._active_objects) if self._active_objects else None,
+        )
 
     def touch_live_watch(self, *, pose: bool = False, pose_model: str | None = None) -> None:
         self._live_until = time.monotonic() + self._live_watch_s
@@ -249,6 +282,8 @@ class CameraPipeline:
         ]
         now = time.monotonic()
         self._person_boxes_at = now
+        if norm and self.poses.bg_enabled:
+            self.poses.trigger(now)
         if self._person_tracker.update(norm, now, self._box_hold_s, self._box_ttl_s):
             self.note_live_change()
 
