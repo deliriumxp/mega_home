@@ -162,3 +162,70 @@ def test_pose_watch_фоновый_режим_работает_с_выбранн
         assert notified >= 1
 
     asyncio.run(run())
+
+
+def test_analytics_read_захватывает_опорную_точку_до_начала_окна_для_сидящего_человека(tmp_path: Path) -> None:
+    track = analytics_track.AnalyticsTrack("onvif-cam1", ["person"])
+    t0 = 1_798_095_840.0
+    # Человек сел за 6 секунд до начала окна и сидит неподвижно.
+    track.note(t0 - 6.0, person_boxes=[[0.3, 0.2, 0.2, 0.6]])
+    analytics_track.append(tmp_path, track.take())
+
+    res = analytics_track.read(tmp_path, t0, t0 + 30.0)
+    assert len(res["samples"]) == 1
+    assert res["samples"][0]["pb"] == [[0.3, 0.2, 0.2, 0.6]]
+
+
+def test_pose_watch_фоновый_режим_удерживает_позу_пока_человек_в_кадре(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        def fake_infer(_np, _raw, _size, _thr, _mp=6, _pb=None, variant=None, _tracker=None):
+            return [{"box": [0.2, 0.1, 0.2, 0.7], "score": 0.85, "kpts": [[0.3, 0.2, 0.85]] * 17}], 0.01
+
+        monkeypatch.setattr(pose_watch, "_infer", fake_infer)
+        monkeypatch.setattr(pose_watch.pose, "available", lambda: True)
+        monkeypatch.setattr(pose_watch.pose, "available_models", lambda: ["accurate", "fast"])
+
+        class _Env:
+            async def run(self, fn, *args, **kwargs):
+                return fn(*args, **kwargs)
+
+        rec = SimpleNamespace(env=_Env(), pose_sem=asyncio.Semaphore(1), face_sem=asyncio.Semaphore(1))
+        ts = [time.time()]
+        present = [True]
+
+        def latest_raw():
+            ts[0] += 0.05
+            return b"raw", ts[0]
+
+        pipe = SimpleNamespace(
+            rec=rec,
+            plan=SimpleNamespace(id="cam1", detect=SimpleNamespace(params={"pose": {"enabled": True, "stepSec": 0.15, "tailSec": 0.5}})),
+            latest_raw=latest_raw,
+            recent_person_boxes=lambda _a: [[0.2, 0.1, 0.2, 0.7]],
+            person_present=lambda: present[0],
+            note_live_change=lambda: None,
+        )
+        pw = pose_watch.PoseWatch(pipe)  # type: ignore[arg-type]
+        pw.trigger()
+        await asyncio.sleep(0.6)
+        assert pw.live_items()
+        present[0] = False
+        pw.close()
+
+    asyncio.run(run())
+
+
+def test_video_pipeline_пишет_в_трек_время_захвата_кадра_и_обновляет_сидящего(tmp_path: Path) -> None:
+    from mega_home.core import video_pipeline
+
+    plan = SimpleNamespace(id="cam-cap", streams={}, record=None, detect=SimpleNamespace(params={"person": {"classes": {"person": [0]}}}))
+    pipe = video_pipeline.CameraPipeline(SimpleNamespace(publish=lambda *_a, **_kw: None), plan, tmp_path)
+    now_m = time.monotonic()
+    pipe._person_captured_at = now_m - 0.45  # noqa: SLF001
+    before_wall = time.time()
+    pipe._person_tracker.update([[0.2, 0.2, 0.2, 0.6]], now_m, 0.5, 5.0)  # noqa: SLF001
+    pipe._record_analytics()  # noqa: SLF001
+    rows = [r for r in pipe.analytics.take() if not r.get("m")]
+    assert len(rows) == 1
+    # Метка в треке сдвинута назад на возраст кадра (~450 мс), а не на момент после расчёта.
+    assert before_wall * 1000 - rows[0]["t"] >= 300.0

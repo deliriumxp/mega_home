@@ -20,6 +20,7 @@ MAX_PENDING = 4000
 MAX_WINDOW_S = 600.0
 MAX_SAMPLES = 2400
 META_EVERY_MS = 600_000
+PRE_WINDOW_MS = 10_000
 DUP_HOLD_MS = 1800
 EXTERNAL_RETAIN_DAYS = 7
 LOCAL_MAX_BYTES = 32 * 1024 * 1024
@@ -264,7 +265,7 @@ def read(root: Path | None, start_s: float, stop_s: float, pending: list[dict[st
                 if row.get("m"):
                     if meta_lookback <= t <= to_ms:
                         all_rows.append(row)
-                elif from_ms - 5000 <= t <= to_ms + 5000:
+                elif from_ms - PRE_WINDOW_MS <= t <= to_ms + 5000:
                     all_rows.append(row)
     if pending:
         all_rows.extend(pending)
@@ -273,6 +274,7 @@ def read(root: Path | None, start_s: float, stop_s: float, pending: list[dict[st
     recorded: set[str] = set()
     pose_model: str | None = None
     samples: list[dict[str, Any]] = []
+    pre_anchor: dict[str, Any] | None = None
     last_t = -1
     for row in all_rows:
         t = int(row.get("t") or 0)
@@ -284,12 +286,17 @@ def read(root: Path | None, start_s: float, stop_s: float, pending: list[dict[st
                 if isinstance(row.get("pm"), str):
                     pose_model = row["pm"]
             continue
+        if from_ms - PRE_WINDOW_MS <= t < from_ms - 2000:
+            pre_anchor = row
+            continue
         if from_ms - 2000 <= t <= to_ms + 2000:
             if t == last_t and samples:
                 samples[-1] = row
             else:
                 samples.append(row)
                 last_t = t
+    if pre_anchor is not None and (not samples or int(samples[0].get("t") or 0) > from_ms):
+        samples.insert(0, pre_anchor)
     if len(samples) > MAX_SAMPLES:
         step = len(samples) / float(MAX_SAMPLES)
         samples = [samples[int(i * step)] for i in range(MAX_SAMPLES)]

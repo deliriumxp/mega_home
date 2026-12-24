@@ -305,8 +305,8 @@ class PoseBoxTracker:
             return False
         for item in poses:
             kpts = item.get("kpts") or ()
-            good = sum(1 for p in kpts if p[2] >= 0.35)
-            if good < 5 or float(item.get("score") or 0.0) < 0.42:
+            good = sum(1 for p in kpts if p[2] >= 0.30)
+            if good < 4 or float(item.get("score") or 0.0) < 0.34:
                 return False
         return True
 

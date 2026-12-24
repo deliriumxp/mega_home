@@ -749,6 +749,12 @@ def test_размер_ядра_не_растёт_прикладной_логик
     `_av_frames`, отдача возраста кадра `personAgeMs`/`poseAgeMs` (`video_av.py`, `video_pipeline.py`, `pose_watch.py`),
     а также страховка перезапуска `sip_bridge.py`, блокировка пула `net_quality.py` и проверка `arm_sdot` в `native_nn.py`.
     Замер — 22 140; планка — +42.
+    ⚠ 22 182 → 22 281 (0.8.2, стабильность аналитики живого видео и архива, исправление утечки аудиопотока),
+    п. 2 закрытого списка — исключение аудиодорожки и защита от дубликатов потока в `video_av.py`,
+    запись реального времени захвата кадра и опорная точка окна в `analytics_track.py`/`video_pipeline.py`,
+    удержание фоновых поз при присутствии человека в `pose_watch.py`, сеансовый `AnalyzeTracker` с
+    гистерезисом удержания сидящих и сбросом на перемотке в `frame_analyze.py`/`recorder_events_api.py`.
+    Замер — 22 239; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 22182
+    assert total <= 22281

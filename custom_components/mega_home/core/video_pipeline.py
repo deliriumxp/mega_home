@@ -247,12 +247,25 @@ class CameraPipeline:
         if ev is not None:
             ev.set()
 
+    def person_present(self) -> bool:
+        return self._person_active or bool(self._person_tracker.current(time.monotonic()))
+
+    def _capture_wall_s(self, now_m: float, now_wall: float) -> float:
+        caps = [c for c in (self._person_captured_at, self.poses.captured_at if self.poses.bg_enabled else 0.0) if c > 0.0]
+        if not caps:
+            return now_wall
+        lag = min(max(0.0, now_m - max(caps)), 2.0)
+        at_s = now_wall - lag
+        last_ms = getattr(self.analytics, "_last_at_ms", 0)
+        return max(at_s, last_ms / 1000.0) if last_ms > 0 else at_s
+
     def _record_analytics(self) -> None:
         if not self.analytics.recorded_kinds:
             return
         now_m = time.monotonic()
+        now_wall = time.time()
         self.analytics.note(
-            time.time(),
+            self._capture_wall_s(now_m, now_wall),
             person_boxes=self._person_tracker.current(now_m) if self._people_enabled else None,
             face_boxes=self.faces.live_boxes() if self.faces.threshold is not None else None,
             faces=[
@@ -299,6 +312,8 @@ class CameraPipeline:
             self.poses.trigger(now)
         if self._person_tracker.update(norm, now, self._box_hold_s, self._box_ttl_s):
             self.note_live_change()
+        elif norm and self.analytics.recorded_kinds:
+            self._record_analytics()
 
     def live_detect(self, *, watch: bool = False, pose: bool = False, pose_model: str | None = None) -> dict[str, Any]:
         if watch:

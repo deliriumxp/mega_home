@@ -186,7 +186,7 @@ class PoseWatch:
                     if picked and picked[1] != last_stamp and time.time() - picked[1] < max(self.ttl_s, 5.0):
                         raw, last_stamp, frame_mono = picked
                         recent_boxes = getattr(self.pipe, "recent_person_boxes", None)
-                        pboxes = recent_boxes(min(self.step_s, 0.35)) if recent_boxes is not None else None
+                        pboxes = recent_boxes(max(self.step_s * 1.25, 0.65)) if recent_boxes is not None else None
                         t0 = time.monotonic()
                         variant = self.active_model()
                         extra: tuple[Any, ...] = (pboxes, variant, self._tracker) if pboxes is not None else (None, variant, self._tracker)
@@ -194,16 +194,23 @@ class PoseWatch:
                         elapsed = time.monotonic() - t0
                         host_load.spent(f"pose:{self.pipe.plan.id}", spent)
                 if items is not None:
-                    if time.monotonic() >= self._deadline():
+                    now_m = time.monotonic()
+                    if self.bg_enabled:
+                        person_on = getattr(self.pipe, "person_present", None)
+                        if items or (person_on is not None and person_on()):
+                            self._bg_until = max(self._bg_until, now_m + self.tail_s)
+                    if now_m >= self._deadline():
                         break
                     changed = bool(items) or bool(self._items)
                     self._items = items
-                    self._updated_at = time.monotonic()
+                    self._updated_at = now_m
                     self._captured_at = frame_mono if items else 0.0
-                    if items and self.bg_enabled:
-                        self._bg_until = max(self._bg_until, self._updated_at + self.tail_s)
                     if changed:
                         self._notify_live()
+                elif self.bg_enabled:
+                    person_on = getattr(self.pipe, "person_present", None)
+                    if person_on is not None and person_on():
+                        self._bg_until = max(self._bg_until, time.monotonic() + self.tail_s)
                 pause = max(self.step_s, elapsed * _MIN_PACE_MULT)
                 left = self._deadline() - time.monotonic()
                 if left <= 0.0:

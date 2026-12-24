@@ -139,7 +139,7 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
             out.append("pose")
         return out
 
-    pose_trackers: dict[str, pose.PoseBoxTracker] = {}
+    analyze_trackers: dict[str, frame_analyze.AnalyzeTracker] = {}
 
     async def analyze_kinds(_request: web.Request) -> web.Response:
         avail = frame_analyze.available_kinds()
@@ -203,15 +203,18 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
                     video_ts = v_num
             except ValueError:
                 video_ts = None
-        tracker: pose.PoseBoxTracker | None = None
-        if "pose" in kinds and video_ts is not None:
-            tkey = f"{cam or '_'}|{pose_variant}"
-            tracker = pose_trackers.get(tkey)
+        tracker: frame_analyze.AnalyzeTracker | None = None
+        if "person" in kinds or "pose" in kinds:
+            sid = request.query.get("sid", "")[:32]
+            tkey = f"{cam or '_'}|{pose_variant}|{sid}"
+            tracker = analyze_trackers.get(tkey)
             if tracker is None:
-                if len(pose_trackers) >= 16:
-                    pose_trackers.clear()
-                tracker = pose.PoseBoxTracker()
-                pose_trackers[tkey] = tracker
+                if len(analyze_trackers) >= 24:
+                    analyze_trackers.pop(next(iter(analyze_trackers)))
+                tracker = frame_analyze.AnalyzeTracker()
+                analyze_trackers[tkey] = tracker
+            if request.query.get("reset") in ("1", "true"):
+                tracker.reset()
         np = await recorder.env.run(nn.import_numpy)
         sem = getattr(recorder, "analyze_sem", recorder.face_sem)
         async with sem:
@@ -227,7 +230,7 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
                     pose_size=pipe.poses.size if pipe is not None else None,
                     pose_max_people=pipe.poses.max_people if pipe is not None else pose.DEFAULT_MAX_PEOPLE,
                     pose_variant=pose_variant,
-                    pose_tracker=tracker,
+                    tracker=tracker,
                     video_ts=video_ts,
                 )
                 data, spent = await recorder.env.run(fn)

@@ -14,6 +14,44 @@ from . import face, person, plate, pose
 
 MAX_FRAME_BYTES = 128 * 1024
 ALL_KINDS = ("person", "face", "plate", "pose")
+_TRACKER_MAX_IDLE_S = 4.0
+_TRACKER_MAX_JUMP_S = 2.5
+
+
+class AnalyzeTracker:
+    """Состояние трекинга рамок и поз между последовательными кадрами `POST /analyze-frame` одного сеанса."""
+
+    def __init__(self) -> None:
+        self.pose = pose.PoseBoxTracker()
+        self.prev_people: list[tuple[float, float, float, float]] = []
+        self.last_at = 0.0
+        self.last_vt: float | None = None
+
+    def reset(self) -> None:
+        self.pose.reset()
+        self.prev_people.clear()
+        self.last_at = 0.0
+        self.last_vt = None
+
+    def check_continuity(self, now: float, video_ts: float | None) -> None:
+        if self.last_at > 0.0 and now - self.last_at > _TRACKER_MAX_IDLE_S:
+            self.reset()
+            return
+        if video_ts is not None and self.last_vt is not None:
+            dv = video_ts - self.last_vt
+            if dv < -0.05 or dv > _TRACKER_MAX_JUMP_S:
+                self.reset()
+
+    def prev_people_px(self, img_w: int, img_h: int) -> tuple[tuple[float, float, float, float], ...]:
+        if not self.prev_people:
+            return ()
+        w, h = float(img_w), float(img_h)
+        return tuple((x * w, y * h, (x + bw) * w, (y + bh) * h) for x, y, bw, bh in self.prev_people)
+
+    def note_people_norm(self, boxes: list[list[float]], now: float, video_ts: float | None) -> None:
+        self.prev_people = [(float(b[0]), float(b[1]), float(b[2]), float(b[3])) for b in boxes if len(b) == 4]
+        self.last_at = now
+        self.last_vt = video_ts
 
 
 def _scale_face_tune(tune: Any, img_w: int) -> Any:
@@ -80,6 +118,7 @@ def analyze_jpeg(
     pose_max_people: int = pose.DEFAULT_MAX_PEOPLE,
     pose_variant: str | None = None,
     pose_tracker: pose.PoseBoxTracker | None = None,
+    tracker: AnalyzeTracker | None = None,
     video_ts: float | None = None,
 ) -> tuple[dict[str, Any], float]:
     """Прогнать запрошенные детекторы по одному JPEG-кадру (в исполнителе)."""
@@ -94,8 +133,12 @@ def analyze_jpeg(
     tracked_poses: list[dict[str, Any]] | None = None
     now_m = time.monotonic()
 
-    if want_pose and pose_tracker is not None:
-        predicted = pose_tracker.predict(now_m, video_ts=video_ts)
+    if tracker is not None:
+        tracker.check_continuity(now_m, video_ts)
+    active_pose_tracker = tracker.pose if tracker is not None else pose_tracker
+
+    if want_pose and active_pose_tracker is not None:
+        predicted = active_pose_tracker.predict(now_m, video_ts=video_ts)
         if predicted is not None:
             pose_model = pose.load(np, variant=pose_variant, size=pose_size)
             cand = pose.detect_poses(
@@ -103,17 +146,22 @@ def analyze_jpeg(
                 threshold=pose_threshold, max_people=pose_max_people,
                 person_boxes=predicted, tighten_box=True,
             )
-            if pose_tracker.valid(cand, len(predicted)):
-                pose_tracker.update(cand, now_m, full=False, video_ts=video_ts)
+            if active_pose_tracker.valid(cand, len(predicted)):
+                active_pose_tracker.update(cand, now_m, full=False, video_ts=video_ts)
                 tracked_poses = cand
+                pboxes_norm = [item["box"] for item in cand]
+                if tracker is not None:
+                    tracker.note_people_norm(pboxes_norm, now_m, video_ts)
                 if want_person:
-                    out["personBoxes"] = [item["box"] for item in cand]
+                    out["personBoxes"] = pboxes_norm
 
     if tracked_poses is None and (want_person or want_pose) and person.MODEL.is_file():
         variant = person_variant or ("fast" if pose._IS_ARM else "accurate")
         pmodel = person.load(np, variant=variant)
         found_people: list[tuple[float, float, float, float]] = []
         thr = min(person_threshold, pose_threshold) if want_pose else person_threshold
+        prev_px = tracker.prev_people_px(img_w, img_h) if tracker is not None else ()
+        keep_thr = max(0.18, min(thr - 0.05, thr * 0.56)) if prev_px else None
         person.detect_objects(
             np,
             pmodel,
@@ -123,16 +171,21 @@ def analyze_jpeg(
             people=found_people,
             people_all=True,
             scale_from=(img_w, img_h),
+            keep_threshold=keep_thr,
+            prev_people=prev_px,
         )
         pose_people = found_people
+        inv_w, inv_h = 1.0 / max(float(img_w), 1.0), 1.0 / max(float(img_h), 1.0)
+        pboxes_norm = [
+            [round(float(x0) * inv_w, 4), round(float(y0) * inv_h, 4),
+             round(float(x1 - x0) * inv_w, 4), round(float(y1 - y0) * inv_h, 4)]
+            for x0, y0, x1, y1 in found_people
+            if x1 > x0 and y1 > y0
+        ]
+        if tracker is not None:
+            tracker.note_people_norm(pboxes_norm, now_m, video_ts)
         if want_person:
-            inv_w, inv_h = 1.0 / max(float(img_w), 1.0), 1.0 / max(float(img_h), 1.0)
-            out["personBoxes"] = [
-                [round(float(x0) * inv_w, 4), round(float(y0) * inv_h, 4),
-                 round(float(x1 - x0) * inv_w, 4), round(float(y1 - y0) * inv_h, 4)]
-                for x0, y0, x1, y1 in found_people
-                if x1 > x0 and y1 > y0
-            ]
+            out["personBoxes"] = pboxes_norm
 
     if "face" in kinds and face.DET_MODEL.is_file() and face.REC_MODEL.is_file():
         res = face.recognize_jpeg(np, img_rgb, face_profiles, tune=_scale_face_tune(face_tune, img_w))
@@ -188,8 +241,8 @@ def analyze_jpeg(
                 max_people=pose_max_people,
                 person_boxes=pose_people,
             )
-            if pose_tracker is not None:
-                pose_tracker.update(found_poses, now_m, full=True, video_ts=video_ts)
+            if active_pose_tracker is not None:
+                active_pose_tracker.update(found_poses, now_m, full=True, video_ts=video_ts)
             out["poses"] = found_poses
 
     return out, time.thread_time() - t0

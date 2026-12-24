@@ -509,3 +509,36 @@ def test_pose_watch_живой_камеры_идёт_вне_фоновой_оч�
         pw.close()
 
     asyncio.run(_run())
+
+
+def test_analyze_tracker_удерживает_сидящего_через_keep_threshold_и_сбрасывается_на_перемотке(monkeypatch: Any) -> None:
+    from mega_home.core import person as person_mod
+
+    img = Image.new("RGB", (320, 180), (40, 40, 40))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG")
+    raw = buf.getvalue()
+
+    seen_keep: list[tuple[Any, Any]] = []
+
+    def fake_detect(_np: Any, _model: Any, _frame: Any, _classes: Any, **kw: Any) -> tuple[dict[str, Any], Any]:
+        seen_keep.append((kw.get("keep_threshold"), kw.get("prev_people")))
+        people = kw.get("people")
+        if isinstance(people, list):
+            people.append((64.0, 36.0, 128.0, 144.0))
+        return {}, _frame
+
+    monkeypatch.setattr(person_mod, "load", lambda *_a, **_kw: {})
+    monkeypatch.setattr(person_mod, "detect_objects", fake_detect)
+
+    tr = frame_analyze.AnalyzeTracker()
+    frame_analyze.analyze_jpeg(np, raw, {"person"}, tracker=tr, video_ts=10.0)
+    assert seen_keep[-1] == (None, ())
+
+    # Следующий кадр: передаётся keep_threshold и prev_people.
+    frame_analyze.analyze_jpeg(np, raw, {"person"}, tracker=tr, video_ts=10.5)
+    assert seen_keep[-1][0] is not None and len(seen_keep[-1][1]) == 1
+
+    # Перемотка (скачок video_ts назад): трекер сбрасывается.
+    frame_analyze.analyze_jpeg(np, raw, {"person"}, tracker=tr, video_ts=2.0)
+    assert seen_keep[-1] == (None, ())
