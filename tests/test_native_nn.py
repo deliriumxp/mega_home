@@ -423,3 +423,30 @@ def test_cha_и_winograd_без_паддинга_совпадают_с_numpy() -
     out_ref2 = nn.run_graph(np, g_wino, x2)[0]
     assert out_nat2.shape == out_ref2.shape == (48, 29, 61)
     assert np.allclose(out_nat2, out_ref2, atol=1e-4)
+
+
+def test_depthwise_5x5_и_3x3_без_паддинга_совпадают_с_numpy() -> None:
+    rng = np.random.default_rng(88)
+    # DW 5x5 s1 p2 + SiLU (слои RTMPose-t)
+    w5 = rng.normal(0.0, 0.2, size=(24, 1, 25)).astype(np.float32)
+    b5 = rng.normal(0.0, 0.1, size=(24, 1, 1)).astype(np.float32)
+    g5 = {
+        "ops": [
+            {"op": "conv", "in": [0], "out": 1, "s": 1, "p": [2, 2, 2, 2], "g": 24, "dw": w5, "dk": (5, 5), "bias": b5, "drop": ()},
+            {"op": "silu", "in": [1], "out": 2, "drop": (1,)},
+        ],
+        "outputs": [2],
+    }
+    p5 = native_nn.compile_graph(np, g5)
+    assert p5 is not None
+    x5 = rng.standard_normal((24, 32, 24)).astype(np.float32)
+    assert np.allclose(native_nn.run_graph(np, p5, x5)[0], nn.run_graph(np, g5, x5)[0], atol=1e-4, rtol=1e-4)
+
+    # DW 3x3 s2 p0 (слой OCR номеров)
+    w3 = rng.normal(0.0, 0.2, size=(32, 1, 9)).astype(np.float32)
+    b3 = rng.normal(0.0, 0.1, size=(32, 1, 1)).astype(np.float32)
+    g3 = {"ops": [{"op": "conv", "in": [0], "out": 1, "s": 2, "p": [0, 0, 0, 0], "g": 32, "dw": w3, "dk": (3, 3), "bias": b3, "drop": ()}], "outputs": [1]}
+    p3 = native_nn.compile_graph(np, g3)
+    assert p3 is not None
+    x3 = rng.standard_normal((32, 31, 63)).astype(np.float32)
+    assert np.allclose(native_nn.run_graph(np, p3, x3)[0], nn.run_graph(np, g3, x3)[0], atol=1e-4, rtol=1e-4)

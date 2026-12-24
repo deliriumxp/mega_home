@@ -215,7 +215,7 @@ def compile_graph(np: Any, graph: dict[str, Any]) -> dict[str, Any] | None:
     if eng is None:
         return None
     eng.ensure_sgemm()
-    return build_plan(np, graph)
+    return build_plan(np, graph, arm_sdot=bool(eng.cpu_flags & 4))
 
 
 def run_graph(np: Any, plan: dict[str, Any], x: Any, *, cpu_flags: int | None = None) -> list[Any]:

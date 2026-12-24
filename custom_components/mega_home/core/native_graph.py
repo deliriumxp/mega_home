@@ -87,22 +87,29 @@ def _bind_vec(np: Any, raw: Any, keep_refs: list[Any]) -> tuple[int, int]:
     return int(vec.ctypes.data), int(vec.size)
 
 
-def _pack_i8_weights(np: Any, cop: MegaOp, w2d: Any, keep_refs: list[Any]) -> None:
+def _pack_i8_weights(np: Any, cop: MegaOp, w2d: Any, keep_refs: list[Any], arm_sdot: bool = False) -> None:
     m_rows, k_cols = int(w2d.shape[0]), int(w2d.shape[1])
     wmax = np.maximum(np.max(np.abs(w2d), axis=1), 1e-8).astype(np.float32)
     wscale = np.ascontiguousarray(wmax / 127.0, dtype=np.float32)
     wq = np.clip(np.round(w2d / wscale[:, None]), -127, 127).astype(np.int8)
     wsum_scaled = np.ascontiguousarray(wq.astype(np.float32).sum(axis=1) * wscale, dtype=np.float32)
-    k8 = (k_cols + 7) & ~7
-    wq_pad = np.zeros((m_rows, k8), dtype=np.int8)
-    wq_pad[:, :k_cols] = wq
-    k_grp = 8 if _IS_ARM64 else 4
-    wq_packed = np.ascontiguousarray(wq_pad.reshape(m_rows // 4, 4, k8 // k_grp, k_grp).transpose(0, 2, 1, 3))
+    if _IS_ARM64 and not arm_sdot:
+        # Раскладка [M/4, K4/4, 4_k, 4_m] для микроядра 4x16 1K на ARMv8.0-A (Cortex-A53).
+        k4 = (k_cols + 3) & ~3
+        wq_pad = np.zeros((m_rows, k4), dtype=np.int8)
+        wq_pad[:, :k_cols] = wq
+        wq_packed = np.ascontiguousarray(wq_pad.reshape(m_rows // 4, 4, k4 // 4, 4).transpose(0, 2, 3, 1))
+    else:
+        k8 = (k_cols + 7) & ~7
+        wq_pad = np.zeros((m_rows, k8), dtype=np.int8)
+        wq_pad[:, :k_cols] = wq
+        k_grp = 8 if _IS_ARM64 else 4
+        wq_packed = np.ascontiguousarray(wq_pad.reshape(m_rows // 4, 4, k8 // k_grp, k_grp).transpose(0, 2, 1, 3))
     keep_refs.extend((wq_packed, wscale, wsum_scaled))
     cop.wq, cop.wscale, cop.wsum_scaled = wq_packed.ctypes.data, wscale.ctypes.data, wsum_scaled.ctypes.data
 
 
-def _pack_conv(np: Any, cop: MegaOp, item: dict[str, Any], keep_refs: list[Any], allow_i8: bool) -> None:
+def _pack_conv(np: Any, cop: MegaOp, item: dict[str, Any], keep_refs: list[Any], allow_i8: bool, arm_sdot: bool = False) -> None:
     cop.stride = int(item["s"])
     cop.pt, cop.pl, cop.pb, cop.pr = [int(v) for v in item["p"]]
     w_i8 = None
@@ -152,13 +159,13 @@ def _pack_conv(np: Any, cop: MegaOp, item: dict[str, Any], keep_refs: list[Any],
     keep_refs.append(w)
     cop.w = w.ctypes.data
     if w_i8 is not None:
-        _pack_i8_weights(np, cop, w_i8, keep_refs)
+        _pack_i8_weights(np, cop, w_i8, keep_refs, arm_sdot=arm_sdot)
     if "bias" in item:
         cop.b, _ = _bind_vec(np, item["bias"], keep_refs)
         cop.has_bias = 1
 
 
-def _pack_op(np: Any, cop: MegaOp, op_name: str, item: dict[str, Any], keep_refs: list[Any], allow_i8: bool) -> None:
+def _pack_op(np: Any, cop: MegaOp, op_name: str, item: dict[str, Any], keep_refs: list[Any], allow_i8: bool, arm_sdot: bool = False) -> None:
     if op_name in _STANDALONE_ACTS:
         cop.op, cop.act = _OP_CODES["act"], _ACT_CODES[op_name]
         if op_name == "prelu":
@@ -170,7 +177,7 @@ def _pack_op(np: Any, cop: MegaOp, op_name: str, item: dict[str, Any], keep_refs
     if act_name == "prelu":
         cop.act_w, cop.prelu_size = _bind_vec(np, item["act_w"], keep_refs)
     if op_name == "conv":
-        _pack_conv(np, cop, item, keep_refs, allow_i8)
+        _pack_conv(np, cop, item, keep_refs, allow_i8, arm_sdot=arm_sdot)
     elif op_name in ("maxpool", "avgpool"):
         cop.kh = cop.kw = int(item.get("k", 2))
         cop.stride = int(item["s"])
@@ -193,7 +200,7 @@ def _pack_op(np: Any, cop: MegaOp, op_name: str, item: dict[str, Any], keep_refs
             cop.has_bias = 1
 
 
-def build_plan(np: Any, graph: dict[str, Any]) -> dict[str, Any] | None:
+def build_plan(np: Any, graph: dict[str, Any], *, arm_sdot: bool = False) -> dict[str, Any] | None:
     raw_outs = list(graph.get("outputs") or ())
     fused = _fuse_ops(graph["ops"], set(raw_outs))
     if not fused or len(fused) >= 1024 or not raw_outs:
@@ -242,7 +249,7 @@ def build_plan(np: Any, graph: dict[str, Any]) -> dict[str, Any] | None:
         for k, tid in enumerate(in_tids):
             cop.in_tid[k], cop.in_slot[k] = tid, tid_to_slot[tid]
         cop.out_tid, cop.out_slot = out_tid, out_slot
-        _pack_op(np, cop, op_name, item, keep_refs, allow_i8=(in_tids[0] != 0 and out_tid not in outputs and "cct" not in graph))
+        _pack_op(np, cop, op_name, item, keep_refs, allow_i8=(in_tids[0] != 0 and out_tid not in outputs and "cct" not in graph), arm_sdot=arm_sdot)
 
     if next_slot > 64:
         return None
