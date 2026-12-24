@@ -7,7 +7,7 @@ import math
 import time
 from typing import TYPE_CHECKING, Any
 
-from . import host_load, nn, pose
+from . import host_load, nn, person, pose
 from .const import LOGGER
 
 if TYPE_CHECKING:
@@ -16,6 +16,9 @@ if TYPE_CHECKING:
 _DEFAULT_STEP_S = 0.5
 _DEFAULT_TTL_S = 4.0
 _DEFAULT_THR = 0.25
+_DEFAULT_CONFIRM_S = 1.2
+_DEFAULT_HOLD_S = 5.0
+_DEFAULT_SHOT_W = 480
 _MIN_PACE_MULT = 1.15
 _MOTION_WIN_S = 1.5
 
@@ -70,8 +73,12 @@ class PoseWatch:
         self.model_variant = raw_model if raw_model in pose.VARIANTS else "accurate"
         self.bg_enabled = bool(cfg.get("enabled")) and self.available
         self.tail_s = _num(cfg, "tailSec", 3.0, 0.5, 15.0)
+        self.confirm_s = _num(cfg, "confirmSec", _DEFAULT_CONFIRM_S, 0.2, 10.0)
+        self.hold_s = _num(cfg, "holdSec", _DEFAULT_HOLD_S, 1.0, 60.0)
+        self.shot_width = int(_num(cfg, "shotWidth", float(_DEFAULT_SHOT_W), 160, 1280))
         self._override_model: str | None = None
         self._tracker = pose.PoseBoxTracker()
+        self._postures: dict[str, dict[str, Any]] = {}
         w = int(_num(cfg, "width", 0, 0, 640))
         h = int(_num(cfg, "height", 0, 0, 480))
         self.size = (w, h) if (w >= 128 and h >= 96 and w % 32 == 0 and h % 32 == 0) else None
@@ -168,6 +175,60 @@ class PoseWatch:
         if note_pose is not None:
             note_pose(items, captured_at)
 
+    def _clear_postures(self, now_m: float) -> None:
+        emit = getattr(self.pipe, "emit", None)
+        for ev_name, st in list(self._postures.items()):
+            if st.get("active") and emit is not None:
+                ago = round(max(0.0, now_m - float(st.get("last") or now_m)), 2)
+                emit(ev_name, {ev_name: "stop", "ago": ago}, None)
+        self._postures.clear()
+
+    async def _update_postures(self, items: list[dict[str, Any]], raw: Any, now_m: float) -> None:
+        """События устойчивых поз (`pose_standing` / `pose_sitting` / `pose_lying`) для журнала и датчиков HA."""
+        if not self.bg_enabled:
+            return
+        emit = getattr(self.pipe, "emit", None)
+        if emit is None:
+            return
+        seen: dict[str, tuple[float, list[float]]] = {}
+        for item in items:
+            kind = pose.classify_pose(item.get("kpts"), item.get("box"))
+            ev_name = pose.POSE_EVENT_BY_KIND.get(kind or "")
+            if not ev_name:
+                continue
+            sc = float(item.get("score") or 0.0)
+            prev = seen.get(ev_name)
+            if prev is None or sc > prev[0]:
+                seen[ev_name] = (sc, list(item["box"]))
+        reset_gap = max(1.0, self.step_s * 3.0)
+        for ev_name, (sc, box) in seen.items():
+            st = self._postures.get(ev_name)
+            if st is None or (not st["active"] and now_m - st["last"] > reset_gap):
+                st = {"first": now_m, "last": now_m, "hits": 1, "active": False}
+                self._postures[ev_name] = st
+            else:
+                st["hits"] += 1
+                st["last"] = now_m
+            if not st["active"] and st["hits"] >= 2 and now_m - st["first"] >= self.confirm_s:
+                st["active"] = True
+                pic: bytes | None = None
+                if raw is not None and len(box) == 4:
+                    b4 = (box[0], box[1], box[0] + box[2], box[1] + box[3])
+                    try:
+                        pic = await self.pipe.rec.env.run(person.shot, raw, b4, person.MARGIN, self.shot_width, 80, (1, 1))
+                    except Exception:  # noqa: BLE001
+                        pic = None
+                emit(ev_name, {ev_name: "start", "score": round(sc, 3)}, ("image/jpeg", pic) if pic else None)
+        for ev_name, st in list(self._postures.items()):
+            if ev_name in seen:
+                continue
+            if st["active"] and now_m - st["last"] >= self.hold_s:
+                ago = round(max(0.0, now_m - st["last"]), 2)
+                emit(ev_name, {ev_name: "stop", "ago": ago}, None)
+                self._postures.pop(ev_name, None)
+            elif not st["active"] and now_m - st["last"] > reset_gap:
+                self._postures.pop(ev_name, None)
+
     def close(self) -> None:
         self._live_until = 0.0
         self._bg_until = 0.0
@@ -176,6 +237,7 @@ class PoseWatch:
         if self.task is not None:
             self.task.cancel()
             self.task = None
+        self._clear_postures(time.monotonic())
         if self._items:
             self._items = []
             self._note_analytics([], time.monotonic())
@@ -213,12 +275,14 @@ class PoseWatch:
                         fallback_shot = (hi[0], hi[1], time.monotonic())
                 elapsed = 0.0
                 items: list[dict[str, Any]] | None = None
+                used_raw: Any = None
                 frame_mono = 0.0
                 async with sem:
                     # Берём самый свежий кадр и области движения уже ПОСЛЕ входа в очередь нейросети.
                     picked = self._pick_local_frame() or fallback_shot
                     if picked and picked[1] != last_stamp and time.time() - picked[1] < max(self.ttl_s, 5.0):
                         raw, last_stamp, frame_mono = picked
+                        used_raw = raw
                         t0 = time.monotonic()
                         mboxes = self._recent_motion(t0)
                         variant = self.active_model()
@@ -241,6 +305,8 @@ class PoseWatch:
                     self._captured_at = frame_mono if items else 0.0
                     if items or had_prev:
                         self._note_analytics(items, frame_mono)
+                    if self.bg_enabled:
+                        await self._update_postures(items, used_raw, now_m)
                     if changed:
                         self._notify_live()
                 pause = max(self.step_s, elapsed * _MIN_PACE_MULT)
@@ -257,6 +323,7 @@ class PoseWatch:
                 self.task = None
             self._override_model = None
             self._tracker.reset()
+            self._clear_postures(time.monotonic())
             if self._items:
                 self._items = []
                 self._note_analytics([], time.monotonic())

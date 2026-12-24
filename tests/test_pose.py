@@ -409,6 +409,70 @@ def test_pose_tracked_подхватывает_нового_человека_п�
     assert calls[-1][1] == [[0.72, 0.15, 0.15, 0.4]]
 
 
+def test_classify_pose_отличает_стоит_сидит_лежит() -> None:
+    def blank() -> list[list[float]]:
+        return [[0.0, 0.0, 0.0] for _ in range(17)]
+
+    # Стоит: плечи сверху, таз посередине, колени и лодыжки вытянуты вертикально.
+    st = blank()
+    st[5], st[6] = [0.45, 0.20, 0.9], [0.55, 0.20, 0.9]
+    st[11], st[12] = [0.46, 0.45, 0.9], [0.54, 0.45, 0.9]
+    st[13], st[14] = [0.46, 0.65, 0.9], [0.54, 0.65, 0.9]
+    st[15], st[16] = [0.46, 0.85, 0.9], [0.54, 0.85, 0.9]
+    assert pose.classify_pose(st, [0.40, 0.10, 0.20, 0.78]) == "standing"
+
+    # Сидит: согнутые колени (< 130°).
+    sit = blank()
+    sit[5], sit[6] = [0.45, 0.25, 0.9], [0.53, 0.25, 0.9]
+    sit[11], sit[12] = [0.46, 0.50, 0.9], [0.52, 0.50, 0.9]
+    sit[13], sit[14] = [0.58, 0.52, 0.9], [0.60, 0.52, 0.9]
+    sit[15], sit[16] = [0.58, 0.74, 0.9], [0.60, 0.74, 0.9]
+    assert pose.classify_pose(sit, [0.42, 0.18, 0.22, 0.58]) == "sitting"
+
+    # Лежит: горизонтальный корпус и широкая рамка.
+    lie = blank()
+    lie[5], lie[6] = [0.25, 0.60, 0.9], [0.25, 0.64, 0.9]
+    lie[11], lie[12] = [0.55, 0.61, 0.9], [0.55, 0.65, 0.9]
+    lie[15], lie[16] = [0.80, 0.62, 0.9], [0.80, 0.65, 0.9]
+    assert pose.classify_pose(lie, [0.15, 0.54, 0.70, 0.20]) == "lying"
+
+
+def test_pose_watch_публикует_события_устойчивой_позы_с_гистерезисом() -> None:
+    async def run() -> None:
+        emitted: list[tuple[str, dict[str, Any]]] = []
+
+        class _Env:
+            async def run(self, fn: Any, *args: Any) -> Any:
+                return fn(*args)
+
+        pipe = SimpleNamespace(
+            rec=SimpleNamespace(env=_Env(), face_sem=asyncio.Semaphore(1), pose_sem=asyncio.Semaphore(1)),
+            plan=SimpleNamespace(id="cam-p", detect=SimpleNamespace(params={"pose": {"enabled": True, "confirmSec": 1.0, "holdSec": 4.0}})),
+            emit=lambda ev, data, _file: emitted.append((ev, data)),
+        )
+        pw = pose_watch.PoseWatch(pipe)  # type: ignore[arg-type]
+        kpts = [[0.0, 0.0, 0.0] for _ in range(17)]
+        kpts[5], kpts[6] = [0.25, 0.60, 0.9], [0.25, 0.64, 0.9]
+        kpts[11], kpts[12] = [0.55, 0.61, 0.9], [0.55, 0.65, 0.9]
+        items = [{"box": [0.15, 0.54, 0.70, 0.20], "score": 0.9, "kpts": kpts}]
+
+        await pw._update_postures(items, None, 100.0)  # noqa: SLF001
+        assert emitted == []  # один кадр не подтверждает событие
+        await pw._update_postures(items, None, 100.5)  # noqa: SLF001
+        assert emitted == []  # меньше confirmSec=1.0
+        await pw._update_postures(items, None, 101.1)  # noqa: SLF001
+        assert emitted == [("pose_lying", {"pose_lying": "start", "score": 0.9})]
+
+        # Короткое исчезновение (2 с < holdSec=4.0) не закрывает датчик.
+        await pw._update_postures([], None, 103.1)  # noqa: SLF001
+        assert len(emitted) == 1
+        # После holdSec — чистое закрытие `stop`.
+        await pw._update_postures([], None, 105.5)  # noqa: SLF001
+        assert emitted[-1][0] == "pose_lying" and emitted[-1][1]["pose_lying"] == "stop"
+
+    asyncio.run(run())
+
+
 def test_лёгкая_модель_поз_fast_загружается_в_megann_и_выдаёт_17_точек() -> None:
     assert pose.available_models() == ["accurate", "fast"]
     model = pose.load(np, variant="fast")

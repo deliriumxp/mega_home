@@ -78,8 +78,17 @@ class Mark:
         return out
 
 
-# Приоритет ярлыков для кадра события: распознанное лицо/номер > человек > животное > транспорт.
-_LABEL_PRIORITY = {"face": 4, "plate": 4, "person": 3, "animal": 2, "vehicle": 1}
+# Приоритет ярлыков для кадра события: распознанное лицо/номер > человек/лёжа > животное/поза > транспорт.
+_LABEL_PRIORITY = {
+    "face": 4,
+    "plate": 4,
+    "person": 3,
+    "pose_lying": 3,
+    "pose_sitting": 2,
+    "pose_standing": 2,
+    "animal": 2,
+    "vehicle": 1,
+}
 
 
 def _can_own_picture(mark: Mark, name: str) -> bool:

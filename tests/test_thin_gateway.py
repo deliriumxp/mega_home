@@ -773,6 +773,10 @@ def test_размер_ядра_не_растёт_прикладной_логик
     движению (`pose.py`, `pose_watch.py`), раздельные поканальные записи и маркеры ухода в `analytics_track.py`,
     `video_pipeline.py`, `face_watch.py`, `plate_watch.py` и параллельность очередей на x86 (`recorder.py`).
     Замер — 22 630; планка — +42.
+    ⚠ 22 672 → 22 819 (0.8.8, события устойчивых поз «стоит/сидит/лежит» для журнала и датчиков HA),
+    п. 2 закрытого списка — геометрическая классификация 17 точек COCO (`pose.py::classify_pose`),
+    гистерезис публикации событий `pose_standing`/`pose_sitting`/`pose_lying` с кадром (`pose_watch.py`),
+    приоритет ярлыков поз в `recorder_events.py`. Замер — 22 777; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 22672
+    assert total <= 22819

@@ -202,7 +202,7 @@ class CameraPipeline:
         if state == "start":
             if event == "person":
                 self._person_active = True
-            else:
+            elif not event.startswith("pose_"):
                 self._active_objects.add(event)
                 self.analytics.note_objects(time.time(), sorted(self._active_objects))
             if self.record is None and isinstance(frame, dict):
@@ -217,7 +217,7 @@ class CameraPipeline:
                 if time.monotonic() >= self._live_until:
                     if self._person_tracker.clear():
                         self.analytics.note_person(time.time(), [])
-            else:
+            elif not event.startswith("pose_"):
                 self._active_objects.discard(event)
                 self.analytics.note_objects(time.time(), sorted(self._active_objects))
             self._active_frames.pop(event, None)

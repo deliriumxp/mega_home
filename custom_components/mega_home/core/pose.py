@@ -21,6 +21,13 @@ from . import nn, person
 MODEL = Path(__file__).with_name("pose_model.npz")
 FAST_MODEL = Path(__file__).with_name("pose_fast_model.npz")
 VARIANTS = ("accurate", "fast")
+POSE_EVENT_BY_KIND: dict[str, str] = {
+    "standing": "pose_standing",
+    "sitting": "pose_sitting",
+    "lying": "pose_lying",
+}
+_KP_CLS = 0.42
+_ASPECT = 16.0 / 9.0
 _IS_ARM = platform.machine().lower() in ("aarch64", "arm64", "armv7l")
 DEFAULT_SIZE: tuple[int, int] = (192, 256)
 DEFAULT_MAX_PEOPLE = 4 if _IS_ARM else 6
@@ -217,6 +224,86 @@ def _pose_dup(a: dict[str, Any], b: dict[str, Any]) -> bool:
         if dists[len(dists) // 2] < 0.075:
             return True
     return False
+
+
+def _kp(kpts: Any, idx: int) -> tuple[float, float] | None:
+    if not isinstance(kpts, (list, tuple)) or idx >= len(kpts):
+        return None
+    p = kpts[idx]
+    if not isinstance(p, (list, tuple)) or len(p) < 3:
+        return None
+    x, y, c = float(p[0]), float(p[1]), float(p[2])
+    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(c)) or c < _KP_CLS:
+        return None
+    return min(max(x, 0.0), 1.0), min(max(y, 0.0), 1.0)
+
+
+def _mid_kp(a: tuple[float, float] | None, b: tuple[float, float] | None) -> tuple[float, float] | None:
+    if a is not None and b is not None:
+        return (a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5
+    return a if a is not None else b
+
+
+def _angle_deg(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+    v1x, v1y = (a[0] - b[0]) * _ASPECT, a[1] - b[1]
+    v2x, v2y = (c[0] - b[0]) * _ASPECT, c[1] - b[1]
+    denom = math.hypot(v1x, v1y) * math.hypot(v2x, v2y)
+    if denom < 1e-6:
+        return 180.0
+    cos_v = min(max((v1x * v2x + v1y * v2y) / denom, -1.0), 1.0)
+    return math.degrees(math.acos(cos_v))
+
+
+def classify_pose(kpts: Any, box: Any) -> str | None:
+    """Классификация позы (`standing` / `sitting` / `lying`) по 17 точкам COCO (та же геометрия, что в бандле)."""
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        return None
+    head = _kp(kpts, 0) or _mid_kp(_kp(kpts, 1), _kp(kpts, 2)) or _mid_kp(_kp(kpts, 3), _kp(kpts, 4))
+    l_sho, r_sho = _kp(kpts, 5), _kp(kpts, 6)
+    l_hip, r_hip = _kp(kpts, 11), _kp(kpts, 12)
+    l_kne, r_kne = _kp(kpts, 13), _kp(kpts, 14)
+    l_ank, r_ank = _kp(kpts, 15), _kp(kpts, 16)
+    sho, hip, kne, ank = _mid_kp(l_sho, r_sho), _mid_kp(l_hip, r_hip), _mid_kp(l_kne, r_kne), _mid_kp(l_ank, r_ank)
+
+    bw_px = float(box[2]) * _ASPECT
+    bh_px = max(float(box[3]), 1e-4)
+    ratio = bh_px / max(bw_px, 1e-4)
+    clipped_bottom = float(box[1]) + float(box[3]) >= 0.94
+
+    upper, lower = sho or head, ank or kne or hip
+    if sho and hip and ratio < 1.05:
+        dx, dy = abs(hip[0] - sho[0]) * _ASPECT, abs(hip[1] - sho[1])
+        if dx > 0.04 and dy < dx * 0.55:
+            return "lying"
+    if upper and lower and upper != lower and ratio < 0.85:
+        dx, dy = abs(lower[0] - upper[0]) * _ASPECT, abs(lower[1] - upper[1])
+        if dx > 0.06 and dy < dx * 0.55:
+            return "lying"
+
+    if not sho and not hip:
+        return None
+    torso_len = max(math.hypot((hip[0] - sho[0]) * _ASPECT, hip[1] - sho[1]), 0.03) if (sho and hip) else bh_px * 0.42
+
+    knee_angles: list[float] = []
+    if l_hip and l_kne and l_ank:
+        knee_angles.append(_angle_deg(l_hip, l_kne, l_ank))
+    if r_hip and r_kne and r_ank:
+        knee_angles.append(_angle_deg(r_hip, r_kne, r_ank))
+    if knee_angles and min(knee_angles) < 130.0:
+        return "sitting"
+
+    if hip and ank:
+        return "sitting" if (ank[1] - hip[1]) < torso_len * 0.85 else "standing"
+    if hip and kne:
+        if (kne[1] - hip[1]) < torso_len * 0.55:
+            return "sitting"
+        if clipped_bottom:
+            return None
+        return "sitting" if ratio < 1.35 else "standing"
+
+    if sho and hip and not clipped_bottom:
+        return "sitting" if ratio < 1.5 else "standing"
+    return None
 
 
 def _dedup_poses(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
