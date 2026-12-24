@@ -918,3 +918,25 @@ def test_пауза_отменяет_ждущую_перемотку(tmp_path: P
 
     count, paused = asyncio.run(asyncio.wait_for(scenario(), 10))
     assert count == 1 and paused is True
+
+
+def test_планирование_перемотки_выполняет_одну_общую_пробу_куска(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mega_home.core import recorder_api
+    from mega_home.core.mkv_probe import SegmentProbe
+
+    world = _World(tmp_path, monkeypatch)
+    # Используем штатные пробы (без тестовых подмен), чтобы проверить объединение в один вызов `probe_segment`.
+    sessions = rs.PlaybackSessions(world.recorder, lambda: 4321)
+    probe_calls: list[Path] = []
+
+    async def fake_probe(_rec: Any, path: Path, **_kw: Any) -> SegmentProbe:
+        probe_calls.append(path)
+        return SegmentProbe(has_video=True, video_start=0.0, has_audio=False, keyframes=(0.0, 2.0, 4.0), codec_known=True)
+
+    monkeypatch.setattr(recorder_api, "probe_segment", fake_probe)
+
+    sid, _stream, start = asyncio.run(sessions.open("onvif-aa", BASE + 25))
+    assert len(probe_calls) == 1
+    assert start == pytest.approx(BASE + 24.0)  # ключевой кадр 4.0 до offset=5.0
+    assert sessions.sessions[sid].audio is False
+    asyncio.run(sessions.close_all())

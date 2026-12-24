@@ -295,17 +295,29 @@ async def has_video(recorder: Recorder, path: Any) -> bool:
     return (await probe_segment(recorder, path)).has_video
 
 
+def keyframe_from_probe(probe: SegmentProbe, offset: float) -> float:
+    base = probe.video_start if probe.video_start is not None else 0.0
+    keys = [k - base for k in probe.keyframes]
+    low = max(offset - KEYFRAME_LOOKBACK_S, 0.0)
+    before = [k for k in keys if low <= k <= offset + 0.05]
+    return max(max(before), 0.0) if before else offset
+
+
+def video_start_from_probe(probe: SegmentProbe) -> float:
+    return probe.video_start if probe.video_start is not None else 0.0
+
+
+def has_audio_from_probe(probe: SegmentProbe) -> bool:
+    return True if probe.has_audio is None else probe.has_audio
+
+
 async def keyframe_before(recorder: Recorder, path: Any, offset: float) -> float:
     """Время (секунды от начала видео куска) ближайшего ключевого кадра не позже `offset`."""
     try:
         probe = await probe_segment(recorder, path)
     except OSError:
         return offset
-    base = probe.video_start if probe.video_start is not None else 0.0
-    keys = [k - base for k in probe.keyframes]
-    low = max(offset - KEYFRAME_LOOKBACK_S, 0.0)
-    before = [k for k in keys if low <= k <= offset + 0.05]
-    return max(max(before), 0.0) if before else offset
+    return keyframe_from_probe(probe, offset)
 
 
 # Сохранено для прямого импорта в существующих тестах и сессиях.
@@ -315,8 +327,7 @@ _keyframe_before = keyframe_before
 async def video_start(recorder: Recorder, path: Any) -> float:
     """Метка первого кадра видео в куске (секунды файла); не узнали — 0, начало файла."""
     try:
-        probe = await probe_segment(recorder, path)
-        return probe.video_start if probe.video_start is not None else 0.0
+        return video_start_from_probe(await probe_segment(recorder, path))
     except OSError:
         return 0.0
 
@@ -324,10 +335,9 @@ async def video_start(recorder: Recorder, path: Any) -> float:
 async def has_audio(recorder: Recorder, path: Any) -> bool:
     """Годится ли звук куска для просмотра. Не узнали — годится: так играли и раньше."""
     try:
-        probe = await probe_segment(recorder, path)
+        return has_audio_from_probe(await probe_segment(recorder, path))
     except OSError:
         return True
-    return True if probe.has_audio is None else probe.has_audio
 
 
 def _refused(text: str) -> web.Response:

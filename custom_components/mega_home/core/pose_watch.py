@@ -205,6 +205,10 @@ class PoseWatch:
                     self._items = items
                     self._updated_at = now_m
                     self._captured_at = frame_mono if items else 0.0
+                    if items and self.bg_enabled:
+                        note_pose = getattr(self.pipe, "note_pose_analytics", None)
+                        if note_pose is not None:
+                            note_pose(items, frame_mono)
                     if changed:
                         self._notify_live()
                 pause = max(self.step_s, elapsed * _MIN_PACE_MULT)

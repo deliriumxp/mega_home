@@ -761,6 +761,12 @@ def test_размер_ядра_не_растёт_прикладной_логик
     `video_pipeline.py`, отсечение вложенных дублей рамок и слабых/перекрывающихся скелетов в `person.py`,
     `pose.py` и `live_boxes.py`.
     Замер — 22 347; планка — +42.
+    ⚠ 22 389 → 22 504 (0.8.6, ускорение чтения трека аналитики, честное время захвата поз и одна проба куска),
+    п. 2 закрытого списка — двоичный поиск по байтовому смещению в суточном `analytics.jsonl` и слияние
+    одновременных снимков каналов (`analytics_track.py`), независимая запись поз с их реальным временем
+    захвата (`pose_watch.py`, `video_pipeline.py`) и единая проба `probe_segment` при планировании перемотки
+    (`recorder_session.py`, `recorder_api.py`).
+    Замер — 22 462; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 22389
+    assert total <= 22504

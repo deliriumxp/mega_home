@@ -1,7 +1,8 @@
 """Единый компактный трек аналитики камеры (люди, лица, номера, позы) для точного воспроизведения в архиве.
 
-Пишет снимки активных детекторов с точным временем кадра (мс UTC) в `<камера>/<день>/analytics.jsonl`.
-В тишине ничего не пишется; память ограничена (`MAX_PENDING`), сброс на диск — периодически сторожем и при остановке.
+Пишет сырые снимки активных детекторов с точным временем захвата кадра (мс UTC) в
+`<камера>/<день>/analytics.jsonl`. В тишине ничего не пишется; память ограничена (`MAX_PENDING`),
+чтение окна в крупных файлах идёт двоичным поиском по смещению без сканирования всех суток.
 """
 
 from __future__ import annotations
@@ -24,7 +25,12 @@ PRE_WINDOW_MS = 10_000
 DUP_HOLD_MS = 1800
 EXTERNAL_RETAIN_DAYS = 7
 LOCAL_MAX_BYTES = 32 * 1024 * 1024
+# Порог размера суточного файла, выше которого включается двоичный поиск по смещению (вместо чтения всего файла).
+_BSEARCH_MIN_BYTES = 64 * 1024
+_BSEARCH_BACK_BYTES = 16 * 1024
+_TAIL_SCAN_SLACK_MS = 60_000
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_T_BYTES_RE = re.compile(rb'"t"\s*:\s*(\d+)')
 
 
 def _r3(v: float) -> float:
@@ -110,6 +116,8 @@ class AnalyticsTrack:
         self._last_meta_ms = 0
         self._last_meta_day = ""
         self._last_sig = ""
+        self._last_pose_sig = ""
+        self._last_pose_ms = 0
         self._last_at_ms = 0
         self._had_active = False
 
@@ -134,6 +142,25 @@ class AnalyticsTrack:
         if not self.recorded_kinds:
             return
         self._maybe_meta(int((now_s if now_s is not None else time.time()) * 1000))
+
+    def note_poses(self, at_s: float, poses: Any) -> None:
+        """Записать сырые позы с их реальным временем захвата кадра `at_s` (независимо от частоты рамок людей)."""
+        if "pose" not in self.recorded_kinds:
+            return
+        pl = _compact_poses(poses)
+        if not pl:
+            return
+        t_ms = int(at_s * 1000)
+        self._maybe_meta(t_ms)
+        sig = json.dumps(pl, separators=(",", ":"), ensure_ascii=False)
+        if sig == self._last_pose_sig and abs(t_ms - self._last_pose_ms) < DUP_HOLD_MS:
+            return
+        self._had_active = True
+        self._last_pose_sig = sig
+        self._last_pose_ms = t_ms
+        if t_ms > self._last_at_ms:
+            self._last_at_ms = t_ms
+        self._push({"t": t_ms, "p": pl})
 
     def note(
         self,
@@ -165,6 +192,8 @@ class AnalyticsTrack:
                 return
             self._had_active = False
             self._last_sig = ""
+            self._last_pose_sig = ""
+            t_ms = max(t_ms, self._last_at_ms + 1)
             self._last_at_ms = t_ms
             self._push({"t": t_ms})
             return
@@ -188,7 +217,8 @@ class AnalyticsTrack:
             return
         self._had_active = True
         self._last_sig = sig
-        self._last_at_ms = t_ms
+        if t_ms > self._last_at_ms:
+            self._last_at_ms = t_ms
         self._push({"t": t_ms, **payload})
 
     def pending_count(self) -> int:
@@ -208,8 +238,11 @@ def append(root: Path, rows: list[dict[str, Any]]) -> None:
     """Дописать строки трека по дням UTC (`<root>/<YYYY-MM-DD>/analytics.jsonl`)."""
     if not rows:
         return
+    # Сортируем буфер перед записью, чтобы позы, доехавшие с чуть более ранним временем захвата,
+    # ложились в файл в монотонном порядке для двоичного поиска.
+    ordered = sorted(rows, key=lambda r: int(r.get("t") or 0))
     by_day: dict[str, list[str]] = {}
-    for row in rows:
+    for row in ordered:
         t_ms = int(row.get("t") or 0)
         if t_ms <= 0:
             continue
@@ -237,6 +270,90 @@ def _days_between(start_s: float, stop_s: float) -> list[str]:
     return days
 
 
+def _extract_t(raw: bytes) -> int | None:
+    m = _T_BYTES_RE.search(raw)
+    return int(m.group(1)) if m else None
+
+
+def _seek_window_start(fh: Any, size: int, min_t: int) -> int:
+    """Двоичный поиск байтового смещения первой строки с `t >= min_t` в суточном JSONL."""
+    lo, hi = 0, size
+    while lo < hi:
+        mid = (lo + hi) // 2
+        fh.seek(mid)
+        if mid > 0:
+            fh.readline()
+        pos = fh.tell()
+        if pos >= size:
+            hi = mid
+            continue
+        line = fh.readline()
+        if not line:
+            hi = mid
+            continue
+        t = _extract_t(line)
+        if t is None or t >= min_t:
+            hi = mid
+        else:
+            lo = fh.tell()
+    return max(0, lo - _BSEARCH_BACK_BYTES)
+
+
+def _read_day_rows(path: Path, meta_lookback: int, from_ms: int, to_ms: int, out: list[dict[str, Any]]) -> None:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return
+    if size <= 0:
+        return
+    sample_lo = from_ms - PRE_WINDOW_MS
+    sample_hi = to_ms + 5000
+    stop_t = sample_hi + _TAIL_SCAN_SLACK_MS
+    try:
+        with path.open("rb") as fh:
+            if size > _BSEARCH_MIN_BYTES:
+                start_off = _seek_window_start(fh, size, meta_lookback)
+                fh.seek(start_off)
+                if start_off > 0:
+                    fh.readline()
+            for raw in fh:
+                if not raw or raw == b"\n":
+                    continue
+                t_fast = _extract_t(raw)
+                if t_fast is not None:
+                    if t_fast > stop_t:
+                        break
+                    if t_fast < meta_lookback:
+                        continue
+                    is_meta = b'"m":' in raw or b'"m" :' in raw
+                    if not is_meta and (t_fast < sample_lo or t_fast > sample_hi):
+                        continue
+                try:
+                    row = json.loads(raw.decode("utf-8", errors="ignore"))
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                t = int(row.get("t") or 0)
+                if row.get("m"):
+                    if meta_lookback <= t <= to_ms:
+                        out.append(row)
+                elif sample_lo <= t <= sample_hi:
+                    out.append(row)
+    except OSError:
+        return
+
+
+def _merge_same_ts(prev: dict[str, Any], cur: dict[str, Any]) -> dict[str, Any]:
+    """Слить две записи с одинаковой миллисекундой (например, рамка человека и поза одного кадра)."""
+    # Явный пустой маркер ухода не смешиваем со старым содержимым — он заменяет строку.
+    if len(cur) == 1 and "t" in cur:
+        return cur
+    if len(prev) == 1 and "t" in prev:
+        return cur
+    return {**prev, **cur}
+
+
 def read(root: Path | None, start_s: float, stop_s: float, pending: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Прочитать трек аналитики в окне `[start_s, stop_s]` и определить записанные слои на этом отрезке."""
     from_ms = int(round(start_s * 1000))
@@ -246,27 +363,8 @@ def read(root: Path | None, start_s: float, stop_s: float, pending: list[dict[st
     if root is not None and root.is_dir():
         for day in _days_between(start_s, stop_s):
             path = root / day / FILE
-            if not path.is_file():
-                continue
-            try:
-                text = path.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            for line in text.splitlines():
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                t = int(row.get("t") or 0)
-                if row.get("m"):
-                    if meta_lookback <= t <= to_ms:
-                        all_rows.append(row)
-                elif from_ms - PRE_WINDOW_MS <= t <= to_ms + 5000:
-                    all_rows.append(row)
+            if path.is_file():
+                _read_day_rows(path, meta_lookback, from_ms, to_ms, all_rows)
     if pending:
         all_rows.extend(pending)
     all_rows.sort(key=lambda r: int(r.get("t") or 0))
@@ -291,7 +389,7 @@ def read(root: Path | None, start_s: float, stop_s: float, pending: list[dict[st
             continue
         if from_ms - 2000 <= t <= to_ms + 2000:
             if t == last_t and samples:
-                samples[-1] = row
+                samples[-1] = _merge_same_ts(samples[-1], row)
             else:
                 samples.append(row)
                 last_t = t

@@ -266,6 +266,14 @@ class CameraPipeline:
         lag = min(max(0.0, now_m - max(caps)), 2.0) if caps else 0.0
         return max(now_wall - lag, min_s)
 
+    def note_pose_analytics(self, pose_items: list[dict[str, Any]], captured_at: float) -> None:
+        """Записать свежие позы в трек аналитики с их точным временем захвата кадра (не отбрасывая на медленном ARM)."""
+        if not pose_items or not self.poses.bg_enabled or "pose" not in self.analytics.recorded_kinds:
+            return
+        now_m = time.monotonic()
+        lag = min(max(0.0, now_m - captured_at), 2.0) if captured_at > 0.0 else 0.0
+        self.analytics.note_poses(time.time() - lag, pose_items)
+
     def _record_analytics(self) -> None:
         if not self.analytics.recorded_kinds:
             return

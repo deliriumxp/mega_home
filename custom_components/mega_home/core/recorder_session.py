@@ -219,6 +219,7 @@ class PlaybackSessions:
     ) -> None:
         self.rec, self.port = recorder, port
         self.spawn: Spawn = spawn or asyncio.create_subprocess_exec
+        self._custom_probes = keyframe is not None or audio is not None or start is not None
         self.keyframe: Keyframe = keyframe or _default_keyframe
         self.audio: AudioProbe = audio or _default_audio
         self.start: VideoStart = start or _default_start
@@ -380,14 +381,24 @@ class PlaybackSessions:
         if found is None:
             return None
         run, inpoint = found
-        audio_on = session.audio if session.audio is not None and run[0][2] == session.audio_path else await self.audio(self.rec, run[0][2])
-        if inpoint > 0:
-            inpoint = await self.keyframe(self.rec, run[0][2], inpoint)
-        # ⚠ Видео куска не с начала файла (застывшие метки звука, `has_audio`): ffconcat отсчитывает кусок от начала
-        # файла и его длину — по последней метке, и запись вставала на часы. Тогда каждому куску — своё начало видео и
-        # длина по индексу; список короче, чтобы не ждать проб всех кусков: доиграли — следующий.
-        # ⚠ Режим решает СДВИГ первого куска, а не число кусков: у живого края в списке бывает один кусок.
-        starts = [await self.start(self.rec, run[0][2])]
+        head_path = run[0][2]
+        if self._custom_probes:
+            audio_on = session.audio if session.audio is not None and head_path == session.audio_path else await self.audio(self.rec, head_path)
+            if inpoint > 0:
+                inpoint = await self.keyframe(self.rec, head_path, inpoint)
+            starts = [await self.start(self.rec, head_path)]
+        else:
+            # Одна проба куска вместо трёх отдельных stat()+probe_segment на каждую перемотку (особенно критично для NAS).
+            from .recorder_api import has_audio_from_probe, keyframe_from_probe, probe_segment, video_start_from_probe  # noqa: PLC0415
+            try:
+                head_probe = await probe_segment(self.rec, head_path)
+                audio_on = session.audio if session.audio is not None and head_path == session.audio_path else has_audio_from_probe(head_probe)
+                if inpoint > 0:
+                    inpoint = keyframe_from_probe(head_probe, inpoint)
+                starts = [video_start_from_probe(head_probe)]
+            except OSError:
+                audio_on = session.audio if session.audio is not None and head_path == session.audio_path else True
+                starts = [0.0]
         shifted = starts[0] > OFFSET_S
         if shifted:
             run = run[:OFFSET_PIECES]

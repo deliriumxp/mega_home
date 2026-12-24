@@ -270,3 +270,60 @@ def test_video_pipeline_не_пишет_устаревшую_позу_в_стр�
     assert len(rows) == 1
     assert rows[0]["pb"] == [[0.3, 0.7, 0.14, 0.3]]
     assert "p" not in rows[0]
+
+
+def test_analytics_read_двоичный_поиск_в_крупном_суточном_файле(tmp_path: Path) -> None:
+    """Суточный файл крупнее _BSEARCH_MIN_BYTES читается двоичным поиском без потерь метаданных и окна."""
+    t_base = 1_798_095_600.0
+    day = analytics_track.day_of(t_base)
+    day_dir = tmp_path / day
+    day_dir.mkdir(parents=True)
+    lines: list[str] = []
+    # ~180 КБ данных за 3 часа (каждую секунду снимок, метаданные каждые 10 минут).
+    for sec in range(0, 3 * 3600, 3):
+        t_ms = int((t_base + sec) * 1000)
+        if sec % 600 == 0:
+            lines.append(f'{{"m":1,"t":{t_ms},"k":["person","pose"],"pm":"fast"}}\n')
+        lines.append(f'{{"t":{t_ms},"pb":[[0.123,0.234,0.345,0.456]],"p":[{{"b":[0.123,0.234,0.345,0.456],"s":0.9,"k":[[0.2,0.3,0.9]]}}]}}\n')
+    path = day_dir / analytics_track.FILE
+    path.write_text("".join(lines), encoding="utf-8")
+    assert path.stat().st_size > analytics_track._BSEARCH_MIN_BYTES  # noqa: SLF001
+
+    win_from = t_base + 7200.0  # ровно через 2 часа
+    win_to = win_from + 120.0
+    res = analytics_track.read(tmp_path, win_from, win_to)
+    assert res["recordedKinds"] == ["person", "pose"]
+    assert res["poseModel"] == "fast"
+    # В окне 120 с + поля ±2 с при шаге 3 с: ровно ~41–42 строки, не все 3600.
+    assert 38 <= len(res["samples"]) <= 45
+    assert res["samples"][0]["t"] >= int((win_from - 10.0) * 1000)
+    assert res["samples"][-1]["t"] <= int((win_to + 2.0) * 1000)
+
+
+def test_video_pipeline_пишет_позу_с_её_временем_захвата_даже_если_рамки_людей_ушли_вперёд(tmp_path: Path) -> None:
+    from mega_home.core import video_pipeline
+
+    plan = SimpleNamespace(
+        id="cam-pose-ts",
+        streams={},
+        record=None,
+        detect=SimpleNamespace(params={"person": {"classes": {"person": [0]}}, "pose": {"enabled": True}}),
+    )
+    pipe = video_pipeline.CameraPipeline(SimpleNamespace(publish=lambda *_a, **_kw: None), plan, tmp_path)
+    pipe.poses.bg_enabled = True
+    pipe.analytics.recorded_kinds = ["person", "pose"]
+
+    now_m = time.monotonic()
+    # Рамка человека обновилась 0.05 с назад, а поза доехала с кадра 0.35 с назад — оба канала пишутся со своим временем.
+    pipe._person_captured_at = now_m - 0.05  # noqa: SLF001
+    pipe._person_tracker.update([[0.3, 0.2, 0.2, 0.6]], now_m, 0.5, 5.0)  # noqa: SLF001
+    pipe._record_analytics()  # noqa: SLF001
+    pipe.note_pose_analytics(
+        [{"box": [0.22, 0.2, 0.2, 0.6], "score": 0.88, "kpts": [[0.32, 0.3, 0.9]] * 17}],
+        now_m - 0.35,
+    )
+    rows = [r for r in pipe.analytics.take() if not r.get("m")]
+    assert len(rows) == 2
+    pose_row = next(r for r in rows if "p" in r)
+    person_row = next(r for r in rows if "pb" in r)
+    assert person_row["t"] - pose_row["t"] >= 200
