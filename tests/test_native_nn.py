@@ -501,3 +501,31 @@ def test_слияние_concat_shuffle2_и_zerocopy_slice_совпадают_с_
     got_i8 = native_nn.run_graph(np, plan, x)[0]
     assert np.allclose(got_fp, ref, atol=2e-4, rtol=1e-4)
     assert _cos_sim(got_i8, ref) > 0.995
+
+
+@pytest.mark.parametrize(("stride", "h", "w"), [(1, 11, 12), (1, 9, 19), (1, 7, 35), (2, 16, 24), (2, 17, 37), (2, 16, 48)])
+def test_int8_свёртка_3x3_p1_разные_ширины_и_шаги_совпадают_с_numpy(stride: int, h: int, w: int) -> None:
+    rng = np.random.default_rng(131 + stride * 10 + w)
+    # Проверяем однострочные края (ow>=16) и многострочную упаковку (ow<16, некратное ow) для прямого 3x3 int8.
+    w0 = rng.normal(0.0, 0.2, size=(16, 3)).astype(np.float32)
+    w3 = rng.normal(0.0, 0.15, size=(32, 16 * 9)).astype(np.float32)
+    b3 = rng.normal(0.0, 0.1, size=(32, 1, 1)).astype(np.float32)
+    w_out = rng.normal(0.0, 0.2, size=(4, 32)).astype(np.float32)
+    graph = {
+        "ops": [
+            {"op": "conv", "in": [0], "out": 1, "s": 1, "p": [0, 0, 0, 0], "w1": w0},
+            {"op": "relu", "in": [1], "out": 2},
+            {"op": "conv", "in": [2], "out": 3, "s": stride, "p": [1, 1, 1, 1], "g": 1, "w2": w3, "k": (3, 3), "bias": b3},
+            {"op": "silu", "in": [3], "out": 4},
+            {"op": "conv", "in": [4], "out": 5, "s": 1, "p": [0, 0, 0, 0], "w1": w_out},
+        ],
+        "outputs": [5],
+    }
+    plan = native_nn.compile_graph(np, graph)
+    assert plan is not None and plan["c_ops"][1].wq is not None
+    x = rng.normal(size=(3, h, w)).astype(np.float32)
+    ref = nn.run_graph(np, graph, x)[0]
+    got_fp = native_nn.run_graph(np, plan, x, cpu_flags=0)[0]
+    got_i8 = native_nn.run_graph(np, plan, x)[0]
+    assert np.allclose(got_fp, ref, atol=2e-4, rtol=1e-4)
+    assert _cos_sim(got_i8, ref) > 0.995
