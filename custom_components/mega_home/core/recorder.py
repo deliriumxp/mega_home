@@ -344,8 +344,8 @@ class Recorder:
                 analytics_track.clean_root,
                 self.env.path("mega_home_analytics"),
                 now,
-                retain_days=analytics_track.EXTERNAL_RETAIN_DAYS,
-                max_bytes=analytics_track.LOCAL_MAX_BYTES,
+                analytics_track.EXTERNAL_RETAIN_DAYS,
+                analytics_track.LOCAL_MAX_BYTES,
             )
 
     async def _run_pipelines(self, record_on: bool) -> None:

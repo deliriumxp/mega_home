@@ -302,7 +302,7 @@ def read(root: Path | None, start_s: float, stop_s: float, pending: list[dict[st
     }
 
 
-def clean_root(root: Path, now_s: float, *, retain_days: int = EXTERNAL_RETAIN_DAYS, max_bytes: int = 0) -> None:
+def clean_root(root: Path, now_s: float, retain_days: int = EXTERNAL_RETAIN_DAYS, max_bytes: int = 0) -> None:
     """Удалить дни трека аналитики старше `retain_days` и подрезать по `max_bytes`, если задан потолок."""
     if not root.is_dir():
         return
