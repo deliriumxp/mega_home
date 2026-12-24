@@ -1234,3 +1234,45 @@ def test_уборка_возвращает_метрики_диска_и_срез
     assert cam_st["retainDays"] == camera.spec.retain_days
     assert cam_st["stored"]["segments"] == 5
     assert cam_st["stored"]["bytes"] == 500
+
+
+def test_day_bundle_отдаёт_дни_участки_активность_и_превью_одним_запросом(tmp_path: Path) -> None:
+    from mega_home.core import activity
+
+    base = rec.epoch_of("20261023T120000")
+    assert base is not None
+    _segment(tmp_path, "onvif-aa", base)
+    _segment(tmp_path, "onvif-aa", base + 60)
+    day_dir = tmp_path / "onvif-aa" / "2026-10-23"
+    (day_dir / "preview").mkdir(parents=True, exist_ok=True)
+    (day_dir / "preview" / "120000-600000.mp4").write_bytes(b"p" * 100)
+    activity.append(day_dir, [(int(base), 0.42)])
+    recorder_damage.append(day_dir, base + 100, base + 110)
+    camera = _camera(tmp_path)
+    recorder = camera.rec
+    (tmp_path / ".cache").mkdir(exist_ok=True)
+
+    async def scenario() -> tuple[dict, int]:
+        runner = await start_api(recorder)
+        try:
+            async with TestClient(TestServer(runner.app)) as client:
+                bundle = await (
+                    await client.get(f"/day-bundle?camera=onvif-aa&from={base}&to={base + 3600}&offset=0")
+                ).json()
+                foreign = (await client.get(f"/day-bundle?camera=chuzhaya&from={base}&to={base + 3600}")).status
+                return bundle, foreign
+        finally:
+            await runner.cleanup()
+            services.unregister(rec.SERVICE)
+
+    bundle, foreign = asyncio.run(scenario())
+    ms = int(base * 1000)
+    assert foreign == 404
+    assert bundle["days"] == ["2026-10-23"]
+    assert bundle["segments"] == [[ms, ms + 10_000], [ms + 60_000, ms + 70_000]]
+    assert bundle["damaged"] == [[ms + 100_000, ms + 110_000]]
+    assert bundle["step"] == activity.STEP_S
+    assert bundle["activity"] == [[ms, 0.42]]
+    assert bundle["previews"] == [[ms, ms + 600_000]]
+    assert bundle["live"] is None
+    assert bundle["overview"] == []

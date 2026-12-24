@@ -58,6 +58,7 @@ async def start_api(recorder: Recorder) -> web.AppRunner:
     app[_RECORDER] = recorder
     app.router.add_get("/days", _days)
     app.router.add_get("/segments", _segments)
+    app.router.add_get("/day-bundle", _day_bundle)
     app.router.add_get("/frame", _frame)
     app.router.add_get("/previews", _previews)
     app.router.add_get("/preview", _preview)
@@ -138,24 +139,46 @@ def _number(request: web.Request, name: str, default: float | None = None) -> fl
         raise web.HTTPBadRequest(text=f'{{"error": "нет числа {name}"}}', content_type="application/json") from err
 
 
+def _days_data(index: SegmentIndex, offset: float) -> list[str]:
+    return sorted({day_of(edge + offset) for _name, first, last in index.days() for edge in (first, last)})
+
+
+async def _segments_data(recorder: Recorder, index: SegmentIndex, start: float, stop: float) -> dict[str, Any]:
+    merged = index.spans(start, stop, JOIN_GAP_S)
+    day_names = sorted({day_of(start), day_of(stop)} | {day_of(at) for at in range(int(start), int(stop), 86400)})
+    days = [index.root / d for d in day_names]
+    return {"segments": merged, "damaged": await recorder.env.run(recorder_damage.read, days, start, stop)}
+
+
 async def _days(request: web.Request) -> web.Response:
     """Дни с записью. `offset` (секунды к UTC) — сутки по стенным часам объекта: каталоги дней
     в хранилище — UTC, и сутки зрителя захватывают два соседних."""
     _camera_id, index = await _index(request)
-    offset = _number(request, "offset", 0.0)
-    days = {day_of(edge + offset) for _name, first, last in index.days() for edge in (first, last)}
-    return web.json_response({"days": sorted(days)})
+    return web.json_response({"days": _days_data(index, _number(request, "offset", 0.0))})
 
 
 async def _segments(request: web.Request) -> web.Response:
     """Участки записи в окне `from`..`to` (секунды): `[[начало мс, конец мс], …]`."""
     _camera_id, index = await _index(request)
-    start, stop = _number(request, "from"), _number(request, "to")
-    merged = index.spans(start, stop, JOIN_GAP_S)
     # Повреждённые участки (дом 0.6.14+, `recorder_damage.py`): лента жильца красит их, просмотр туда не встаёт.
-    day_names = sorted({day_of(start), day_of(stop)} | {day_of(at) for at in range(int(start), int(stop), 86400)})
-    days = [index.root / d for d in day_names]
-    return web.json_response({"segments": merged, "damaged": await request.app[_RECORDER].env.run(recorder_damage.read, days, start, stop)})
+    return web.json_response(await _segments_data(request.app[_RECORDER], index, _number(request, "from"), _number(request, "to")))
+
+
+async def _day_bundle(request: web.Request) -> web.Response:
+    """Дни, участки, активность и превью окна `from`..`to` за один запрос (вместо четырёх походов)."""
+    recorder: Recorder = request.app[_RECORDER]
+    cid, index = await _index(request)
+    camera = _sink(recorder, cid)
+    if not camera.previews.loaded:
+        await recorder.env.run(camera.previews.load)
+    start, stop = _number(request, "from"), _number(request, "to")
+    offset = _number(request, "offset", 0.0)
+    segs, act, prev = await asyncio.gather(
+        _segments_data(recorder, index, start, stop),
+        _activity_data(recorder, cid, camera, start, stop),
+        _previews_data(camera, start, stop),
+    )
+    return web.json_response({"days": _days_data(index, offset), **segs, **act, **prev})
 
 
 async def _which(recorder: Recorder, name: str) -> str | None:
@@ -407,11 +430,7 @@ async def _preview_index(request: web.Request) -> Any:
     return camera
 
 
-async def _previews(request: web.Request) -> web.Response:
-    """Куски превью-видео в окне `from`..`to` (секунды): `[[начало мс, конец мс], …]` и идущий
-    (`live`: `[начало мс, конец мс по последней записи]` или null) — `recorder_preview.py`."""
-    camera = await _preview_index(request)
-    start, stop = _number(request, "from"), _number(request, "to")
+async def _previews_data(camera: RecordSink, start: float, stop: float) -> dict[str, Any]:
     pieces = [[int(b * 1000), int((b + n) * 1000)] for b, n in camera.previews.between(start, stop)]
     current = await camera.rec.env.run(camera.preview.current) if camera.preview is not None else None
     live = None
@@ -422,9 +441,16 @@ async def _previews(request: web.Request) -> web.Response:
             stamp = 0.0
         if stamp > start and current[0] < stop:
             live = [int(current[0] * 1000), int(stamp * 1000)]
-    # Обзор суток (дом 0.6.3+, `recorder_overview.py`): `[первый кадр мс, конец мс, шаг с, идёт ли]`.
     overview = camera.rec.overviews.listed(camera, start, stop)
-    return web.json_response({"previews": pieces, "live": live, "overview": overview})
+    return {"previews": pieces, "live": live, "overview": overview}
+
+
+async def _previews(request: web.Request) -> web.Response:
+    """Куски превью-видео в окне `from`..`to` (секунды): `[[начало мс, конец мс], …]` и идущий
+    (`live`: `[начало мс, конец мс по последней записи]` или null) — `recorder_preview.py`."""
+    camera = await _preview_index(request)
+    # Обзор суток (дом 0.6.3+, `recorder_overview.py`): `[первый кадр мс, конец мс, шаг с, идёт ли]`.
+    return web.json_response(await _previews_data(camera, _number(request, "from"), _number(request, "to")))
 
 
 async def _overview(request: web.Request) -> web.StreamResponse:
@@ -446,19 +472,23 @@ async def _state(request: web.Request) -> web.Response:
     return web.json_response({"now": time.time(), **recorder.state()})
 
 
+async def _activity_data(recorder: Recorder, cid: str, camera: RecordSink, start: float, stop: float) -> dict[str, Any]:
+    # Лента спрашивает по суткам; окно шире недели — не её вопрос, и обход дней им не раздуть.
+    stop = min(stop, start + 7 * 86400)
+    days = sorted({day_of(start), day_of(stop)} | {day_of(at) for at in range(int(start), int(stop), 86400)})
+    rows = dict(await recorder.env.run(lambda: [row for day in days for row in activity.read(camera.index.root / day, start, stop)]))
+    rows.update(recorder.pending_activity(cid, start, stop))
+    return {"step": activity.STEP_S, "activity": [[b * 1000, round(v, 4)] for b, v in sorted(rows.items())]}
+
+
 async def _activity(request: web.Request) -> web.Response:
     """Сила движения в окне `from`..`to` (секунды): `[[начало корзины мс, доля], …]` по `step` секунд —
     записанные ряды суток и ещё не записанные корзины детектора (`activity.py`)."""
     recorder: Recorder = request.app[_RECORDER]
     cid = _camera(request)
-    camera = _sink(recorder, cid)
-    start = _number(request, "from")
-    # Лента спрашивает по суткам; окно шире недели — не её вопрос, и обход дней им не раздуть.
-    stop = min(_number(request, "to"), start + 7 * 86400)
-    days = sorted({day_of(start), day_of(stop)} | {day_of(at) for at in range(int(start), int(stop), 86400)})
-    rows = dict(await recorder.env.run(lambda: [row for day in days for row in activity.read(camera.index.root / day, start, stop)]))
-    rows.update(recorder.pending_activity(cid, start, stop))
-    return web.json_response({"step": activity.STEP_S, "activity": [[b * 1000, round(v, 4)] for b, v in sorted(rows.items())]})
+    return web.json_response(
+        await _activity_data(recorder, cid, _sink(recorder, cid), _number(request, "from"), _number(request, "to"))
+    )
 
 
 async def _preview(request: web.Request) -> web.StreamResponse:
