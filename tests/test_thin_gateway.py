@@ -777,6 +777,10 @@ def test_размер_ядра_не_растёт_прикладной_логик
     п. 2 закрытого списка — геометрическая классификация 17 точек COCO (`pose.py::classify_pose`),
     гистерезис публикации событий `pose_standing`/`pose_sitting`/`pose_lying` с кадром (`pose_watch.py`),
     приоритет ярлыков поз в `recorder_events.py`. Замер — 22 777; планка — +42.
+    ⚠ 22 819 → 22 862 (0.8.9, удержание активных поз в декодере и отдельные метки поз в архиве),
+    п. 2 закрытого списка — учёт активных/подтверждающихся поз в `AvReader` и `PoseWatch._deadline`
+    (`pose_watch.py`, `video_pipeline.py`) и открытие отдельной метки архива для поз без окна движения
+    (`recorder_events.py`). Замер — 22 820; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 22819
+    assert total <= 22862
