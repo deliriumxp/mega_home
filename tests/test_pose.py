@@ -816,23 +816,83 @@ def test_pose_box_tracker_не_теряет_стоящего_при_refresh_ever
     tracker.update([pose_a], 15.0, full=True)
     assert tracker.predict(17.0, stationary=False) is not None
 
-    # 3) Защита от вечного фантома: на шаге stationary_verify_every=2 идёт сверка YOLOX и фантом снимается.
+    # 3) Защита от вечного фантома: слабые кадры (0.26 < strong_score) на шаге stationary_verify_every=2
+    # вызывают точечную сверку YOLOX и фантом снимается; при этом уверенный сидящий (0.65, ≥6 точек ≥0.40) YOLOX не требует.
     tracker.update([pose_a], 20.0, full=True)
     mode = "phantom"
     p1, _ = pose.detect_poses_tracked(np, {}, img, tracker, now=22.0, stationary=True, stationary_verify_every=2)
-    assert len(p1) == 1  # шаг 1: ещё кроп
+    assert len(p1) == 1  # шаг 1: слабый кроп (weak_hits=1)
+    # На шаге 2 (weak_hits+1 == 2 >= 2) вызывается YOLOX → пусто → misses=1 (удерживается до miss_limit=2).
     p2, _ = pose.detect_poses_tracked(np, {}, img, tracker, now=24.0, stationary=True, stationary_verify_every=2)
-    assert len(p2) == 1  # шаг 2: кроп
-    # На шаге 3 (_since_stat_verify == 2 >= 2) вызывается YOLOX → пусто → misses=1.
-    pose.detect_poses_tracked(np, {}, img, tracker, now=26.0, stationary=True, stationary_verify_every=2)
+    assert len(p2) == 1
     assert seen_mboxes[-1][0] is None and seen_mboxes[-1][1] is not None
     assert tracker._tracks[0]["misses"] == 1  # noqa: SLF001
     # add_tracks добавляет далёкого нового B, не обнуляя misses=1 у A; но близкого (быстро шагнувший A) заменяет на месте без дубля!
     tracker.add_tracks([pose_b])
-    assert tracker._tracks[0]["misses"] == 1 and tracker._tracks[1]["misses"] == 0  # noqa: SLF001
+    assert sorted(tr.misses for tr in tracker._tracks) == [0, 1]  # noqa: SLF001
     shifted_a = mk_pose(0.32)
     tracker.add_tracks([shifted_a])
-    assert len(tracker._tracks) == 2 and tracker._tracks[0]["misses"] == 0  # noqa: SLF001
+    assert len(tracker._tracks) == 2 and all(tr.misses == 0 for tr in tracker._tracks)  # noqa: SLF001
+
+
+def test_pose_tracker_удерживает_сидящего_спиной_без_yolox_не_раздувает_слабую_рамку_и_не_сливает_соседей(monkeypatch: Any) -> None:
+    tracker = pose.PoseBoxTracker(refresh_every=3, max_age_s=1.2, stationary_max_age_s=10.0, miss_limit=2)
+    img = Image.new("RGB", (320, 180), (40, 40, 40))
+
+    def mk_pose(x: float, y: float, w: float, h: float, sc: float, n_good: int = 12) -> dict[str, Any]:
+        kpts = [[x + w * (0.2 + 0.6 * (i % 3) / 2), y + h * (0.1 + 0.8 * (i // 3) / 5), sc if i < n_good else 0.1] for i in range(17)]
+        return {"box": [x, y, w, h], "score": sc, "kpts": kpts}
+
+    yolox_calls = 0
+    weak_mode = False
+
+    def fake_detect(_np: Any, _model: Any, _frame: Any, **kw: Any) -> list[dict[str, Any]]:
+        nonlocal yolox_calls
+        if kw.get("person_boxes") is None:
+            yolox_calls += 1
+            return []  # YOLOX «слеп» к сидящему спиной к камере.
+        if weak_mode:
+            # Слабый кадр: 5 точек на уровне 0.32 (< 0.35 → kpts_box откатывается на crop_box, не раздувая его).
+            pbox = kw["person_boxes"][0]
+            return [mk_pose(pbox[0], pbox[1], pbox[2], pbox[3], 0.32, n_good=5)]
+        return [mk_pose(0.05, 0.25, 0.10, 0.34, 0.62, n_good=12)]
+
+    monkeypatch.setattr(pose, "detect_poses", fake_detect)
+    tracker.update([mk_pose(0.05, 0.25, 0.10, 0.34, 0.62, n_good=12)], 10.0, full=True)
+
+    # 1) Уверенный сидящий (0.62, 12 точек) держится 10 шагов подряд без единого вызова YOLOX.
+    for step in range(1, 11):
+        out, used = pose.detect_poses_tracked(np, {}, img, tracker, now=10.0 + step * 2.0, stationary=True, stationary_verify_every=3)
+        assert used and len(out) == 1
+    assert yolox_calls == 0
+
+    # 2) Слабые кадры не раздувают crop_box до размеров расширенного predicted кропа.
+    init_w, init_h = tracker.track_boxes()[0][2], tracker.track_boxes()[0][3]
+    weak_mode = True
+    pose.detect_poses_tracked(np, {}, img, tracker, now=32.0, stationary=True, stationary_verify_every=5)
+    pose.detect_poses_tracked(np, {}, img, tracker, now=34.0, stationary=True, stationary_verify_every=5)
+    assert tracker.track_boxes()[0][2] <= init_w + 0.015 and tracker.track_boxes()[0][3] <= init_h + 0.015
+
+    # 3) Соседи за столом переговорки (расстояние 0.10, без перекрытия) не сливаются в один трек.
+    tracker.reset()
+    seat_a = mk_pose(0.20, 0.25, 0.07, 0.20, 0.85)
+    seat_b = mk_pose(0.30, 0.25, 0.07, 0.20, 0.85)
+    tracker.update([seat_a], 40.0, full=True)
+    tracker.add_tracks([seat_b], 40.5, max_people=2)
+    assert len(tracker.current_poses()) == 2
+    # Подтверждение через YOLOX сбрасывает weak_hits; ушедший трек не перепрыгивает на подтверждённого соседа.
+    narrow = mk_pose(0.60, 0.25, 0.03, 0.10, 0.40, n_good=6)
+    tracker.reset()
+    tracker.update([narrow], 50.0, full=True)
+    tracker._tracks[0].weak_hits = 4  # noqa: SLF001
+    tracker._tracks[0].update_from_pose(narrow, 51.0, full_box=narrow["box"], strong=False)  # noqa: SLF001
+    assert tracker._tracks[0].weak_hits == 0  # noqa: SLF001
+    # finish_step не отдаёт подтверждённого соседа ушедшему треку.
+    tracker.reset()
+    tracker.update([seat_a, seat_b], 60.0, full=True)
+    conf, pending = [tracker._tracks[0]], [tracker._tracks[1]]  # noqa: SLF001
+    tracker.finish_step(conf, pending, [seat_a], 61.0, min_score=0.24, strong_score=0.48)
+    assert len(tracker._tracks) == 2 and tracker._tracks[1].misses == 1  # noqa: SLF001
 
 
 def test_pose_watch_не_ломает_step_s_от_частых_pulse_и_подтверждает_позу_в_stationary(monkeypatch: Any) -> None:

@@ -12,11 +12,18 @@ from __future__ import annotations
 
 import math
 import platform
-import time
 from pathlib import Path
 from typing import Any
 
-from . import nn, person
+from . import nn, person, pose_tracker
+from .pose_tracker import (
+    PoseBoxTracker,
+    PoseTrack,
+    dedup_poses as _dedup_poses,
+    kpts_box as _kpts_box,
+    pose_dup as _pose_dup,
+    uncovered_motion as _uncovered_motion,
+)
 
 MODEL = Path(__file__).with_name("pose_model.npz")
 FAST_MODEL = Path(__file__).with_name("pose_fast_model.npz")
@@ -33,8 +40,6 @@ DEFAULT_SIZE: tuple[int, int] = (192, 256)
 DEFAULT_MAX_PEOPLE = 4 if _IS_ARM else 6
 _PERSON_VARIANT = "fast" if _IS_ARM else "accurate"
 _PAD_SCALE = 1.25
-_TRACK_EXPAND = 1.18
-_TRACK_MAX_VEL = 0.18
 
 
 def available_models() -> list[str]:
@@ -165,24 +170,6 @@ def _decode_heatmap(np: Any, hm: Any, stride: float) -> tuple[Any, Any, Any]:
     return (ix.astype(np.float32) + dx) * stride, (iy.astype(np.float32) + dy) * stride, conf
 
 
-def _kpts_box(kpts: list[list[float]], fallback: list[float]) -> list[float]:
-    """Плотная нормализованная рамка вокруг уверенных ключевых точек (не раздувается на трекинге)."""
-    pts = [(p[0], p[1]) for p in kpts if p[2] >= 0.35]
-    if len(pts) < 4:
-        return fallback
-    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
-    bw, bh = max(x1 - x0, 0.04), max(y1 - y0, 0.08)
-    pad_x, pad_top, pad_bot = bw * 0.18, bh * 0.14, bh * 0.08
-    nx0 = max(0.0, x0 - pad_x)
-    ny0 = max(0.0, y0 - pad_top)
-    nx1 = min(1.0, x1 + pad_x)
-    ny1 = min(1.0, y1 + pad_bot)
-    if nx1 - nx0 < 0.03 or ny1 - ny0 < 0.06:
-        return fallback
-    return [round(nx0, 4), round(ny0, 4), round(nx1 - nx0, 4), round(ny1 - ny0, 4)]
-
-
 def _normalize_person_boxes(raw_boxes: list[Any], w_px: int, h_px: int) -> list[tuple[float, float, float, float]]:
     out: list[tuple[float, float, float, float]] = []
     for box in raw_boxes:
@@ -198,32 +185,6 @@ def _normalize_person_boxes(raw_boxes: list[Any], w_px: int, h_px: int) -> list[
         if px1 - px0 >= 8.0 and py1 - py0 >= 8.0:
             out.append((px0, py0, px1, py1))
     return out
-
-
-def _pose_dup(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    """Проверить, описывают ли два скелета одного и того же человека (по пересечению рамок или общим суставам)."""
-    ba, bb = a["box"], b["box"]
-    ox = max(0.0, min(ba[0] + ba[2], bb[0] + bb[2]) - max(ba[0], bb[0]))
-    oy = max(0.0, min(ba[1] + ba[3], bb[1] + bb[3]) - max(ba[1], bb[1]))
-    inter = ox * oy
-    if inter > 0.0:
-        area_a = ba[2] * ba[3]
-        area_b = bb[2] * bb[3]
-        union = area_a + area_b - inter
-        min_area = min(area_a, area_b)
-        if (union > 0.0 and inter / union >= 0.35) or (min_area > 0.0 and inter / min_area >= 0.60):
-            return True
-    ka, kb = a.get("kpts") or (), b.get("kpts") or ()
-    dists = [
-        math.hypot(pa[0] - pb[0], pa[1] - pb[1])
-        for pa, pb in zip(ka, kb)
-        if pa[2] >= 0.35 and pb[2] >= 0.35
-    ]
-    if len(dists) >= 3:
-        dists.sort()
-        if dists[len(dists) // 2] < 0.075:
-            return True
-    return False
 
 
 def _kp(kpts: Any, idx: int) -> tuple[float, float] | None:
@@ -340,41 +301,6 @@ def classify_pose(kpts: Any, box: Any) -> str | None:
     return None
 
 
-def _dedup_poses(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if len(results) <= 1:
-        return results
-    kept: list[dict[str, Any]] = []
-    for item in sorted(results, key=lambda r: -float(r.get("score") or 0.0)):
-        if any(_pose_dup(item, other) for other in kept):
-            continue
-        kept.append(item)
-    return kept
-
-
-def _uncovered_motion(motion_boxes: list[Any] | None, tracked_boxes: list[list[float]]) -> list[list[float]]:
-    """Области движения, не перекрытые текущими ведомыми скелетами (вход нового человека в кадр)."""
-    if not motion_boxes:
-        return []
-    out: list[list[float]] = []
-    for mb in motion_boxes:
-        if not isinstance(mb, (list, tuple)) or len(mb) != 4:
-            continue
-        mx, my, mw, mh = float(mb[0]), float(mb[1]), float(mb[2]), float(mb[3])
-        area = mw * mh
-        if area <= 0.0:
-            continue
-        covered = False
-        for tb in tracked_boxes:
-            ox = max(0.0, min(mx + mw, tb[0] + tb[2]) - max(mx, tb[0]))
-            oy = max(0.0, min(my + mh, tb[1] + tb[3]) - max(my, tb[1]))
-            if ox * oy / area >= 0.30:
-                covered = True
-                break
-        if not covered:
-            out.append([mx, my, mw, mh])
-    return out
-
-
 def detect_poses(
     np: Any,
     model: dict[str, Any],
@@ -455,211 +381,6 @@ def detect_poses(
     return _dedup_poses(results)
 
 
-class PoseBoxTracker:
-    """Трекинг рамок людей по точкам скелета с прогнозом скорости и удержанием неподвижных людей."""
-
-    def __init__(
-        self,
-        *,
-        refresh_every: int = 5,
-        max_age_s: float = 1.2,
-        stationary_max_age_s: float | None = None,
-        miss_limit: int = 1,
-    ) -> None:
-        self.refresh_every = max(1, int(refresh_every))
-        self.max_age_s = float(max_age_s)
-        self.stationary_max_age_s = float(stationary_max_age_s) if stationary_max_age_s is not None else self.max_age_s
-        self.miss_limit = max(1, int(miss_limit))
-        self._tracks: list[dict[str, Any]] = []
-        self._last_at = 0.0
-        self._last_vt: float | None = None
-        self._since_full = 0
-        self._since_stat_verify = 0
-
-    def reset(self) -> None:
-        self._tracks.clear()
-        self._last_at = 0.0
-        self._last_vt = None
-        self._since_full = 0
-        self._since_stat_verify = 0
-
-    def track_boxes(self) -> list[list[float]]:
-        return [list(tr["box"]) for tr in self._tracks]
-
-    def current_poses(self) -> list[dict[str, Any]]:
-        return _dedup_poses([tr["pose"] for tr in self._tracks if tr.get("pose") is not None])
-
-    def add_tracks(self, newcomers: list[dict[str, Any]]) -> None:
-        """Добавить новых людей или перехватить быстро сместившийся пропущенный трек без дубля и сброса чужих `misses`."""
-        for item in newcomers:
-            box = _kpts_box(item.get("kpts") or [], item["box"])
-            cx, cy = box[0] + box[2] * 0.5, box[1] + box[3] * 0.5
-            # Если рядом есть трек с пропуском (`misses > 0`) — человек быстро шагнул за край кропа: заменяем его на месте.
-            missed_i, missed_d = -1, 0.45
-            for idx, tr in enumerate(self._tracks):
-                if int(tr.get("misses") or 0) <= 0:
-                    continue
-                tb = tr["box"]
-                d = math.hypot(cx - (tb[0] + tb[2] * 0.5), cy - (tb[1] + tb[3] * 0.5))
-                if d < missed_d:
-                    missed_i, missed_d = idx, d
-            if missed_i >= 0:
-                self._tracks[missed_i] = {"box": box, "vx": 0.0, "vy": 0.0, "misses": 0, "pose": item}
-                continue
-            if any(math.hypot(cx - (tr["box"][0] + tr["box"][2] * 0.5), cy - (tr["box"][1] + tr["box"][3] * 0.5)) < 0.25 for tr in self._tracks):
-                continue
-            self._tracks.append({"box": box, "vx": 0.0, "vy": 0.0, "misses": 0, "pose": item})
-
-    def predict(self, now: float, *, video_ts: float | None = None, stationary: bool = False) -> list[list[float]] | None:
-        if not self._tracks:
-            return None
-        if video_ts is not None and self._last_vt is not None:
-            dv = video_ts - self._last_vt
-            if dv < -0.05 or dv > self.max_age_s:
-                self.reset()
-                return None
-        unified = video_ts is None and (stationary or self.miss_limit > 1)
-        age_limit = self.stationary_max_age_s if unified else self.max_age_s
-        dt = now - self._last_at
-        if dt > age_limit:
-            return None
-        if not unified and self._since_full >= self.refresh_every:
-            return None
-        damped = stationary or dt > self.max_age_s
-        expand = 1.26 if damped else _TRACK_EXPAND
-        out: list[list[float]] = []
-        for tr in self._tracks:
-            box, vx, vy = tr["box"], (0.0 if damped else tr["vx"]), (0.0 if damped else tr["vy"])
-            cx = min(max(box[0] + box[2] * 0.5 + vx * 0.7, 0.02), 0.98)
-            cy = min(max(box[1] + box[3] * 0.5 + vy * 0.7, 0.02), 0.98)
-            bw = min(box[2] * expand + abs(vx) * 0.4, 1.0)
-            bh = min(box[3] * expand + abs(vy) * 0.4, 1.0)
-            x0, y0 = max(0.0, cx - bw * 0.5), max(0.0, cy - bh * 0.5)
-            x1, y1 = min(1.0, cx + bw * 0.5), min(1.0, cy + bh * 0.5)
-            if x1 - x0 >= 0.04 and y1 - y0 >= 0.06:
-                out.append([round(x0, 4), round(y0, 4), round(x1 - x0, 4), round(y1 - y0, 4)])
-        return out or None
-
-    def valid(self, poses: list[dict[str, Any]], expected: int, *, min_score: float = 0.34) -> bool:
-        if len(poses) != expected:
-            return False
-        for item in poses:
-            if not self.valid_item(item, min_score=min_score):
-                return False
-        return True
-
-    def valid_item(self, item: dict[str, Any], *, min_score: float = 0.34) -> bool:
-        kpts = item.get("kpts") or ()
-        kp_floor = min(0.30, min_score)
-        good = sum(1 for p in kpts if p[2] >= kp_floor)
-        return good >= 4 and float(item.get("score") or 0.0) >= min_score
-
-    def update(
-        self,
-        poses: list[dict[str, Any]],
-        now: float,
-        *,
-        full: bool,
-        video_ts: float | None = None,
-    ) -> None:
-        prev = self._tracks
-        used: set[int] = set()
-        next_tracks: list[dict[str, Any]] = []
-        for item in poses:
-            kpts = item.get("kpts") or []
-            box = _kpts_box(kpts, item["box"])
-            cx, cy = box[0] + box[2] * 0.5, box[1] + box[3] * 0.5
-            best_i, best_d = -1, 0.30
-            for idx, tr in enumerate(prev):
-                if idx in used:
-                    continue
-                pbox = tr["box"]
-                d = math.hypot(cx - (pbox[0] + pbox[2] * 0.5), cy - (pbox[1] + pbox[3] * 0.5))
-                if d < best_d:
-                    best_i, best_d = idx, d
-            vx = vy = 0.0
-            if best_i >= 0:
-                used.add(best_i)
-                pbox = prev[best_i]["box"]
-                vx = min(max(cx - (pbox[0] + pbox[2] * 0.5), -_TRACK_MAX_VEL), _TRACK_MAX_VEL)
-                vy = min(max(cy - (pbox[1] + pbox[3] * 0.5), -_TRACK_MAX_VEL), _TRACK_MAX_VEL)
-            next_tracks.append({"box": box, "vx": vx, "vy": vy, "misses": 0, "pose": item})
-        self._tracks = next_tracks
-        self._last_at = now
-        self._last_vt = video_ts
-        self._since_full = 0 if full else self._since_full + 1
-        if full:
-            self._since_stat_verify = 0
-
-    def unmatched_boxes(self, found: list[dict[str, Any]], *, min_score: float = 0.24) -> list[list[float]]:
-        """Вернуть квадраты треков, не нашедших совпадения в `found` (для точечной перепроверки ROI)."""
-        good = [item["box"] for item in found if self.valid_item(item, min_score=min_score)]
-        missed: list[list[float]] = []
-        for tr in self._tracks:
-            pbox = tr["box"]
-            pcx, pcy = pbox[0] + pbox[2] * 0.5, pbox[1] + pbox[3] * 0.5
-            if not any(math.hypot(b[0] + b[2] * 0.5 - pcx, b[1] + b[3] * 0.5 - pcy) < 0.30 for b in good):
-                missed.append(list(pbox))
-        return missed
-
-    def reconcile(
-        self,
-        found: list[dict[str, Any]],
-        now: float,
-        *,
-        min_score: float = 0.24,
-        video_ts: float | None = None,
-    ) -> list[dict[str, Any]]:
-        """Сопоставить найденные позы с треками: подтверждённые обновляются, пропавшие терпят `miss_limit - 1` пропуск."""
-        good_found = [item for item in found if self.valid_item(item, min_score=min_score)]
-        used_f: set[int] = set()
-        next_tracks: list[dict[str, Any]] = []
-        out_poses: list[dict[str, Any]] = []
-        moved = False
-        for tr in self._tracks:
-            pbox = tr["box"]
-            pcx, pcy = pbox[0] + pbox[2] * 0.5, pbox[1] + pbox[3] * 0.5
-            best_i, best_d = -1, 0.30
-            for idx, item in enumerate(good_found):
-                if idx in used_f:
-                    continue
-                b = item["box"]
-                d = math.hypot(b[0] + b[2] * 0.5 - pcx, b[1] + b[3] * 0.5 - pcy)
-                if d < best_d:
-                    best_i, best_d = idx, d
-            if best_i >= 0:
-                used_f.add(best_i)
-                item = good_found[best_i]
-                box = _kpts_box(item.get("kpts") or [], item["box"])
-                # Не даём кропу резко схлопнуться до одной головы при временном падении уверенности ног.
-                if box[3] < pbox[3] * 0.75 and math.hypot(box[0] + box[2] * 0.5 - pcx, box[1] + box[3] * 0.5 - pcy) < 0.08:
-                    box = [box[0], min(box[1], pbox[1]), min(1.0 - box[0], max(box[2], pbox[2] * 0.85)), min(1.0 - min(box[1], pbox[1]), max(box[3], pbox[3] * 0.85))]
-                vx = min(max(box[0] + box[2] * 0.5 - pcx, -_TRACK_MAX_VEL), _TRACK_MAX_VEL)
-                vy = min(max(box[1] + box[3] * 0.5 - pcy, -_TRACK_MAX_VEL), _TRACK_MAX_VEL)
-                if math.hypot(vx, vy) >= 0.025:
-                    moved = True
-                next_tracks.append({"box": box, "vx": vx, "vy": vy, "misses": 0, "pose": item})
-                out_poses.append(item)
-            else:
-                misses = int(tr.get("misses") or 0) + 1
-                if misses < self.miss_limit:
-                    next_tracks.append({**tr, "vx": 0.0, "vy": 0.0, "misses": misses})
-                    if tr.get("pose") is not None:
-                        out_poses.append(tr["pose"])
-        for idx, item in enumerate(good_found):
-            if idx in used_f:
-                continue
-            box = _kpts_box(item.get("kpts") or [], item["box"])
-            next_tracks.append({"box": box, "vx": 0.0, "vy": 0.0, "misses": 0, "pose": item})
-            out_poses.append(item)
-        self._tracks = next_tracks
-        self._last_at = now
-        self._last_vt = video_ts
-        self._since_full += 1
-        self._since_stat_verify = 0 if moved else self._since_stat_verify + 1
-        return _dedup_poses(out_poses)
-
-
 def detect_poses_tracked(
     np: Any,
     model: dict[str, Any],
@@ -676,96 +397,28 @@ def detect_poses_tracked(
     stationary: bool = False,
     keep_min_score: float = 0.24,
     stationary_verify_every: int = 5,
+    strong_score: float | None = None,
     mask: Any = None,
     min_size: float = 0.0,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Оценка поз с единым удержанием стоящего человека (живой просмотр и фон), Motion-ROI и откатом на `YOLOX`."""
-    ts = time.monotonic() if now is None else now
-    extra = {k: v for k, v in (("mask", mask), ("min_size", min_size)) if v}
-    if person_boxes is not None:
-        poses = detect_poses(np, model, frame, threshold=threshold, max_people=max_people, person_boxes=person_boxes, min_score=0.28)
-        tracker.update(poses, ts, full=True, video_ts=video_ts)
-        return poses, False
-    existing_boxes = tracker.track_boxes()
-    use_unified = video_ts is None and (stationary or tracker.miss_limit > 1)
-    predicted = tracker.predict(ts, video_ts=video_ts, stationary=stationary)
-    if predicted is not None:
-        if use_unified:
-            # Периодическая сверка стоящих квадратов через YOLOX (с приближением ROI) защищает от вечного фантома.
-            need_verify = stationary_verify_every > 0 and tracker._since_stat_verify >= stationary_verify_every  # noqa: SLF001
-            if need_verify:
-                if len(existing_boxes) > 1 and person.motion_roi(existing_boxes) is None:
-                    poses = []
-                    for tbox in existing_boxes[:3]:
-                        poses.extend(
-                            detect_poses(
-                                np, model, frame, threshold=min(threshold, 0.22), max_people=max_people,
-                                person_model=person_model, motion_boxes=[tbox], min_score=keep_min_score, **extra,
-                            )
-                        )
-                    poses = _dedup_poses(poses)
-                else:
-                    poses = detect_poses(
-                        np, model, frame, threshold=min(threshold, 0.22), max_people=max_people,
-                        person_model=person_model, motion_boxes=existing_boxes, min_score=keep_min_score, **extra,
-                    )
-                tracker._since_stat_verify = 0  # noqa: SLF001
-            else:
-                # На уже подтверждённых кропах трека не применяем `mask`/`min_size` к сжатому `_kpts_box` — иначе мигает!
-                poses = detect_poses(
-                    np, model, frame, threshold=threshold, max_people=max_people,
-                    person_boxes=predicted, tighten_box=True, min_score=keep_min_score,
-                )
-                missed = tracker.unmatched_boxes(poses, min_score=keep_min_score)
-                if missed:
-                    # Точечная перепроверка квадрата пропавшего человека (если он присел/наклонился вне плотной рамки).
-                    recovered = detect_poses(
-                        np, model, frame, threshold=min(threshold, 0.22), max_people=max_people,
-                        person_model=person_model, motion_boxes=missed, min_score=keep_min_score, **extra,
-                    )
-                    if recovered:
-                        poses = _dedup_poses(poses + recovered)
-            reconciled = tracker.reconcile(poses, ts, min_score=keep_min_score, video_ts=video_ts)
-            if motion_boxes and len(reconciled) < max_people:
-                uncovered = _uncovered_motion(motion_boxes, [item["box"] for item in reconciled])
-                if uncovered:
-                    newcomers = detect_poses(
-                        np, model, frame, threshold=threshold, max_people=max_people - len(reconciled),
-                        person_model=person_model, motion_boxes=uncovered, min_score=0.28, **extra,
-                    )
-                    if newcomers:
-                        tracker.add_tracks(newcomers)
-            elif not stationary and tracker._since_full >= tracker.refresh_every and len(reconciled) < max_people:  # noqa: SLF001
-                # В живом просмотре/активном режиме ищем новых людей в кадре, НЕ затирая уже ведомых стоящих.
-                tracker._since_full = 0  # noqa: SLF001
-                newcomers = detect_poses(
-                    np, model, frame, threshold=threshold, max_people=max_people,
-                    person_model=person_model, motion_boxes=None, min_score=0.28, **extra,
-                )
-                if newcomers:
-                    tracker.add_tracks(newcomers)
-            return tracker.current_poses()[:max_people], True
-        poses = detect_poses(np, model, frame, threshold=threshold, max_people=max_people, person_boxes=predicted, tighten_box=True, min_score=0.28)
-        if tracker.valid(poses, len(predicted)):
-            # Новая область движения вне уже ведомых скелетов → точечный поиск вошедшего человека без сброса текущих.
-            if motion_boxes and len(poses) < max_people:
-                uncovered = _uncovered_motion(motion_boxes, [item["box"] for item in poses])
-                if uncovered:
-                    newcomers = detect_poses(
-                        np, model, frame, threshold=threshold, max_people=max_people - len(poses),
-                        person_model=person_model, motion_boxes=uncovered, min_score=0.28, **extra,
-                    )
-                    if newcomers:
-                        merged = _dedup_poses(poses + newcomers)[:max_people]
-                        tracker.update(merged, ts, full=False, video_ts=video_ts)
-                        return merged, True
-            tracker.update(poses, ts, full=False, video_ts=video_ts)
-            return poses, True
-    # При плановом обновлении не теряем стоящих людей: включаем их квадраты в область поиска вместе с движением.
-    refresh_boxes = ([*motion_boxes, *existing_boxes] if existing_boxes else motion_boxes) if motion_boxes else (existing_boxes or None)
-    poses = detect_poses(
-        np, model, frame, threshold=threshold, max_people=max_people,
-        person_model=person_model, motion_boxes=refresh_boxes, min_score=0.28, **extra,
+    """Оценка поз с единым трекингом (`pose_tracker.py`), Motion-ROI и точечной сверкой `YOLOX`."""
+    return pose_tracker.detect_poses_tracked(
+        detect_poses,
+        np,
+        model,
+        frame,
+        tracker,
+        now=now,
+        video_ts=video_ts,
+        threshold=threshold,
+        max_people=max_people,
+        person_boxes=person_boxes,
+        person_model=person_model,
+        motion_boxes=motion_boxes,
+        stationary=stationary,
+        keep_min_score=keep_min_score,
+        stationary_verify_every=stationary_verify_every,
+        strong_score=strong_score,
+        mask=mask,
+        min_size=min_size,
     )
-    tracker.update(poses, ts, full=True, video_ts=video_ts)
-    return poses, False
