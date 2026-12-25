@@ -799,6 +799,7 @@ def test_размер_ядра_не_растёт_прикладной_логик
     п. 2 закрытого списка — нативная операция `OP_SE2` в `nn.py`/`native_graph.py` для MIT-модели `GhostFaceNet_W1.3_S2` (`face_rec.npz`), модуль `core/face_quality.py`, отсев размытых/профильных лиц и Flip-TTA эталона в `face.py`, взвешенное усреднение трека (`trackFrames`) в `face_watch.py`; декодер OCR, справочник регионов РФ, адаптивный автоконтраст и `SlotVoter` в `core/plate_ocr.py`, `plate.py`/`plate_watch.py`; `OneEuroKeypoints` + `PoseVoteWindow(3)` в `core/pose_smooth.py`, реальный `aspect` (`display_aspect_of`), `320×192` в позах и FP32 на финальных 1×1 слоях SimCC в `native_graph.py`. Замер — 24 061; планка — +42.
     ⚠ 24 103 → 24 200 (0.8.16: неблокирующий hiRes на длинном GOP в `face_watch.py`, масштабируемый порог резкости в `face.py`, 2-поточный расчёт поз по людям в `pose.py`/`pose_tracker.py`, немедленное пробуждение `PoseWatch.watch` и 2 слота `pose_sem` на 4-ядерных ARM в `recorder.py`). Замер — 24 158; планка — +42.
     ⚠ 24 200 → 24 319 (0.8.17: динамический регулятор частоты детекции по CPU с приоритетами live/priority/bg в `core/cpu_governor.py`, `video_spec.py`, `recorder.py`, `pose_watch.py`, `face_watch.py`, `plate_watch.py`, `motion.py`). Замер — 24 277; планка — +42.
+    ⚠ 24 319 → 24 405 (0.8.20: маппинг COCO-80 в 9-классовую модель в `core/person.py`/`nn.py`, приоритет живой камеры поз над фоном и переиспользование рамок людей в `recorder.py`/`pose_watch.py`, объединение головы в `pose_score` в `pose.py`, исправление дедупликации ошибок в `proc_runner.py`/`video_av.py`). Замер — 24 363; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 24319
+    assert total <= 24405
