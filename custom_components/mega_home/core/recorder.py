@@ -31,7 +31,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import analytics_track, face, plate, services, storage
+from . import analytics_track, cpu_governor, face, plate, services, storage
 from .const import LOGGER
 from .host import Host
 from .recorder_cache import RAM_PER_CAMERA, cap_bytes, memory_available, ram_fits, shed  # noqa: F401
@@ -127,7 +127,11 @@ class Recorder:
         self.pose_sem = asyncio.Semaphore(pose_parallel)
         self.live_pose_sem = asyncio.Semaphore(1)
         self.analyze_sem = asyncio.Semaphore(1)
+        self.governor = cpu_governor.CpuGovernor()
         self._last_local_analytics_flush = 0.0
+
+    def rate_scale(self, tier: str = "bg", *, auto: bool = True) -> float:
+        return self.governor.scale(tier) if auto else 1.0
 
     def sinks(self) -> list[RecordSink]:
         """Запись всех камер — делят память кэша (`RecordSink.guard_once`) и уборку."""
@@ -183,6 +187,7 @@ class Recorder:
                 return
             self.faces = await self.env.run(face.prepare_profiles, video.faces) if video.faces else ()
             self.plates = plate.prepare_known(video.plates) if video.plates else {}
+            self.governor.configure(video.governor)
             where = (video.storage, json.dumps(video.mount, sort_keys=True), video.local, video.limit, video.preview)
             # ⚠ Хранилище то же — пересоздаются только изменившиеся камеры: правка маски одной камеры перезапускала все,
             # каждая теряла предзапись, детектор калибровался заново (ревью 2026-10-27).

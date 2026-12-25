@@ -92,6 +92,7 @@ class VideoSection:
     cameras: tuple[CameraPlan, ...]
     faces: tuple[dict[str, Any], ...] = ()
     plates: tuple[dict[str, Any], ...] = ()
+    governor: dict[str, Any] | None = None
 
 
 def _clean_vector(raw: Any) -> list[float] | None:
@@ -152,6 +153,7 @@ def video_section(config: Any) -> VideoSection | None:
         cameras=tuple(camera for item in raw.get("cameras") or [] if (camera := _camera(item)) is not None),
         faces=_faces(raw.get("faces")),
         plates=_plates(raw.get("plates")),
+        governor=raw.get("governor") if isinstance(raw.get("governor"), dict) else None,
     )
 
 

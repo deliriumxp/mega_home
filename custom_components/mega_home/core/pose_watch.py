@@ -92,6 +92,7 @@ class PoseWatch:
         cfg = params.get("pose") if isinstance(params.get("pose"), dict) else {}
         self.threshold = _num(cfg, "threshold", _DEFAULT_THR, 0.1, 0.9)
         self.step_s = _num(cfg, "stepSec", _DEFAULT_STEP_S, 0.15, 5.0)
+        self.auto_rate = bool(cfg.get("auto") if "auto" in cfg else params.get("auto"))
         self.ttl_s = _num(cfg, "ttlSec", _DEFAULT_TTL_S, 1.0, 15.0)
         self.max_people = int(_num(cfg, "maxPeople", float(pose.DEFAULT_MAX_PEOPLE), 1, 12))
         raw_model = cfg.get("model")
@@ -443,7 +444,9 @@ class PoseWatch:
                 # При подтверждении новой позы (`is_rising`) не замедляемся до `stationary_step_s`, чтобы поза успела подтвердиться.
                 woke_during_infer = self._motion_at > began or time.monotonic() < self._live_until
                 stat_sleep = stationary and bool(self._items) and not self.is_rising() and not woke_during_infer
-                base_step = self.stationary_step_s if stat_sleep else self.step_s
+                scale_fn = getattr(rec, "rate_scale", None)
+                rate_mult = float(scale_fn("live" if watching else "bg", auto=self.auto_rate)) if scale_fn is not None else 1.0
+                base_step = self.stationary_step_s if stat_sleep else (self.step_s * rate_mult)
                 pause = base_step if watching else max(base_step, elapsed * _MIN_PACE_MULT)
                 left = self._deadline() - time.monotonic()
                 if left <= 0.0:

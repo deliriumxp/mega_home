@@ -29,6 +29,7 @@ class PlateWatch:
         params = pipe.plan.detect.params if pipe.plan.detect else {}
         cfg = _plate_cfg(params)
         self.tune = plate.tune_of(cfg) if cfg is not None else None
+        self.auto_rate = bool((cfg.get("auto") if isinstance(cfg, dict) and "auto" in cfg else params.get("auto")))
         self.hi_res = bool(cfg.get("hiRes")) if cfg is not None else False
         self.mask = cfg.get("mask") if (cfg is not None and "mask" in cfg) else params.get("mask")
         self.task: asyncio.Task[None] | None = None
@@ -232,6 +233,9 @@ class PlateWatch:
                     step = tune.burst_step_s
                 else:
                     step = tune.step_s
+                scale_fn = getattr(rec, "rate_scale", None)
+                rate_mult = float(scale_fn("live" if watching else "priority", auto=self.auto_rate)) if scale_fn is not None else 1.0
+                step *= rate_mult
                 deadline = began + step if watching else min(self.until, began + step)
                 await asyncio.sleep(max(0.0, deadline - loop.time()))
         except Exception as err:  # noqa: BLE001

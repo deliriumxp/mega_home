@@ -515,6 +515,7 @@ class CameraPipeline:
             detect_sem=getattr(self.rec, "detect_sem", None),
             live_detect_sem=getattr(self.rec, "live_detect_sem", None),
             fresh_frame=lambda: (got[0] if (got := self.fresh_frame()) is not None else None),
+            rate_scale=(lambda tier: self.rec.rate_scale(tier, auto=True)) if (params.get("auto") and hasattr(self.rec, "rate_scale")) else None,
             load_key=f"cam:{self.plan.id}:{spec.key}",
             person_load_key=f"person:{self.plan.id}", person=(watch, model, tune) if watch is not None else None,
         )

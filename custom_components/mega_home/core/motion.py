@@ -53,6 +53,7 @@ class MotionLoop:
         detect_sem: asyncio.Semaphore | None = None,
         live_detect_sem: asyncio.Semaphore | None = None,
         fresh_frame: Callable[[], Any | None] | None = None,
+        rate_scale: Callable[[str], float] | None = None,
         load_key: str = "",
         person_load_key: str = "",
         person: tuple[Any, Any, PersonTune] | None = None,
@@ -60,7 +61,7 @@ class MotionLoop:
         self.np, self.emit, self.on_motion, self.on_share, self.on_person_shot, self.on_person_score, self.on_person_boxes, self.on_motion_boxes, self.on_object_best, self.live_watch, self.detect_sem, self.load_key = (
             np, emit, on_motion, on_share, on_person_shot, on_person_score, on_person_boxes, on_motion_boxes, on_object_best, live_watch, detect_sem, load_key,
         )
-        self.live_detect_sem, self.fresh_frame = live_detect_sem, fresh_frame
+        self.live_detect_sem, self.fresh_frame, self._rate_scale = live_detect_sem, fresh_frame, rate_scale
         self.last_person_captured_at = 0.0
         self._last_used_frame: Any = None
         self.person_load_key = person_load_key or load_key
@@ -117,19 +118,21 @@ class MotionLoop:
     def _detect_due(self, now: float, *, idle: bool = False) -> bool:
         every = min(w.every for w in self.watches.values())
         if self.live_watch is not None and self.live_watch():
-            return now - self._last_detect >= min(every, self.live_step_s) * person._DUE_JITTER  # noqa: SLF001
+            mult = float(self._rate_scale("live")) if self._rate_scale is not None else 1.0
+            return now - self._last_detect >= min(every, self.live_step_s) * mult * person._DUE_JITTER  # noqa: SLF001
+        mult = float(self._rate_scale("bg")) if self._rate_scale is not None else 1.0
         present = [w for w in self.watches.values() if w.present]
         if idle:
             interval = max(every, min(self.idle_step_s, min(w.hold for w in present) / 2.0)) if present else every
-            return now - self._last_detect >= interval * person._DUE_JITTER  # noqa: SLF001
+            return now - self._last_detect >= interval * mult * person._DUE_JITTER  # noqa: SLF001
         rising = any(not w.present and w.hits > 0 for w in self.watches.values())
         # При длительном «пустом» движении без объектов (ветки, машины, блики) разрежаем проверку нейросетью.
         if not present and not rising and self.active and self._motion_started > -1e8 and now - self._motion_started >= self.long_motion_s:
-            return now - self._last_detect >= max(every, self.noise_step_s) * person._DUE_JITTER  # noqa: SLF001
-        if len(self.watches) == 1:
+            return now - self._last_detect >= max(every, self.noise_step_s) * mult * person._DUE_JITTER  # noqa: SLF001
+        if len(self.watches) == 1 and mult == 1.0:
             return next(iter(self.watches.values())).due(now, self.present_step_s)
         interval = max(every, min(max(every * 3.0, self.present_step_s), min(w.hold for w in present) / 3.0)) if present and not rising and all(now - w.started_at > person.BEST_SHOT_S for w in present) else every
-        return now - self._last_detect >= interval * person._DUE_JITTER  # noqa: SLF001
+        return now - self._last_detect >= interval * mult * person._DUE_JITTER  # noqa: SLF001
 
     def _roi_of(self, boxes: Any, keep_labels: frozenset[str], people_all: bool) -> tuple[float, float, float, float] | None:
         """Построить ROI-вырез из зон движения и/или квадратов стоящих объектов (кроме живого просмотра всего кадра)."""

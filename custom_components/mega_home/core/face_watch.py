@@ -27,6 +27,7 @@ class FaceWatch:
         params = pipe.plan.detect.params if pipe.plan.detect else {}
         cfg = _face_cfg(params)
         self.tune = face.tune_of(cfg) if cfg is not None else None
+        self.auto_rate = bool((cfg.get("auto") if isinstance(cfg, dict) and "auto" in cfg else params.get("auto")))
         self.hi_res = bool(cfg.get("hiRes")) if cfg is not None else False
         self.threshold = self.tune.threshold if self.tune is not None else None
         # Зоны исключения движения не режут лица: дальний фон уже отсечён, а головы у прохода его перекрывают.
@@ -248,6 +249,9 @@ class FaceWatch:
                     step = max(tune.step_s, tune.idle_step_s)
                 else:
                     step = tune.burst_step_s if began - start < tune.burst_s else tune.step_s
+                scale_fn = getattr(rec, "rate_scale", None)
+                rate_mult = float(scale_fn("live" if watching else "priority", auto=self.auto_rate)) if scale_fn is not None else 1.0
+                step *= rate_mult
                 deadline = began + step if watching else min(self.until, began + step)
                 await asyncio.sleep(max(0.0, deadline - loop.time()))
         except Exception as err:  # noqa: BLE001
