@@ -951,3 +951,103 @@ def test_pose_watch_не_ломает_step_s_от_частых_pulse_и_подт
         assert emitted == [("pose_lying", {"pose_lying": "start", "score": 0.9})]
 
     asyncio.run(run())
+
+
+def test_classify_pose_учитывает_пропорции_камеры_4_3() -> None:
+    # Стоящий человек в кадре 4:3 (видимые плечи, таз, колени):
+    # при ошибочном 16:9 ширина рамки раздута в 4/3 раза (ratio=1.12 < 1.15 → ложно «sitting»),
+    # а при реальном aspect=4/3 ratio=1.50 >= 1.35 → верно «standing».
+    kpts = [[0.0, 0.0, 0.0] for _ in range(17)]
+    kpts[5], kpts[6] = [0.44, 0.20, 0.9], [0.56, 0.20, 0.9]
+    kpts[11], kpts[12] = [0.45, 0.44, 0.9], [0.55, 0.44, 0.9]
+    kpts[13], kpts[14] = [0.45, 0.64, 0.9], [0.55, 0.64, 0.9]
+    box = [0.36, 0.14, 0.28, 0.56]
+    assert pose.classify_pose(kpts, box) == "sitting"
+    assert pose.classify_pose(kpts, box, aspect=4.0 / 3.0) == "standing"
+
+
+def test_one_euro_сглаживает_шум_игнорирует_неуверенные_выбросы_и_сбрасывается_после_паузы() -> None:
+    from mega_home.core.pose_smooth import OneEuroKeypoints
+
+    flt = OneEuroKeypoints()
+    base = [[0.5, 0.5, 0.9] for _ in range(17)]
+    # 1) Инициализация без лага.
+    first = flt.update(base, 10.0)
+    assert first[0] == [0.5, 0.5, 0.9]
+    # 2) Мелкий шум подавляется (смещение меньше сырого шага 0.02).
+    noisy = [[0.52, 0.5, 0.9] for _ in range(17)]
+    sm = flt.update(noisy, 10.5)
+    assert 0.5 < sm[0][0] < 0.52
+    # 3) Неуверенный выброс (c < 0.35) не тянет уверенную точку к мусорным координатам [0.05, 0.05].
+    prev_x = sm[0][0]
+    glitch = [[0.05, 0.05, 0.30] for _ in range(17)]
+    held = flt.update(glitch, 11.0)
+    assert held[0][0] == prev_x
+    # 4) Пауза > 1.5 с сбрасывает фильтр и переинициализирует без лага.
+    jumped = [[0.8, 0.3, 0.9] for _ in range(17)]
+    after_gap = flt.update(jumped, 13.0)
+    assert after_gap[0] == [0.8, 0.3, 0.9]
+    # 5) В PoseTrack сглаживание применяется на update_from_pose.
+    tracker = pose.PoseBoxTracker()
+    p0 = {"box": [0.4, 0.1, 0.2, 0.7], "score": 0.9, "kpts": [[0.5, 0.4, 0.9] for _ in range(17)]}
+    p1 = {"box": [0.4, 0.1, 0.2, 0.7], "score": 0.9, "kpts": [[0.52, 0.4, 0.9] for _ in range(17)]}
+    tracker.update([p0], 20.0, full=True)
+    tracker.update([p1], 20.5, full=False)
+    out = tracker.current_poses()[0]["kpts"][0][0]
+    assert 0.5 < out < 0.52
+
+
+def test_pose_watch_majority3_гасит_выброс_и_выбирает_aspect_и_320x192(monkeypatch: Any) -> None:
+    from mega_home.core import person as person_mod, video_av
+
+    # По умолчанию этап 1 поиска людей для поз — accurate (320x192).
+    assert pose._PERSON_VARIANT == "accurate"  # noqa: SLF001
+    seen_variants: list[str] = []
+    monkeypatch.setattr(person_mod, "load", lambda _np, *, variant="accurate": seen_variants.append(variant) or {})
+    monkeypatch.setattr(person_mod, "detect_objects", lambda *_a, **_kw: ({}, None))
+    blank = Image.new("RGB", (320, 180), (20, 20, 20))
+    pose.detect_poses(np, {"graph": {}, "width": 192, "height": 256, "mean": 0, "std": 1}, blank)
+    pose.detect_poses(np, {"graph": {}, "width": 192, "height": 256, "mean": 0, "std": 1}, blank, person_variant="fast")
+    assert seen_variants == ["accurate", "fast"]
+
+    async def run() -> None:
+        emitted: list[tuple[str, dict[str, Any]]] = []
+
+        class _Env:
+            async def run(self, fn: Any, *args: Any) -> Any:
+                return fn(*args)
+
+        pipe = SimpleNamespace(
+            rec=SimpleNamespace(env=_Env(), face_sem=asyncio.Semaphore(1), pose_sem=asyncio.Semaphore(1)),
+            plan=SimpleNamespace(id="cam-vote", detect=SimpleNamespace(params={"pose": {"enabled": True, "confirmSec": 0.8, "holdSec": 4.0, "personModel": "fast"}})),
+            emit=lambda ev, data, _file: emitted.append((ev, data)),
+            _av_readers={"sub": SimpleNamespace(display_aspect=4.0 / 3.0)},
+        )
+        pw = pose_watch.PoseWatch(pipe)  # type: ignore[arg-type]
+        assert pw.person_variant == "fast"
+        # Приоритет aspect: AvFrameRef (1.5) > AvReader (4/3), а конфиг (если задан) главнее всех.
+        ref = video_av.AvFrameRef(object(), 640, 360, display_aspect=1.5)
+        assert abs(pw._resolve_aspect(ref) - 1.5) < 1e-6  # noqa: SLF001
+        assert abs(pw._resolve_aspect(None) - 4.0 / 3.0) < 1e-6  # noqa: SLF001
+
+        st_kpts = [[0.0, 0.0, 0.0] for _ in range(17)]
+        st_kpts[5], st_kpts[6] = [0.45, 0.20, 0.9], [0.55, 0.20, 0.9]
+        st_kpts[11], st_kpts[12] = [0.46, 0.45, 0.9], [0.54, 0.45, 0.9]
+        st_kpts[13], st_kpts[14] = [0.46, 0.65, 0.9], [0.54, 0.65, 0.9]
+        st_kpts[15], st_kpts[16] = [0.46, 0.85, 0.9], [0.54, 0.85, 0.9]
+        sit_kpts = [[0.0, 0.0, 0.0] for _ in range(17)]
+        sit_kpts[5], sit_kpts[6] = [0.45, 0.25, 0.9], [0.53, 0.25, 0.9]
+        sit_kpts[11], sit_kpts[12] = [0.46, 0.50, 0.9], [0.52, 0.50, 0.9]
+        sit_kpts[13], sit_kpts[14] = [0.58, 0.52, 0.9], [0.60, 0.52, 0.9]
+        sit_kpts[15], sit_kpts[16] = [0.58, 0.74, 0.9], [0.60, 0.74, 0.9]
+
+        standing = [{"box": [0.40, 0.10, 0.20, 0.78], "score": 0.9, "kpts": st_kpts}]
+        sitting = [{"box": [0.40, 0.12, 0.22, 0.72], "score": 0.9, "kpts": sit_kpts}]
+
+        # Кадр 1 (standing), кадр 2 (одиночный выброс sitting — majority держит standing), кадр 3 (standing) → старт standing без sitting!
+        await pw._update_postures(standing, None, 10.0)  # noqa: SLF001
+        await pw._update_postures(sitting, None, 10.5)  # noqa: SLF001
+        await pw._update_postures(standing, None, 11.0)  # noqa: SLF001
+        assert emitted == [("pose_standing", {"pose_standing": "start", "score": 0.9})]
+
+    asyncio.run(run())

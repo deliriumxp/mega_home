@@ -548,3 +548,27 @@ def test_int8_свёртка_3x3_p1_разные_ширины_и_шаги_сов
     got_i8 = native_nn.run_graph(np, plan, x)[0]
     assert np.allclose(got_fp, ref, atol=2e-4, rtol=1e-4)
     assert _cos_sim(got_i8, ref) > 0.995
+
+
+def test_simcc_отключает_int8_на_финальных_1x1_слоях_стадии_4() -> None:
+    from mega_home.core import pose
+
+    g = nn._read_graph(np, pose.MODEL)
+    plan = g.get("_native")
+    assert plan is not None and "simcc" in g
+    c_ops = plan["c_ops"]
+    n_ops = plan["n_ops"]
+    # Находим последний maxpool (SPP стадии 4) в скомпилированном плане.
+    last_pool = max(i for i in range(n_ops) if c_ops[i].op == 3)
+    tail_1x1 = [i for i in range(last_pool + 1, n_ops) if c_ops[i].op == 1 and c_ops[i].kh == 1 and c_ops[i].kw == 1]
+    early_1x1 = [i for i in range(1, last_pool) if c_ops[i].op == 1 and c_ops[i].kh == 1 and c_ops[i].kw == 1 and c_ops[i].cout * c_ops[i].cin_g >= 1024]
+    assert len(tail_1x1) >= 2
+    assert all(not c_ops[i].wq for i in tail_1x1)
+    assert any(bool(c_ops[i].wq) for i in early_1x1)
+    rng = np.random.default_rng(31)
+    x = rng.normal(0.0, 1.0, size=(3, 256, 192)).astype(np.float32)
+    ref = nn.run_graph(np, {k: v for k, v in g.items() if k != "_native"}, x)[0]
+    got_fp = native_nn.run_graph(np, plan, x, cpu_flags=0)[0]
+    got = native_nn.run_graph(np, plan, x)[0]
+    assert _cos_sim(got_fp, ref) > 0.99999
+    assert _cos_sim(got, ref) > 0.985

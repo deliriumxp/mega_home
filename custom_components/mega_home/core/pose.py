@@ -38,7 +38,7 @@ _ASPECT = 16.0 / 9.0
 _IS_ARM = platform.machine().lower() in ("aarch64", "arm64", "armv7l")
 DEFAULT_SIZE: tuple[int, int] = (192, 256)
 DEFAULT_MAX_PEOPLE = 4 if _IS_ARM else 6
-_PERSON_VARIANT = "fast" if _IS_ARM else "accurate"
+_PERSON_VARIANT = "accurate"
 _PAD_SCALE = 1.25
 
 
@@ -205,9 +205,9 @@ def _mid_kp(a: tuple[float, float] | None, b: tuple[float, float] | None) -> tup
     return a if a is not None else b
 
 
-def _angle_deg(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
-    v1x, v1y = (a[0] - b[0]) * _ASPECT, a[1] - b[1]
-    v2x, v2y = (c[0] - b[0]) * _ASPECT, c[1] - b[1]
+def _angle_deg(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float], aspect: float = _ASPECT) -> float:
+    v1x, v1y = (a[0] - b[0]) * aspect, a[1] - b[1]
+    v2x, v2y = (c[0] - b[0]) * aspect, c[1] - b[1]
     denom = math.hypot(v1x, v1y) * math.hypot(v2x, v2y)
     if denom < 1e-6:
         return 180.0
@@ -242,10 +242,11 @@ def _foot_masked(box: list[float], mask: Any) -> bool:
     return any(isinstance(poly, list) and _point_in_poly(fx, fy, poly) for poly in mask)
 
 
-def classify_pose(kpts: Any, box: Any) -> str | None:
+def classify_pose(kpts: Any, box: Any, *, aspect: float = _ASPECT) -> str | None:
     """Классификация позы (`standing` / `sitting` / `lying`) по 17 точкам COCO (та же геометрия, что в бандле)."""
     if not isinstance(box, (list, tuple)) or len(box) != 4:
         return None
+    asp = float(aspect) if (isinstance(aspect, (int, float)) and math.isfinite(float(aspect)) and float(aspect) > 0.0) else _ASPECT
     head = _kp(kpts, 0) or _mid_kp(_kp(kpts, 1), _kp(kpts, 2)) or _mid_kp(_kp(kpts, 3), _kp(kpts, 4))
     l_sho, r_sho = _kp(kpts, 5), _kp(kpts, 6)
     l_hip, r_hip = _kp(kpts, 11), _kp(kpts, 12)
@@ -253,30 +254,30 @@ def classify_pose(kpts: Any, box: Any) -> str | None:
     l_ank, r_ank = _kp(kpts, 15), _kp(kpts, 16)
     sho, hip, kne, ank = _mid_kp(l_sho, r_sho), _mid_kp(l_hip, r_hip), _mid_kp(l_kne, r_kne), _mid_kp(l_ank, r_ank)
 
-    bw_px = float(box[2]) * _ASPECT
+    bw_px = float(box[2]) * asp
     bh_px = max(float(box[3]), 1e-4)
     ratio = bh_px / max(bw_px, 1e-4)
     clipped_bottom = float(box[1]) + float(box[3]) >= 0.94
 
     upper, lower = sho or head, ank or kne or hip
     if sho and hip and ratio < 1.05:
-        dx, dy = abs(hip[0] - sho[0]) * _ASPECT, abs(hip[1] - sho[1])
+        dx, dy = abs(hip[0] - sho[0]) * asp, abs(hip[1] - sho[1])
         if dx > 0.04 and dy < dx * 0.55:
             return "lying"
     if upper and lower and upper != lower and ratio < 0.85:
-        dx, dy = abs(lower[0] - upper[0]) * _ASPECT, abs(lower[1] - upper[1])
+        dx, dy = abs(lower[0] - upper[0]) * asp, abs(lower[1] - upper[1])
         if dx > 0.06 and dy < dx * 0.55:
             return "lying"
 
     if not sho and not hip:
         return None
-    torso_len = max(math.hypot((hip[0] - sho[0]) * _ASPECT, hip[1] - sho[1]), 0.03) if (sho and hip) else bh_px * 0.42
+    torso_len = max(math.hypot((hip[0] - sho[0]) * asp, hip[1] - sho[1]), 0.03) if (sho and hip) else bh_px * 0.42
 
     knee_angles: list[float] = []
     if l_hip and l_kne and l_ank:
-        knee_angles.append(_angle_deg(l_hip, l_kne, l_ank))
+        knee_angles.append(_angle_deg(l_hip, l_kne, l_ank, asp))
     if r_hip and r_kne and r_ank:
-        knee_angles.append(_angle_deg(r_hip, r_kne, r_ank))
+        knee_angles.append(_angle_deg(r_hip, r_kne, r_ank, asp))
     if knee_angles and min(knee_angles) < 130.0:
         return "sitting"
 
@@ -307,6 +308,7 @@ def detect_poses(
     max_people: int = DEFAULT_MAX_PEOPLE,
     person_boxes: list[Any] | None = None,
     person_model: dict[str, Any] | None = None,
+    person_variant: str | None = None,
     motion_boxes: list[Any] | None = None,
     tighten_box: bool = False,
     min_score: float = 0.0,
@@ -322,7 +324,8 @@ def detect_poses(
     else:
         if not person.MODEL.is_file():
             return []
-        pmodel = person_model or person.load(np, variant=_PERSON_VARIANT)
+        p_var = person_variant if person_variant in person.VARIANTS else _PERSON_VARIANT
+        pmodel = person_model or person.load(np, variant=p_var)
         found: list[tuple[float, float, float, float]] = []
         roi = person.motion_roi(motion_boxes) if motion_boxes else None
         person.detect_objects(
@@ -390,6 +393,7 @@ def detect_poses_tracked(
     max_people: int = DEFAULT_MAX_PEOPLE,
     person_boxes: list[Any] | None = None,
     person_model: dict[str, Any] | None = None,
+    person_variant: str | None = None,
     motion_boxes: list[Any] | None = None,
     stationary: bool = False,
     keep_min_score: float = 0.24,
@@ -411,6 +415,7 @@ def detect_poses_tracked(
         max_people=max_people,
         person_boxes=person_boxes,
         person_model=person_model,
+        person_variant=person_variant,
         motion_boxes=motion_boxes,
         stationary=stationary,
         keep_min_score=keep_min_score,

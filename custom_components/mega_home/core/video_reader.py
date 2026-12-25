@@ -137,6 +137,25 @@ def reader_plan(camera: CameraPlan, cache: Path, record_on: bool, preview_root: 
     return out
 
 
+_DEFAULT_ASPECT = 16.0 / 9.0
+_ANAMORPHIC_D1 = frozenset(((704, 576), (720, 576), (720, 480), (352, 288), (352, 240)))
+
+
+def display_aspect_of(width: int, height: int, sar: Any = None) -> float:
+    """Реальное соотношение сторон (DAR) видеопотока: SAR, затем w/h, с защитой от анаморфного D1/PAL."""
+    if width <= 0 or height <= 0:
+        return _DEFAULT_ASPECT
+    s_num = getattr(sar, "numerator", sar[0] if isinstance(sar, (list, tuple)) and len(sar) == 2 else 0)
+    s_den = getattr(sar, "denominator", sar[1] if isinstance(sar, (list, tuple)) and len(sar) == 2 else 0)
+    if s_num and s_den and int(s_num) > 0 and int(s_den) > 0:
+        dar = (width * int(s_num)) / (height * int(s_den))
+    elif (width, height) in _ANAMORPHIC_D1:
+        return _DEFAULT_ASPECT
+    else:
+        dar = width / height
+    return dar if 0.5 <= dar <= 4.0 else _DEFAULT_ASPECT
+
+
 def _height_16x9(width: int) -> int:
     """Чётная высота 16:9: субпотоки D1 (704×576) приходят сжатыми по ширине, приводим их до детекции и кропа."""
     return max(2, round(width * 9 / 16 / 2) * 2)

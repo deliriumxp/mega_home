@@ -795,8 +795,8 @@ def test_размер_ядра_не_растёт_прикладной_логик
     схлопывания и раздутия кропа на слабых кадрах, удержанием уверенного скелета (`strongScore`) без сброса
     через YOLOX, точечной сверкой только слабых/мелких/потерянных треков и адаптивным сопоставлением соседей
     (проверено на реальных архивных роликах камер). Замер — 23 313; планка — +42.
-    ⚠ 23 355 → 23 900 (0.8.15: GhostFaceNet MIT + OP_SE2 + фильтр качества лиц, посимвольное голосование и регионы РФ в номерах, One-Euro и реальные пропорции в позах, квантование SimCC),
-    п. 2 закрытого списка — нативная операция `OP_SE2` в `nn.py`/`native_graph.py` для MIT-модели `GhostFaceNet_W1.3_S2` (`face_rec.npz`), модуль `core/face_quality.py`, отсев размытых/профильных лиц и Flip-TTA эталона в `face.py`, взвешенное усреднение трека (`trackFrames`) в `face_watch.py`; декодер OCR, справочник регионов РФ, адаптивный автоконтраст и `SlotVoter` в `core/plate_ocr.py`, `plate.py`/`plate_watch.py`; `OneEuroKeypoints` + `PoseVoteWindow(3)` в `core/pose_smooth.py`, реальный `aspect` (`display_aspect_of`), `320×192` в позах и FP32 на финальных 1×1 слоях SimCC в `native_graph.py`.
+    ⚠ 23 355 → 24 103 (0.8.15: GhostFaceNet MIT + OP_SE2 + фильтр качества лиц, посимвольное голосование и регионы РФ в номерах, One-Euro и реальные пропорции в позах, квантование SimCC),
+    п. 2 закрытого списка — нативная операция `OP_SE2` в `nn.py`/`native_graph.py` для MIT-модели `GhostFaceNet_W1.3_S2` (`face_rec.npz`), модуль `core/face_quality.py`, отсев размытых/профильных лиц и Flip-TTA эталона в `face.py`, взвешенное усреднение трека (`trackFrames`) в `face_watch.py`; декодер OCR, справочник регионов РФ, адаптивный автоконтраст и `SlotVoter` в `core/plate_ocr.py`, `plate.py`/`plate_watch.py`; `OneEuroKeypoints` + `PoseVoteWindow(3)` в `core/pose_smooth.py`, реальный `aspect` (`display_aspect_of`), `320×192` в позах и FP32 на финальных 1×1 слоях SimCC в `native_graph.py`. Замер — 24 061; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 24200
+    assert total <= 24103
