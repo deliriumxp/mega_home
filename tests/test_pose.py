@@ -744,19 +744,30 @@ def test_pose_box_tracker_удерживает_неподвижного_чело
     assert tr3 and p3 == []
 
 
-def test_detect_poses_отсекает_маску_по_точке_опоры_и_учитывает_min_size() -> None:
+def test_detect_poses_отсекает_маску_по_точке_опоры_и_учитывает_min_size(monkeypatch: Any) -> None:
     model = pose.load(np, variant="fast")
     rng = np.random.default_rng(19)
     img = Image.fromarray(rng.integers(0, 256, size=(270, 480, 3), dtype=np.uint8), mode="RGB")
-    # Верхняя половина кадра закрыта маской (дорога/забор).
     top_mask = [[[0.0, 0.0], [1.0, 0.0], [1.0, 0.5], [0.0, 0.5]]]
-    # Человек на дороге целиком в маске (ноги y=0.45) — отсекается; человек на переднем плане (голова 0.2, ноги 0.9) — остаётся.
-    in_mask = [0.1, 0.05, 0.2, 0.4]
-    foreground = [0.5, 0.2, 0.25, 0.7]
-    tiny = [0.75, 0.7, 0.05, 0.1]
-    res = pose.detect_poses(np, model, img, person_boxes=[in_mask, foreground, tiny], mask=top_mask, min_size=5.0)
+    seen_kw: list[dict[str, Any]] = []
+
+    def fake_detect(_np: Any, _m: Any, _src: Any, _cls: Any, **kw: Any) -> tuple[dict[str, Any], Any]:
+        seen_kw.append(kw)
+        people = kw.get("people")
+        if isinstance(people, list):
+            people.append((240.0, 54.0, 360.0, 243.0))  # [0.5, 0.2, 0.25, 0.7]
+        return {}, _src
+
+    monkeypatch.setattr(pose.person, "load", lambda *_a, **_kw: {})
+    monkeypatch.setattr(pose.person, "detect_objects", fake_detect)
+    res = pose.detect_poses(np, model, img, mask=top_mask, min_size=5.0)
     assert len(res) == 1
-    assert res[0]["box"][0] > 0.4
+    assert seen_kw[-1]["mask"] == top_mask and seen_kw[-1]["min_size"] == 5.0
+
+    # На уже подтверждённых кропах трекера (`person_boxes != None`) маска и min_size не сбрасывают сжатый скелет!
+    shrunk_crop = [0.52, 0.22, 0.10, 0.22]  # площадь 2.2% < 5.0%, низ y=0.44 в верхней маске
+    held = pose.detect_poses(np, model, img, person_boxes=[shrunk_crop], mask=top_mask, min_size=5.0)
+    assert len(held) == 1
 
 
 def test_classify_pose_на_потолочной_камере_без_видимых_ног_не_путает_стоящего_с_сидящим() -> None:
@@ -793,28 +804,35 @@ def test_pose_box_tracker_не_теряет_стоящего_при_refresh_ever
         return []
 
     monkeypatch.setattr(pose, "detect_poses", fake_detect)
-    # 1) Находим стоящего A, затем через refresh_every шагов справа движется B — refresh включает квадрат A!
+    # 1) Находим стоящего A, затем в живом режиме (`stationary=False`, без `motion_boxes`) через refresh_every шагов
+    # трекер НЕ затирает A, а добавляет нового B и сохраняет стоящего A без мигания!
     pose.detect_poses_tracked(np, {}, img, tracker, now=10.0)
     tracker._since_full = 2  # noqa: SLF001
     mode = "refresh"
     out, used = pose.detect_poses_tracked(np, {}, img, tracker, now=10.5, motion_boxes=[[0.78, 0.2, 0.14, 0.5]])
-    assert not used and len(out) == 2
-    assert seen_mboxes[-1][0] is None and len(seen_mboxes[-1][1]) == 2  # и движение B, и квадрат стоящего A
+    assert used and len(out) == 2
 
-    # 2) Защита от вечного фантома: на шаге stationary_verify_every=2 идёт сверка YOLOX и фантом снимается.
+    # 2) Пробуждение из стационарного сна (`dt = 2.0 с > max_age_s = 1.2`, `stationary=False`) НЕ сбрасывает трекер!
+    tracker.update([pose_a], 15.0, full=True)
+    assert tracker.predict(17.0, stationary=False) is not None
+
+    # 3) Защита от вечного фантома: на шаге stationary_verify_every=2 идёт сверка YOLOX и фантом снимается.
     tracker.update([pose_a], 20.0, full=True)
     mode = "phantom"
     p1, _ = pose.detect_poses_tracked(np, {}, img, tracker, now=22.0, stationary=True, stationary_verify_every=2)
     assert len(p1) == 1  # шаг 1: ещё кроп
     p2, _ = pose.detect_poses_tracked(np, {}, img, tracker, now=24.0, stationary=True, stationary_verify_every=2)
     assert len(p2) == 1  # шаг 2: кроп
-    # На шаге 3 (_since_stat_verify == 2 >= 2) вызывается YOLOX → пусто → misses=1; затем на шаге 4/5 сброс.
+    # На шаге 3 (_since_stat_verify == 2 >= 2) вызывается YOLOX → пусто → misses=1.
     pose.detect_poses_tracked(np, {}, img, tracker, now=26.0, stationary=True, stationary_verify_every=2)
     assert seen_mboxes[-1][0] is None and seen_mboxes[-1][1] is not None
     assert tracker._tracks[0]["misses"] == 1  # noqa: SLF001
-    # add_tracks добавляет нового B, не обнуляя misses=1 у A.
+    # add_tracks добавляет далёкого нового B, не обнуляя misses=1 у A; но близкого (быстро шагнувший A) заменяет на месте без дубля!
     tracker.add_tracks([pose_b])
     assert tracker._tracks[0]["misses"] == 1 and tracker._tracks[1]["misses"] == 0  # noqa: SLF001
+    shifted_a = mk_pose(0.32)
+    tracker.add_tracks([shifted_a])
+    assert len(tracker._tracks) == 2 and tracker._tracks[0]["misses"] == 0  # noqa: SLF001
 
 
 def test_pose_watch_не_ломает_step_s_от_частых_pulse_и_подтверждает_позу_в_stationary(monkeypatch: Any) -> None:
