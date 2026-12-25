@@ -348,14 +348,16 @@ class Recorder:
                         flushed_local = True
         if flushed_local:
             self._last_local_analytics_flush = now
-        if local_due:
+        local_root = self.env.path("mega_home_analytics")
+        if local_due and (flushed_local or local_root.is_dir()):
             await self.env.run(
                 analytics_track.clean_root,
-                self.env.path("mega_home_analytics"),
+                local_root,
                 now,
                 analytics_track.EXTERNAL_RETAIN_DAYS,
                 analytics_track.LOCAL_MAX_BYTES,
             )
+            self._last_local_analytics_flush = now
 
     async def _run_pipelines(self, record_on: bool) -> None:
         """Конвейеры камер — с записью или без: смена хранилища перезапускает их с другим набором выходов."""
