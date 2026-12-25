@@ -710,3 +710,18 @@ def test_face_boxes_are_plain_python_floats_json_serializable(monkeypatch):
     norm = face._norm_box(tuple(np.float32(v) for v in fbox), 640, 360)  # noqa: SLF001
     assert all(type(v) is float for v in norm)
     assert json.loads(json.dumps({"faceBoxes": [norm]})) == {"faceBoxes": [norm]}
+
+
+def test_face_tune_принимает_max_hold_s_и_сохраняет_игнорирование_маски_движения() -> None:
+    from types import SimpleNamespace
+    from mega_home.core import face_watch
+
+    mask = [[[0.0, 0.0], [1.0, 0.0], [1.0, 0.4], [0.0, 0.4]]]
+    pipe = SimpleNamespace(
+        plan=SimpleNamespace(id="cam-fc", detect=SimpleNamespace(params={"mask": mask, "face": {"maxHoldSec": 150}})),
+        rec=SimpleNamespace(),
+    )
+    fw = face_watch.FaceWatch(pipe)  # type: ignore[arg-type]
+    assert fw.mask is None  # лица намеренно не режутся маской движения (головы у двери перекрывают верхний фон)
+    assert fw.tune.max_hold_s == 150.0
+    assert face.tune_of({}).max_hold_s == 120.0

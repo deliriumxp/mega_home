@@ -513,3 +513,51 @@ def test_долгое_пустое_движение_разрежает_пров�
     watch.hits = 0
     watching[0] = True
     assert run._detect_due(110.5) is True
+
+
+def test_motion_loop_строит_roi_по_движению_и_по_стоящим_объектам() -> None:
+    watch = mo.person.PersonWatch(every=1.0, threshold=0.5, frames=2, hold=30.0)
+    run = mo.MotionLoop(
+        np,
+        {"fps": 5, "frames": 2, "mask": [[[0.0, 0.0], [1.0, 0.0], [1.0, 0.3], [0.0, 0.3]]]},
+        emit=lambda *_a: None,
+        person=(watch, object(), mo.PersonTune()),
+    )
+    assert run._mask is not None
+    # При компактном движении строится ROI-вырез (меньше всего кадра).
+    roi_m = run._roi_of([(10, 20, 30, 50)], frozenset(), people_all=False)
+    assert roi_m is not None and (roi_m[2] - roi_m[0]) * (roi_m[3] - roi_m[1]) <= 0.62
+    # При живом просмотре всего кадра (`people_all=True`) ROI отключён.
+    assert run._roi_of([(10, 20, 30, 50)], frozenset(), people_all=True) is None
+    # В покое (`boxes=None`) для стоящего объекта ROI строится вокруг его последнего квадрата.
+    run._prev_boxes["person"] = ((120.0, 30.0, 150.0, 80.0),)
+    roi_idle = run._roi_of(None, frozenset({"person"}), people_all=False)
+    assert roi_idle is not None and roi_idle[0] > 0.3
+
+
+def test_motion_loop_не_утекает_неподтверждённой_рамкой_в_prev_boxes(monkeypatch) -> None:
+    watch = mo.person.PersonWatch(every=0.2, threshold=0.5, frames=2, hold=30.0)
+    run = mo.MotionLoop(
+        np,
+        {"fps": 5, "frames": 1, "person": {"every": 0.2, "threshold": 0.5, "keepThreshold": 0.28}},
+        emit=lambda *_a: None,
+        person=(watch, object(), mo.PersonTune()),
+    )
+    answers = iter([
+        ({"person": (0.8, (10.0, 10.0, 40.0, 60.0))}, None, [(10.0, 10.0, 40.0, 60.0)], 0.001),
+        ({}, None, [], 0.001),
+    ])
+    monkeypatch.setattr(mo, "_detect_objects", lambda *_a, **_kw: next(answers))
+
+    async def scenario() -> None:
+        # 1-й кадр: один хит из frames=2 (не подтверждён) — в _prev_boxes НЕ записывается.
+        await run.step_detected(0.1, [(10, 10, 40, 60)], b"frame1")
+        assert watch.present is False and watch.hits == 1
+        assert "person" not in run._prev_boxes
+        # 2-й кадр: промах → hits=0, _prev_boxes пуст.
+        run._last_detect = -1e9
+        watch.checked = -1e9
+        await run.step_detected(0.1, [(10, 10, 40, 60)], b"frame2")
+        assert watch.present is False and watch.hits == 0 and run._prev_boxes == {}
+
+    asyncio.run(scenario())

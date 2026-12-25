@@ -781,6 +781,14 @@ def test_размер_ядра_не_растёт_прикладной_логик
     п. 2 закрытого списка — учёт активных/подтверждающихся поз в `AvReader` и `PoseWatch._deadline`
     (`pose_watch.py`, `video_pipeline.py`) и открытие отдельной метки архива для поз без окна движения
     (`recorder_events.py`). Замер — 22 820; планка — +42.
+    ⚠ 22 862 → 23 237 (аудит видеоаналитики: удержание стоящего человека, маска по точке опоры, Motion-ROI объектов,
+    пробуждение сна на первом ключевом кадре), п. 2 закрытого списка — режим «неподвижный трек» с допуском
+    пропусков, периодической сверкой квадрата через YOLOX и потолком `maxHoldSec` в `pose.py`/`pose_watch.py`,
+    фильтрация по точке опоры и `minSize` в `person.py`/`pose.py`, наследование маски в `plate_watch.py`,
+    Motion-ROI и гистерезис удержания объектов в `motion.py`/`person.py`, настраиваемый `maxHoldSec` в
+    `face.py`/`face_watch.py`/`plate.py`/`plate_watch.py`, оконное пробное пробуждение из сна по ключевому
+    кадру в `video_av.py`, удержание `AvReader` при активных лицах/номерах в `video_pipeline.py` и сброс
+    локального трека аналитики в `recorder.py`. Замер — 23 195; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 22862
+    assert total <= 23237

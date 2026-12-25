@@ -111,6 +111,8 @@ class MotionLoop:
         self._pending_motion: tuple[Any, Any] | None = None
         self._pending_idle: Any = None
         self._prev_people: tuple[Box, ...] = ()
+        self._prev_boxes: dict[str, tuple[Box, ...]] = {}
+        self._mask = spec.get("mask")
 
     def _detect_due(self, now: float, *, idle: bool = False) -> bool:
         every = min(w.every for w in self.watches.values())
@@ -129,12 +131,42 @@ class MotionLoop:
         interval = max(every, min(max(every * 3.0, self.present_step_s), min(w.hold for w in present) / 3.0)) if present and not rising and all(now - w.started_at > person.BEST_SHOT_S for w in present) else every
         return now - self._last_detect >= interval * person._DUE_JITTER  # noqa: SLF001
 
+    def _roi_of(self, boxes: Any, keep_labels: frozenset[str], people_all: bool) -> tuple[float, float, float, float] | None:
+        """Построить ROI-вырез из зон движения и/или квадратов стоящих объектов (кроме живого просмотра всего кадра)."""
+        if people_all:
+            return None
+        raw_boxes: list[tuple[float, float, float, float]] = []
+        if boxes:
+            raw_boxes.extend(boxes)
+        for lbl in keep_labels:
+            raw_boxes.extend(self._prev_boxes.get(lbl, ()))
+        if not raw_boxes:
+            return None
+        norm = [
+            [float(x0) / WIDTH, float(y0) / HEIGHT, float(x1 - x0) / WIDTH, float(y1 - y0) / HEIGHT]
+            for x0, y0, x1, y1 in raw_boxes
+            if x1 > x0 and y1 > y0
+        ]
+        return person.motion_roi(norm) if norm else None
+
     async def _run_detect(self, loop: Any, frame: Any, classes: dict[str, tuple[int, ...]], boxes: Any, min_thr: float, people_all: bool = False, keep_labels: frozenset[str] = frozenset()) -> Any:
+        roi = self._roi_of(boxes, keep_labels, people_all)
+
         def _exec(used_frame: Any) -> Any:
             extra: list[Any] = [people_all, keep_labels] if keep_labels else ([True] if people_all else [])
             args = (_detect_objects, self.np, self.model, used_frame, classes, boxes, self.tune.min_size, min_thr, *extra)
-            if self.keep_threshold is not None and self._prev_people:
-                kw = {"keep_threshold": self.keep_threshold, "prev_people": self._prev_people}
+            kw: dict[str, Any] = {}
+            if self.keep_threshold is not None and (self._prev_people or any(self._prev_boxes.get(l) for l in keep_labels)):
+                kw["keep_threshold"] = self.keep_threshold
+                kw["prev_people"] = self._prev_people
+                if self._prev_boxes:
+                    kw["prev_boxes"] = dict(self._prev_boxes)
+            if getattr(_detect_objects, "_supports_roi_mask", False):
+                if roi is not None:
+                    kw["roi"] = roi
+                if self._mask:
+                    kw["mask"] = self._mask
+            if kw:
                 return loop.run_in_executor(None, lambda: _detect_objects(*args[1:], **kw))
             return loop.run_in_executor(None, *args)
 
@@ -243,7 +275,11 @@ class MotionLoop:
             for label, w in self.watches.items():
                 hit = found.get(label)
                 value, best_box = hit if hit is not None else (0.0, None)
-                started = w.seen(value, now)
+                started = w.seen(value, now, keep_threshold=self.keep_threshold)
+                if (w.present or started) and best_box is not None:
+                    self._prev_boxes[label] = tuple(people) if (label == "person" and people) else (best_box,)
+                elif not w.present and w.hits == 0:
+                    self._prev_boxes.pop(label, None)
                 if value >= w.threshold:
                     self._motion_started = now
                 if label == "person" and self.on_person_boxes is not None:
@@ -277,7 +313,9 @@ class MotionLoop:
                 host_load.spent(self.person_load_key, spent)
                 for label, w in present.items():
                     hit = found.get(label)
-                    w.seen(hit[0] if hit is not None else 0.0, now)
+                    if hit is not None and hit[1] is not None:
+                        self._prev_boxes[label] = tuple(people) if (label == "person" and people) else (hit[1],)
+                    w.seen(hit[0] if hit is not None else 0.0, now, keep_threshold=self.keep_threshold)
                 if "person" in active_cls and self.on_person_boxes is not None:
                     self.on_person_boxes(people)
                 self._last_used_frame = None
@@ -285,6 +323,7 @@ class MotionLoop:
             last_hit = w.last_hit
             if w.gone(now):
                 self._motion_started = now
+                self._prev_boxes.pop(label, None)
                 ago = round(max(0.0, now - last_hit), 2) if last_hit > -1e8 else 0.0
                 self.emit(label, {label: "stop", "ago": ago}, None)
                 if label == "person" and not watching and self.on_person_boxes is not None:
@@ -297,6 +336,7 @@ class MotionLoop:
         self._pending_idle = None
         self._last_used_frame = None
         self._prev_people = ()
+        self._prev_boxes.clear()
         if self.active:
             self._stop(force=True)
         else:
@@ -312,6 +352,7 @@ class MotionLoop:
             self._last_detect = -1e9
             self._pending_idle = None
             self._prev_people = ()
+            self._prev_boxes.clear()
         for label, w in self.watches.items():
             if not force:
                 w.miss()
@@ -454,12 +495,24 @@ def _detect_objects(
     keep_labels: frozenset[str] = frozenset(),
     keep_threshold: float | None = None,
     prev_people: tuple[Box, ...] = (),
+    prev_boxes: dict[str, tuple[Box, ...]] | None = None,
+    roi: tuple[float, float, float, float] | None = None,
+    mask: Any = None,
 ) -> tuple[dict[str, tuple[float, Box]], Any, list[Box], float]:
     """Найти движущиеся объекты всех включённых типов за один проход сети (в исполнителе)."""
     began = time.thread_time()
     people: list[Box] = []
     try:
-        extra = {"keep_threshold": keep_threshold, "prev_people": prev_people} if (keep_threshold is not None and prev_people) else {}
+        extra: dict[str, Any] = {}
+        if keep_threshold is not None and (prev_people or prev_boxes):
+            extra["keep_threshold"] = keep_threshold
+            extra["prev_people"] = prev_people
+            if prev_boxes:
+                extra["prev_boxes"] = prev_boxes
+        if roi is not None:
+            extra["roi"] = roi
+        if mask:
+            extra["mask"] = mask
         found, decoded = person.detect_objects(
             np, model, frame, classes, people=people, threshold=threshold, min_size=min_size, motion_boxes=boxes, scale_from=(WIDTH, HEIGHT), people_all=people_all, keep_labels=keep_labels, **extra,
         )
@@ -467,6 +520,9 @@ def _detect_objects(
         LOGGER.debug("Кадр детектора объектов не разобрался: %s", err)
         found, decoded = {}, None
     return found, decoded, people, time.thread_time() - began
+
+
+_detect_objects._supports_roi_mask = True  # type: ignore[attr-defined]
 
 
 def _person_shot(frame: Any, box: tuple[float, float, float, float], tune: PersonTune) -> bytes | None:

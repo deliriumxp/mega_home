@@ -682,3 +682,51 @@ def test_av_reader_останавливается_на_потоке_только
             await task
 
     asyncio.run(_run())
+
+
+def test_adaptive_gate_wake_probe_будит_сон_на_probe_hold_s() -> None:
+    tune = video_av.tune_of({"adaptive": {"warmupSec": 2.0, "idleAfterSec": 2.0, "probeHoldSec": 1.5}})
+    gate = video_av.AdaptiveGate(tune, start_at=0.0)
+    gate.on_packet(True, 5000, 0.0)
+    gate.on_packet(True, 5000, 2.0)
+    assert gate.on_packet(True, 5000, 5.0) == "decode_key"
+    assert gate.active is False
+
+    # Первое заметное изменение на ключевом кадре будит полный декод на probeHoldSec (1.5 с).
+    gate.wake_probe(5.0)
+    assert gate.active is True
+    assert gate.on_packet(False, 500, 5.5) == "decode"
+    # Если движение не подтвердилось за 1.5 с — засыпает обратно.
+    assert gate.on_packet(False, 500, 6.6) == "skip"
+    assert gate.active is False
+
+
+def test_idle_key_changed_отсекает_рассыпанный_шум_маску_калибровку_и_вспышку_но_будит_на_объекте() -> None:
+    from types import SimpleNamespace
+
+    prev = np.full((video_av.HEIGHT, video_av.WIDTH), 80, dtype=np.uint8)
+    det = SimpleNamespace(threshold=30.0, area=6, lightning=0.8, masked=None, calibrating=False)
+
+    # 1) 40 разбросанных по кадру одиночных пикселей ИК-шума — НЕ будят (в каждом окне 16x16 < 6 пикселей).
+    noisy = prev.copy()
+    for i in range(40):
+        noisy[(i * 7) % video_av.HEIGHT, (i * 19) % video_av.WIDTH] = 200
+    assert video_av._idle_key_changed(np, prev, noisy, det, min_cells=2) is False  # noqa: SLF001
+
+    # 2) Компактный объект 16x24 (затрагивает ≥ 2 окна 16x16) — БУДИТ.
+    obj = prev.copy()
+    obj[32:56, 64:80] = 200
+    assert video_av._idle_key_changed(np, prev, obj, det, min_cells=2) is True  # noqa: SLF001
+
+    # 3) Тот же объект в закрытой маской зоне — НЕ будит.
+    mask = np.zeros((video_av.HEIGHT, video_av.WIDTH), dtype=bool)
+    mask[20:70, 50:100] = True
+    det.masked = mask
+    assert video_av._idle_key_changed(np, prev, obj, det, min_cells=2) is False  # noqa: SLF001
+    det.masked = None
+
+    # 4) Вспышка > lightning (переключение ИК день/ночь) и калибровка — НЕ будят.
+    flash = np.full_like(prev, 220)
+    assert video_av._idle_key_changed(np, prev, flash, det, min_cells=2) is False  # noqa: SLF001
+    det.calibrating = True
+    assert video_av._idle_key_changed(np, prev, obj, det, min_cells=2) is False  # noqa: SLF001

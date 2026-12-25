@@ -54,6 +54,7 @@ _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "hold_key_max_gop_s": ("holdKeyMaxGopSec", 3.5, 0.5, 30.0, False),
     "max_gop_bytes": ("maxGopBytes", 4_000_000, 512_000, 16_000_000, True),
     "cbr_gop_s": ("cbrGopSec", 3.0, 1.0, 15.0, False),
+    "key_wake_cells": ("keyWakeCells", 2, 1, 20, True),
 }
 AdaptiveTune: Any = make_dataclass(
     "AdaptiveTune",
@@ -132,6 +133,14 @@ class AdaptiveGate:
             return False
         return not (self.gop_s > self.tune.cbr_gop_s and self.cbr_flat)
 
+    def wake_probe(self, now: float) -> None:
+        """Короткое пробуждение из сна по первому заметному изменению на ключевом кадре."""
+        if self.keyframes_only or not self.tune.enabled:
+            return
+        self.active = True
+        self._spike_hits = 0
+        self._active_until = max(self._active_until, now + self.tune.probe_hold_s)
+
     def on_packet(
         self,
         is_key: bool,
@@ -205,6 +214,24 @@ class AdaptiveGate:
         self._spike_hits = 0
         self._update_p_stats(size)
         return "skip"
+
+
+def _idle_key_changed(np: Any, prev_g: Any, cur_g: Any, detector: Any, min_cells: int = 2) -> bool:
+    """Сгруппированное по окнам 16×16 изменение на ключевом кадре в сне (отсекает рассыпанный шум и вспышки)."""
+    if prev_g is None or detector.calibrating:
+        return False
+    diff = np.abs(cur_g.astype(np.int16) - prev_g.astype(np.int16)) > detector.threshold
+    if detector.masked is not None:
+        diff[detector.masked] = False
+    changed = int(np.count_nonzero(diff))
+    if changed >= int(HEIGHT * WIDTH * detector.lightning):
+        return False
+    if changed < max(int(detector.area) * min_cells, 12):
+        return False
+    rows = diff.view(np.uint8).reshape(HEIGHT // 8, 8, WIDTH).sum(axis=1, dtype=np.uint16)
+    cells = rows.reshape(HEIGHT // 8, WIDTH // 8, 8).sum(axis=2)
+    win = (cells[:-1, :-1] + cells[1:, :-1] + cells[:-1, 1:] + cells[1:, 1:]) >= max(int(detector.area), 6)
+    return int(np.count_nonzero(win)) >= max(1, int(min_cells))
 
 
 def _y_plane_to_motion(np: Any, frame: Any) -> bytes:
@@ -358,6 +385,7 @@ class AvReader:
             gop_buf: list[Any] = []
             gop_bytes, det_count = 0, 0
             prev_had_motion = False
+            prev_idle_gray: Any = None
             det_step = (1.0 / self.spec.detect_fps) if self.spec.detect_fps else 0.0
             last_det_at = last_latest_at = last_prog_at = -1e9
             last_cpu, last_report = time.thread_time(), time.monotonic()
@@ -370,8 +398,8 @@ class AvReader:
                     last_prog_at = now_m
                     self._loop.call_soon_threadsafe(self._on_progress)
 
-            def handle_frame(fr: Any, now_m: float, *, force_det: bool) -> None:
-                nonlocal last_det_at, last_latest_at, det_count, prev_had_motion
+            def handle_frame(fr: Any, now_m: float, *, force_det: bool, idle_key: bool = False) -> None:
+                nonlocal last_det_at, last_latest_at, det_count, prev_had_motion, prev_idle_gray
                 note_progress(now_m)
                 now_wall = time.time()
                 self._latest_ref = (AvFrameRef(fr, big_w, big_h, now_m), now_wall)
@@ -399,6 +427,13 @@ class AvReader:
                     gray = _y_plane_to_motion(self._np, fr)
                     det_count += 1
                     if self._detector is not None and self._on_motion_result is not None:
+                        if idle_key and not self._detector.calibrating:
+                            cur_g = self._np.frombuffer(gray, dtype=self._np.uint8).reshape(HEIGHT, WIDTH)
+                            if _idle_key_changed(self._np, prev_idle_gray, cur_g, self._detector, self.adaptive.key_wake_cells):
+                                gate.wake_probe(now_m)
+                            prev_idle_gray = cur_g.copy()
+                        else:
+                            prev_idle_gray = None
                         share = self._detector.detect(gray)
                         # Кадр с `0.0` сразу после ненулевого `share` пропускать нельзя — иначе `moving` не сбросится.
                         if not share and not prev_had_motion and not self._has_active_state():
@@ -449,7 +484,7 @@ class AvReader:
                     gop_buf.clear()
                     gop_bytes = 0
                     for fr in cc.decode(pkt):
-                        handle_frame(fr, now_m, force_det=True)
+                        handle_frame(fr, now_m, force_det=True, idle_key=not gate.active)
                 elif action == "wake_gop":
                     replay = list(gop_buf)
                     gop_buf.clear()

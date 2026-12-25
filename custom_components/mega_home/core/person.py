@@ -266,6 +266,33 @@ def motion_roi(motion_boxes: list[Any] | None, *, margin: float = 0.40, min_frac
     return (x0, y0, x1, y1)
 
 
+def _point_in_poly(x: float, y: float, poly: list[Any]) -> bool:
+    inside = False
+    n = len(poly)
+    if n < 3:
+        return False
+    j = n - 1
+    for i in range(n):
+        try:
+            xi, yi = float(poly[i][0]), float(poly[i][1])
+            xj, yj = float(poly[j][0]), float(poly[j][1])
+        except (TypeError, ValueError, IndexError):
+            return False
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-9) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _foot_masked_px(x0: float, y0: float, x1: float, y1: float, w_px: int, h_px: int, mask: Any) -> bool:
+    """Проверить, лежит ли точка опоры (низ центра рамки) внутри одной из исключённых зон."""
+    if not mask or not isinstance(mask, list):
+        return False
+    fx = ((x0 + x1) * 0.5) / max(float(w_px), 1.0)
+    fy = min(y1 / max(float(h_px), 1.0), 0.999)
+    return any(isinstance(poly, list) and _point_in_poly(fx, fy, poly) for poly in mask)
+
+
 def detect_objects(
     np: Any,
     model: dict[str, Any],
@@ -281,7 +308,9 @@ def detect_objects(
     keep_labels: frozenset[str] = frozenset(),
     keep_threshold: float | None = None,
     prev_people: tuple[Box, ...] = (),
+    prev_boxes: dict[str, tuple[Box, ...]] | None = None,
     roi: tuple[float, float, float, float] | None = None,
+    mask: Any = None,
 ) -> tuple[dict[str, tuple[float, tuple[float, float, float, float]]], Any]:
     """Найти объекты запрошенных групп классов за один проход YOLOX-nano.
 
@@ -289,6 +318,7 @@ def detect_objects(
     (если заданы, например `176×96` детектора движения) либо в пикселях исходного кадра. Если переданы
     `motion_boxes`, засчитываются только объекты, пересекающиеся с областью движения (фильтр неподвижных).
     Если задан `roi` `(x0, y0, x1, y1)` в долях `[0..1]`, нейросеть прогоняется по вырезу с пересчётом координат.
+    Если задана `mask`, объекты с точкой опоры внутри исключённой зоны отсекаются.
     """
     if not classes:
         return {}, None
@@ -296,6 +326,7 @@ def detect_objects(
     src, w_px, h_px, is_pil = open_frame(frame, target_size=None if roi is not None else (mw, mh))
     full_src = None if ((is_pil and (src.width != w_px or src.height != h_px)) or (not is_pil and (src.shape[1] != w_px or src.shape[0] != h_px))) else src
     rx0 = ry0 = 0
+    rx1, ry1 = w_px, h_px
     det_src, det_w, det_h = src, w_px, h_px
     if roi is not None:
         cx0 = max(0, min(w_px - 1, int(round(roi[0] * w_px))))
@@ -303,7 +334,7 @@ def detect_objects(
         cx1 = max(cx0 + 1, min(w_px, int(round(roi[2] * w_px))))
         cy1 = max(cy0 + 1, min(h_px, int(round(roi[3] * h_px))))
         if cx1 - cx0 >= 32 and cy1 - cy0 >= 32 and (cx0 > 0 or cy0 > 0 or cx1 < w_px or cy1 < h_px):
-            rx0, ry0 = cx0, cy0
+            rx0, ry0, rx1, ry1 = cx0, cy0, cx1, cy1
             det_w, det_h = cx1 - cx0, cy1 - cy0
             det_src = src.crop((cx0, cy0, cx1, cy1)) if is_pil else np.ascontiguousarray(src[cy0:cy1, cx0:cx1])
     inp, scale, pad_x, pad_y = _prepare_input(np, det_src, det_w, det_h, is_pil, mw, mh)
@@ -319,8 +350,9 @@ def detect_objects(
         ]
 
     frame_area = max(float(w_px * h_px), 1.0)
-    use_keep = people is not None and bool(prev_people) and keep_threshold is not None and keep_threshold < threshold
-    score_floor = max(float(keep_threshold if use_keep else threshold), 0.0)
+    has_prev_any = bool(prev_people) or bool(prev_boxes and any(prev_boxes.get(lbl) for lbl in keep_labels))
+    can_keep = keep_threshold is not None and keep_threshold < threshold and has_prev_any
+    score_floor = max(float(keep_threshold if can_keep else threshold), 0.0)
     best: dict[str, tuple[float, tuple[float, float, float, float]]] = {}
 
     candidates: list[tuple[float, Box]] = []
@@ -342,12 +374,14 @@ def detect_objects(
             order = np.argsort(cand_scores)[::-1]
             cur_best = best[label][0] if label in best else 0.0
             collect = people is not None and label == "person"
+            prev_lbl = (prev_boxes.get(label) if prev_boxes else None) or (prev_people if label == "person" else ())
+            use_keep_lbl = bool(prev_lbl) and keep_threshold is not None and keep_threshold < threshold and (collect or label in keep_labels)
             for idx in order:
                 sc = float(cand_scores[idx])
                 above_thr = sc >= threshold
-                if not collect and (not above_thr or sc <= cur_best):
+                if not collect and (sc <= cur_best or (not above_thr and not use_keep_lbl)):
                     break
-                if not above_thr and not use_keep:
+                if not above_thr and not use_keep_lbl:
                     break
                 gy, gx = int(ys[idx]), int(xs[idx])
                 cx = (gx + float(head[0, gy, gx])) * stride
@@ -360,19 +394,27 @@ def detect_objects(
                 y1 = min(max(ry0 + (cy + bh / 2.0 - pad_y) / scale, 0.0), float(h_px))
                 if x1 - x0 < 2.0 or y1 - y0 < 2.0:
                     continue
-                if min_size > 0.0 and ((x1 - x0) * (y1 - y0) / frame_area) * 100.0 < min_size:
+                # Если вырез ROI сам обрезал объект по границе кропа, не отбрасываем его по усечённой площади и «ногам».
+                roi_bot_clip = ry1 < h_px and y1 >= ry1 - 3.0
+                roi_any_clip = roi_bot_clip or (rx0 > 0 and x0 <= rx0 + 3.0) or (ry0 > 0 and y0 <= ry0 + 3.0) or (rx1 < w_px and x1 >= rx1 - 3.0)
+                if min_size > 0.0 and not roi_any_clip and ((x1 - x0) * (y1 - y0) / frame_area) * 100.0 < min_size:
+                    continue
+                if not roi_bot_clip and _foot_masked_px(x0, y0, x1, y1, w_px, h_px, mask):
                     continue
                 if scale_from is not None:
                     box = (x0 * scale_from[0] / w_px, y0 * scale_from[1] / h_px, x1 * scale_from[0] / w_px, y1 * scale_from[1] / h_px)
                 else:
                     box = (x0, y0, x1, y1)
-                if collect:
-                    if above_thr and people_all:
-                        candidates.append((sc, box))
-                    elif not above_thr and any(_box_iou(box, pb) >= 0.2 for pb in prev_people):
-                        candidates.append((sc, box))
                 if not above_thr:
+                    if any(_box_iou(box, pb) >= 0.2 for pb in prev_lbl):
+                        if collect:
+                            candidates.append((sc, box))
+                        if label in keep_labels and sc > cur_best:
+                            best[label] = (sc, box)
+                            cur_best = sc
                     continue
+                if collect and people_all:
+                    candidates.append((sc, box))
                 if motion_px is not None and label not in keep_labels and not _overlaps_motion((x0, y0, x1, y1), motion_px):
                     continue
                 if sc > cur_best:
@@ -448,10 +490,11 @@ class PersonWatch:
         if not self.present:
             self.hits = 0
 
-    def seen(self, value: float, now: float) -> bool:
+    def seen(self, value: float, now: float, *, keep_threshold: float | None = None) -> bool:
         """Ответ сети; True — объект подтвердился сейчас (событие «началось»)."""
         self.checked = now
-        hit = value >= self.threshold
+        eff_thr = keep_threshold if (self.present and keep_threshold is not None and keep_threshold < self.threshold) else self.threshold
+        hit = value >= eff_thr
         self.hits = self.hits + 1 if hit else 0
         if self.present:
             if hit:

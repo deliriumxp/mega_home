@@ -506,3 +506,55 @@ def test_детектор_объектов_декодирует_jpeg_с_draft_и
     assert seen_shape == [(3, 192, 320)]
     # draft 1/2 уменьшил 640x360 до 320x180 -> возвращается None, чтобы снимок события брался из исходного JPEG.
     assert full_src is None
+
+
+def test_detect_objects_отсекает_маску_по_ногам_и_удерживает_стоящего_объекта_по_keep_threshold(monkeypatch) -> None:
+    frame = np.zeros((192, 320, 3), dtype=np.uint8)
+    head = np.zeros((85, 6, 10), dtype=np.float32)
+    # 1) Человек на дороге в верхней половине (cx=80, cy=48, 32x64 → ноги y1=80/192=0.417 < 0.5) с высоким score.
+    head[0, 1, 2], head[1, 1, 2], head[2, 1, 2], head[3, 1, 2] = 0.5, 0.5, 0.0, np.log(2.0)
+    head[4, 1, 2], head[5, 1, 2] = 0.95, 0.95
+    # 2) Человек на переднем плане (cx=240, cy=112, 48x128 → голова y0=48/192=0.25 в маске, ноги y1=176/192=0.917 вне маски), score=0.36.
+    head[0, 3, 7], head[1, 3, 7], head[2, 3, 7], head[3, 3, 7] = 0.5, 0.5, np.log(1.5), np.log(4.0)
+    head[4, 3, 7], head[5, 3, 7] = 0.6, 0.6
+
+    monkeypatch.setattr(person.nn, "run_graph", lambda *_a: [head])
+    model = {"graph": {"strides": (32,)}, "width": 320, "height": 192}
+    top_mask = [[[0.0, 0.0], [1.0, 0.0], [1.0, 0.5], [0.0, 0.5]]]
+
+    # Без удержания: первый отсечён маской (ноги в маске), второй ниже порога 0.5.
+    found_new, _ = person.detect_objects(np, model, frame, {"person": (0,)}, threshold=0.5, mask=top_mask)
+    assert found_new == {}
+
+    # С удержанием (keep_labels + prev_boxes + keep_threshold=0.28): стоящий человек на переднем плане удерживается!
+    prev_box = (216.0, 48.0, 264.0, 176.0)
+    found_held, _ = person.detect_objects(
+        np, model, frame, {"person": (0,)}, threshold=0.5,
+        keep_labels=frozenset({"person"}), keep_threshold=0.28, prev_boxes={"person": (prev_box,)}, mask=top_mask,
+    )
+    assert "person" in found_held and 0.30 < found_held["person"][0] < 0.50
+
+    # PersonWatch.seen использует keep_threshold только для уже подтверждённого объекта.
+    w = person.PersonWatch(every=1.0, threshold=0.5, frames=2, hold=30.0)
+    assert w.seen(0.36, 10.0, keep_threshold=0.28) is False and w.hits == 0
+    w.present, w.last_hit = True, 10.0
+    w.seen(0.36, 20.0, keep_threshold=0.28)
+    assert w.last_hit == 20.0
+
+
+def test_detect_objects_не_отсекает_по_маске_объект_обрезанный_снизу_границами_roi(monkeypatch) -> None:
+    frame = np.zeros((192, 320, 3), dtype=np.uint8)
+    head = np.zeros((85, 6, 10), dtype=np.float32)
+    # Внутри ROI (0..320, 0..80) объект упирается в нижний край выреза (y1 ≈ 80 < h_px=192).
+    head[0, 3, 5], head[1, 3, 5], head[2, 3, 5], head[3, 3, 5] = 0.5, 0.5, np.log(1.5), np.log(4.5)
+    head[4, 3, 5], head[5, 3, 5] = 0.9, 0.9
+
+    monkeypatch.setattr(person.nn, "run_graph", lambda *_a: [head])
+    model = {"graph": {"strides": (32,)}, "width": 320, "height": 192}
+    top_mask = [[[0.0, 0.0], [1.0, 0.0], [1.0, 0.5], [0.0, 0.5]]]
+
+    found, _ = person.detect_objects(
+        np, model, frame, {"person": (0,)}, threshold=0.5, min_size=15.0,
+        roi=(0.0, 0.0, 1.0, 80.0 / 192.0), mask=top_mask,
+    )
+    assert "person" in found

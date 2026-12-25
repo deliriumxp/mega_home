@@ -183,7 +183,9 @@ class FaceWatch:
                     had_face = self._observe(np, result, last_stamp, began)
                     checked_after_motion = began >= self._motion_at
                     if had_face:
-                        cap = began + tune.tail_s if watching else min(began + tune.tail_s, self._motion_at + max(tune.tail_s * 3.0, 18.0))
+                        # Долгий лимит `max_hold_s` даём опознанному жильцу; нераспознанный постер/рамку гасим за 18 с.
+                        hold_cap = max(tune.tail_s * 3.0, tune.max_hold_s if self.names else 18.0)
+                        cap = began + tune.tail_s if watching else min(began + tune.tail_s, self._motion_at + hold_cap)
                         self.until = max(self.until, cap)
                 left_any = False
                 for pid, last in list(self.seen.items()):
@@ -195,6 +197,8 @@ class FaceWatch:
                     self._notify_live()
                 if watching and not had_face and began - self._motion_at >= tune.tail_s:
                     step = tune.idle_step_s
+                elif not watching and had_face and began - self._motion_at >= tune.tail_s:
+                    step = max(tune.step_s, tune.idle_step_s)
                 else:
                     step = tune.burst_step_s if began - start < tune.burst_s else tune.step_s
                 deadline = began + step if watching else min(self.until, began + step)

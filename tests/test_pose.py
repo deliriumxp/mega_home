@@ -699,3 +699,176 @@ def test_дедупликация_вложенных_рамок_людей_и_д
     bt = live_boxes.BoxTracker()
     bt.update([[0.381, 0.724, 0.165, 0.276], [0.399, 0.719, 0.087, 0.235]], 10.0, 1.0, 5.0)
     assert len(bt.current(10.0)) == 1
+
+
+def test_pose_box_tracker_удерживает_неподвижного_человека_между_ключевыми_кадрами_и_снимает_после_ухода_в_дверь(monkeypatch: Any) -> None:
+    tracker = pose.PoseBoxTracker(refresh_every=3, max_age_s=1.2, stationary_max_age_s=10.0, miss_limit=2)
+    img = Image.new("RGB", (320, 180), (40, 40, 40))
+
+    def good_pose(cx: float, sc: float = 0.85) -> list[dict[str, Any]]:
+        kpts = [[cx + (i % 3 - 1) * 0.03, 0.2 + (i // 3) * 0.1, sc] for i in range(17)]
+        return [{"box": [cx - 0.08, 0.15, 0.16, 0.6], "score": sc, "kpts": kpts}]
+
+    calls: list[tuple[Any, Any]] = []
+    phase = 0
+
+    def fake_detect(_np: Any, _model: Any, _frame: Any, **kw: Any) -> list[dict[str, Any]]:
+        calls.append((kw.get("person_boxes"), kw.get("motion_boxes")))
+        if phase == 0:
+            return good_pose(0.45, 0.85)
+        if phase == 1:
+            # Стоит неподвижно, повернулся боком (уверенность 0.26 >= keep_min_score=0.24).
+            return good_pose(0.45, 0.26)
+        # Ушёл в дверь посреди кадра — пусто и в кропе, и в локальном ROI.
+        return []
+
+    monkeypatch.setattr(pose, "detect_poses", fake_detect)
+
+    p0, tr0 = pose.detect_poses_tracked(np, {}, img, tracker, now=10.0)
+    assert not tr0 and len(p0) == 1
+
+    # Ключевой кадр через 3 с (> max_age_s=1.2): в режиме stationary трекер не сбрасывается и проверяет квадрат.
+    phase = 1
+    p1, tr1 = pose.detect_poses_tracked(np, {}, img, tracker, now=13.0, stationary=True, keep_min_score=0.24)
+    assert tr1 and len(p1) == 1
+    assert calls[-1][0] is not None  # проверка по сохранённому квадрату без полного YOLOX
+
+    # 1-й пустой кадр: локальная перепроверка квадрата пустая, но трек держит 1 пропуск без моргания.
+    phase = 2
+    p2, tr2 = pose.detect_poses_tracked(np, {}, img, tracker, now=16.0, stationary=True, keep_min_score=0.24)
+    assert tr2 and len(p2) == 1
+    assert calls[-1][1] is not None  # была точечная перепроверка квадрата через motion_boxes
+
+    # 2-й пустой кадр подряд (miss_limit=2): человек действительно ушёл в дверь — скелет снимается.
+    p3, tr3 = pose.detect_poses_tracked(np, {}, img, tracker, now=19.0, stationary=True, keep_min_score=0.24)
+    assert tr3 and p3 == []
+
+
+def test_detect_poses_отсекает_маску_по_точке_опоры_и_учитывает_min_size() -> None:
+    model = pose.load(np, variant="fast")
+    rng = np.random.default_rng(19)
+    img = Image.fromarray(rng.integers(0, 256, size=(270, 480, 3), dtype=np.uint8), mode="RGB")
+    # Верхняя половина кадра закрыта маской (дорога/забор).
+    top_mask = [[[0.0, 0.0], [1.0, 0.0], [1.0, 0.5], [0.0, 0.5]]]
+    # Человек на дороге целиком в маске (ноги y=0.45) — отсекается; человек на переднем плане (голова 0.2, ноги 0.9) — остаётся.
+    in_mask = [0.1, 0.05, 0.2, 0.4]
+    foreground = [0.5, 0.2, 0.25, 0.7]
+    tiny = [0.75, 0.7, 0.05, 0.1]
+    res = pose.detect_poses(np, model, img, person_boxes=[in_mask, foreground, tiny], mask=top_mask, min_size=5.0)
+    assert len(res) == 1
+    assert res[0]["box"][0] > 0.4
+
+
+def test_classify_pose_на_потолочной_камере_без_видимых_ног_не_путает_стоящего_с_сидящим() -> None:
+    kpts = [[0.0, 0.0, 0.0] for _ in range(17)]
+    kpts[5], kpts[6] = [0.45, 0.30, 0.9], [0.55, 0.30, 0.9]
+    kpts[11], kpts[12] = [0.46, 0.52, 0.9], [0.54, 0.52, 0.9]
+    # Ракурс сверху: видны только плечи и таз, вертикальный габарит сжат (ratio ~ 1.25) — не «сидит».
+    assert pose.classify_pose(kpts, [0.40, 0.20, 0.20, 0.44]) is None
+    # Высокий вытянутый силуэт (ratio > 1.65) — «стоит».
+    assert pose.classify_pose(kpts, [0.42, 0.10, 0.16, 0.65]) == "standing"
+
+
+def test_pose_box_tracker_не_теряет_стоящего_при_refresh_every_и_сверяет_фантом_через_yolox(monkeypatch: Any) -> None:
+    tracker = pose.PoseBoxTracker(refresh_every=2, max_age_s=1.2, stationary_max_age_s=10.0, miss_limit=2)
+    img = Image.new("RGB", (320, 180), (40, 40, 40))
+
+    def mk_pose(cx: float, sc: float = 0.85) -> dict[str, Any]:
+        kpts = [[cx + (i % 3 - 1) * 0.03, 0.2 + (i // 3) * 0.1, sc] for i in range(17)]
+        return {"box": [cx - 0.08, 0.15, 0.16, 0.6], "score": sc, "kpts": kpts}
+
+    pose_a, pose_b = mk_pose(0.15), mk_pose(0.85)
+    seen_mboxes: list[Any] = []
+    mode = "init"
+
+    def fake_detect(_np: Any, _model: Any, _frame: Any, **kw: Any) -> list[dict[str, Any]]:
+        seen_mboxes.append((kw.get("person_boxes"), kw.get("motion_boxes")))
+        if mode == "init":
+            return [pose_a]
+        if mode == "refresh":
+            return [pose_a, pose_b]
+        if mode == "phantom":
+            # В кропе top-down выдаёт слабый шум (0.26), а YOLOX по motion_boxes ничего не находит!
+            return [mk_pose(0.15, 0.26)] if kw.get("person_boxes") is not None else []
+        return []
+
+    monkeypatch.setattr(pose, "detect_poses", fake_detect)
+    # 1) Находим стоящего A, затем через refresh_every шагов справа движется B — refresh включает квадрат A!
+    pose.detect_poses_tracked(np, {}, img, tracker, now=10.0)
+    tracker._since_full = 2  # noqa: SLF001
+    mode = "refresh"
+    out, used = pose.detect_poses_tracked(np, {}, img, tracker, now=10.5, motion_boxes=[[0.78, 0.2, 0.14, 0.5]])
+    assert not used and len(out) == 2
+    assert seen_mboxes[-1][0] is None and len(seen_mboxes[-1][1]) == 2  # и движение B, и квадрат стоящего A
+
+    # 2) Защита от вечного фантома: на шаге stationary_verify_every=2 идёт сверка YOLOX и фантом снимается.
+    tracker.update([pose_a], 20.0, full=True)
+    mode = "phantom"
+    p1, _ = pose.detect_poses_tracked(np, {}, img, tracker, now=22.0, stationary=True, stationary_verify_every=2)
+    assert len(p1) == 1  # шаг 1: ещё кроп
+    p2, _ = pose.detect_poses_tracked(np, {}, img, tracker, now=24.0, stationary=True, stationary_verify_every=2)
+    assert len(p2) == 1  # шаг 2: кроп
+    # На шаге 3 (_since_stat_verify == 2 >= 2) вызывается YOLOX → пусто → misses=1; затем на шаге 4/5 сброс.
+    pose.detect_poses_tracked(np, {}, img, tracker, now=26.0, stationary=True, stationary_verify_every=2)
+    assert seen_mboxes[-1][0] is None and seen_mboxes[-1][1] is not None
+    assert tracker._tracks[0]["misses"] == 1  # noqa: SLF001
+    # add_tracks добавляет нового B, не обнуляя misses=1 у A.
+    tracker.add_tracks([pose_b])
+    assert tracker._tracks[0]["misses"] == 1 and tracker._tracks[1]["misses"] == 0  # noqa: SLF001
+
+
+def test_pose_watch_не_ломает_step_s_от_частых_pulse_и_подтверждает_позу_в_stationary(monkeypatch: Any) -> None:
+    async def run() -> None:
+        arr = np.zeros((180, 320, 3), dtype=np.uint8)
+        calls = 0
+
+        def fake_infer(*_a: Any) -> tuple[list[dict[str, Any]], float]:
+            nonlocal calls
+            calls += 1
+            return [{"box": [0.1, 0.2, 0.2, 0.5], "score": 0.9, "kpts": [[0.2, 0.3, 0.9]] * 17}], 0.005
+
+        monkeypatch.setattr(pose_watch, "_infer", fake_infer)
+
+        class _Env:
+            async def run(self, fn: Any, *args: Any) -> Any:
+                return fn(*args)
+
+        stamp = time.time()
+        emitted: list[tuple[str, dict[str, Any]]] = []
+
+        class _Pipe:
+            plan = SimpleNamespace(
+                id="cam-pace",
+                detect=SimpleNamespace(params={"pose": {"enabled": True, "stepSec": 0.25, "stationaryStepSec": 2.0, "confirmSec": 1.0}}),
+            )
+            rec = SimpleNamespace(env=_Env(), face_sem=asyncio.Semaphore(1), pose_sem=asyncio.Semaphore(1))
+
+            def latest_raw(self) -> tuple[Any, float]:
+                nonlocal stamp
+                stamp += 0.01
+                return arr, stamp
+
+            def emit(self, ev: str, data: dict[str, Any], _file: Any) -> None:
+                emitted.append((ev, data))
+
+            def note_live_change(self) -> None:
+                pass
+
+        pw = pose_watch.PoseWatch(_Pipe())  # type: ignore[arg-type]
+        for _ in range(5):
+            pw.pulse([[0.1, 0.2, 0.2, 0.4]])
+            await asyncio.sleep(0.03)
+        # За ~0.15 с при stepSec=0.25 должен быть ровно 1 прогон, а не 5 от каждого pulse().
+        assert calls == 1
+        pw.close()
+
+        # В stationary с шагом 2.0 с reset_gap адаптируется к step_ref=2.0 и подтверждает позу без вечного сброса.
+        kpts = [[0.0, 0.0, 0.0] for _ in range(17)]
+        kpts[5], kpts[6] = [0.25, 0.60, 0.9], [0.25, 0.64, 0.9]
+        kpts[11], kpts[12] = [0.55, 0.61, 0.9], [0.55, 0.65, 0.9]
+        items = [{"box": [0.15, 0.54, 0.70, 0.20], "score": 0.9, "kpts": kpts}]
+        await pw._update_postures(items, None, 100.0, step_ref=2.0)  # noqa: SLF001
+        await pw._update_postures(items, None, 102.0, step_ref=2.0)  # noqa: SLF001
+        assert emitted == [("pose_lying", {"pose_lying": "start", "score": 0.9})]
+
+    asyncio.run(run())

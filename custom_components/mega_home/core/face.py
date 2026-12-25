@@ -50,6 +50,7 @@ _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "idle_step_s": ("idleStepSec", 1.5, 0.2, 10.0, False),
     "same_score": ("sameScore", 0.55, 0.2, 0.95, False),
     "recheck_s": ("recheckSec", 2.5, 0.2, 30.0, False),
+    "max_hold_s": ("maxHoldSec", 120.0, 15.0, 600.0, False),
     "shot_width": ("shotWidth", 480, 160, 1280, True),
 }
 # Параметры детекции и очереди лиц из конфига менеджера (единая таблица имён, умолчаний и границ).

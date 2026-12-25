@@ -61,6 +61,7 @@ _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "roi_max_frac": ("roiMaxFrac", 0.72, 0.0, 0.95, False),
     "parked_hits": ("parkedHits", 3, 1, 10, True),
     "parked_recheck_s": ("parkedRecheckSec", 12.0, 2.0, 120.0, False),
+    "max_hold_s": ("maxHoldSec", 180.0, 15.0, 600.0, False),
     "shot_width": ("shotWidth", 480, 160, 1280, True),
 }
 PlateTune: Any = make_dataclass("PlateTune", [(a, int if s[4] else float, s[1]) for a, s in _TUNE_SPEC.items()], frozen=True)

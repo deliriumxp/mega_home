@@ -19,6 +19,12 @@ _DEFAULT_THR = 0.25
 _DEFAULT_CONFIRM_S = 1.2
 _DEFAULT_HOLD_S = 5.0
 _DEFAULT_SHOT_W = 480
+_DEFAULT_STAT_STEP_S = 2.0
+_DEFAULT_STAT_AGE_S = 10.0
+_DEFAULT_MISS_LIMIT = 2
+_DEFAULT_KEEP_SCORE = 0.24
+_DEFAULT_STAT_VERIFY = 5
+_DEFAULT_MAX_HOLD_S = 180.0
 _MIN_PACE_MULT = 1.15
 _MOTION_WIN_S = 1.5
 
@@ -41,6 +47,11 @@ def _infer(
     variant: str | None = None,
     tracker: pose.PoseBoxTracker | None = None,
     motion_boxes: list[Any] | None = None,
+    stationary: bool = False,
+    keep_min_score: float = _DEFAULT_KEEP_SCORE,
+    stationary_verify_every: int = _DEFAULT_STAT_VERIFY,
+    mask: Any = None,
+    min_size: float = 0.0,
 ) -> tuple[list[dict[str, Any]], float]:
     t0 = time.thread_time()
     model = pose.load(np, variant=variant, size=size)
@@ -48,11 +59,13 @@ def _infer(
         items, _ = pose.detect_poses_tracked(
             np, model, raw, tracker, threshold=threshold, max_people=max_people,
             person_boxes=person_boxes, motion_boxes=motion_boxes,
+            stationary=stationary, keep_min_score=keep_min_score,
+            stationary_verify_every=stationary_verify_every, mask=mask, min_size=min_size,
         )
     else:
         items = pose.detect_poses(
             np, model, raw, threshold=threshold, max_people=max_people,
-            person_boxes=person_boxes, motion_boxes=motion_boxes,
+            person_boxes=person_boxes, motion_boxes=motion_boxes, mask=mask, min_size=min_size,
         )
     return items, time.thread_time() - t0
 
@@ -76,23 +89,41 @@ class PoseWatch:
         self.confirm_s = _num(cfg, "confirmSec", _DEFAULT_CONFIRM_S, 0.2, 10.0)
         self.hold_s = _num(cfg, "holdSec", _DEFAULT_HOLD_S, 1.0, 60.0)
         self.shot_width = int(_num(cfg, "shotWidth", float(_DEFAULT_SHOT_W), 160, 1280))
+        self.stationary_step_s = _num(cfg, "stationaryStepSec", _DEFAULT_STAT_STEP_S, 0.5, 10.0)
+        self.stationary_max_age_s = _num(cfg, "stationaryMaxAgeSec", _DEFAULT_STAT_AGE_S, 1.5, 60.0)
+        self.miss_limit = int(_num(cfg, "missLimit", float(_DEFAULT_MISS_LIMIT), 1, 6))
+        self.keep_min_score = _num(cfg, "keepMinScore", _DEFAULT_KEEP_SCORE, 0.15, 0.60)
+        self.stationary_verify_every = int(_num(cfg, "stationaryVerifyEvery", float(_DEFAULT_STAT_VERIFY), 1, 30))
+        self.max_hold_s = _num(cfg, "maxHoldSec", _DEFAULT_MAX_HOLD_S, 15.0, 900.0)
+        p_cfg = params.get("person") if isinstance(params.get("person"), dict) else {}
+        self.min_size = _num(cfg, "minSize", _num(p_cfg, "minSize", 0.0, 0.0, 100.0), 0.0, 100.0)
+        self.mask = cfg.get("mask") if "mask" in cfg else params.get("mask")
         self._override_model: str | None = None
-        self._tracker = pose.PoseBoxTracker()
+        self._tracker = pose.PoseBoxTracker(
+            stationary_max_age_s=self.stationary_max_age_s,
+            miss_limit=self.miss_limit,
+        )
         self._postures: dict[str, dict[str, Any]] = {}
         w = int(_num(cfg, "width", 0, 0, 640))
         h = int(_num(cfg, "height", 0, 0, 480))
         self.size = (w, h) if (w >= 128 and h >= 96 and w % 32 == 0 and h % 32 == 0) else None
         self.task: asyncio.Task[None] | None = None
+        self._wake_ev: asyncio.Event | None = None
+        self._in_stationary_sleep = False
         self._live_until = 0.0
         self._bg_until = 0.0
+        self._motion_at = -1e9
         self._items: list[dict[str, Any]] = []
         self._updated_at = 0.0
         self._captured_at = 0.0
         self._motion_boxes: list[tuple[float, list[list[float]]]] = []
 
+    def _effective_ttl(self) -> float:
+        return max(self.ttl_s, self.stationary_step_s * 2.5, 6.0) if self.bg_enabled else self.ttl_s
+
     @property
     def captured_at(self) -> float:
-        return self._captured_at if (self._items and time.monotonic() - self._updated_at <= self.ttl_s) else 0.0
+        return self._captured_at if (self._items and time.monotonic() - self._updated_at <= self._effective_ttl()) else 0.0
 
     def active_model(self) -> str:
         chosen = (self._override_model if time.monotonic() < self._live_until else None) or self.model_variant
@@ -111,9 +142,16 @@ class PoseWatch:
             return
         self.task = asyncio.create_task(self._run())
 
+    def _signal_wake(self) -> None:
+        # Прерываем ожидание ТОЛЬКО в длинном стационарном сне, не ломая шаг `step_s` при движении и живом просмотре.
+        ev = self._wake_ev
+        if ev is not None and self._in_stationary_sleep:
+            ev.set()
+
     def pulse(self, boxes: list[list[float]] | None = None, now_mono: float | None = None) -> None:
         """Разбудить фоновую детекцию поз напрямую от движения (без ожидания события «Человек»)."""
         now = time.monotonic() if now_mono is None else now_mono
+        self._motion_at = now
         if boxes:
             cutoff = now - _MOTION_WIN_S
             self._motion_boxes = [(t, bs) for t, bs in self._motion_boxes if t >= cutoff]
@@ -122,6 +160,7 @@ class PoseWatch:
             return
         self._bg_until = max(self._bg_until, now + self.tail_s)
         self._ensure_task()
+        self._signal_wake()
 
     def trigger(self, now_mono: float | None = None) -> None:
         """Совместимость: разбудить фоновую детекцию поз без уточнения областей движения."""
@@ -145,6 +184,7 @@ class PoseWatch:
             self._tracker.reset()
         self._live_until = max(self._live_until, live_until)
         self._ensure_task()
+        self._signal_wake()
 
     def stop_watch(self) -> None:
         self._live_until = 0.0
@@ -157,7 +197,7 @@ class PoseWatch:
     def live_items(self) -> list[dict[str, Any]]:
         if not self._items:
             return []
-        if time.monotonic() - self._updated_at > self.ttl_s:
+        if time.monotonic() - self._updated_at > self._effective_ttl():
             self._items = []
             self._captured_at = 0.0
             return []
@@ -183,7 +223,7 @@ class PoseWatch:
                 emit(ev_name, {ev_name: "stop", "ago": ago}, None)
         self._postures.clear()
 
-    async def _update_postures(self, items: list[dict[str, Any]], raw: Any, now_m: float) -> None:
+    async def _update_postures(self, items: list[dict[str, Any]], raw: Any, now_m: float, *, step_ref: float | None = None) -> None:
         """События устойчивых поз (`pose_standing` / `pose_sitting` / `pose_lying`) для журнала и датчиков HA."""
         if not self.bg_enabled:
             return
@@ -200,7 +240,8 @@ class PoseWatch:
             prev = seen.get(ev_name)
             if prev is None or sc > prev[0]:
                 seen[ev_name] = (sc, list(item["box"]))
-        reset_gap = max(1.0, self.step_s * 3.0)
+        eff_step = step_ref if step_ref is not None else self.step_s
+        reset_gap = max(1.0, eff_step * 3.0)
         for ev_name, (sc, box) in seen.items():
             st = self._postures.get(ev_name)
             if st is None or (not st["active"] and now_m - st["last"] > reset_gap):
@@ -249,7 +290,7 @@ class PoseWatch:
             return False
         if any(st.get("active") for st in self._postures.values()):
             return True
-        return bool(self._items) and time.monotonic() - self._updated_at <= max(self.tail_s, 4.5)
+        return bool(self._items) and time.monotonic() - self._updated_at <= self._effective_ttl()
 
     def is_rising(self) -> bool:
         """Идёт подтверждение новой позы (нужны свежие кадры до истечения `confirm_s`)."""
@@ -258,14 +299,17 @@ class PoseWatch:
     def _deadline(self) -> float:
         if not self.bg_enabled:
             return self._live_until
-        # Держим цикл живым до истечения `hold_s` активных поз и хотя бы дольше `hold_key_max_gop_s` (3,5 с),
-        # чтобы при неподвижном человеке ключевой кадр успел прийти и продлить позу без ложного сброса.
+        # Держим цикл живым до истечения `hold_s` активных поз и на окно проверки стоящего человека по ключевым кадрам,
+        # но в фоне без нового движения не держим дольше `max_hold_s` (защита от вечного фантома).
         posture_until = max(
             (float(st.get("last") or 0.0) + self.hold_s for st in self._postures.values() if st.get("active")),
             default=0.0,
         )
-        present_until = (self._updated_at + max(self.tail_s, 4.5)) if self._items else 0.0
-        return max(self._live_until, self._bg_until, posture_until, present_until)
+        present_until = (self._updated_at + self._effective_ttl()) if self._items else 0.0
+        bg_deadline = max(self._bg_until, posture_until, present_until)
+        if self._motion_at > -1e8:
+            bg_deadline = min(bg_deadline, self._motion_at + max(self.tail_s * 3.0, self.max_hold_s))
+        return max(self._live_until, bg_deadline)
 
     def _pick_local_frame(self) -> tuple[Any, float, float] | None:
         fresh_fn = getattr(self.pipe, "fresh_frame", None)
@@ -281,12 +325,14 @@ class PoseWatch:
 
     async def _run(self) -> None:
         rec = self.pipe.rec
+        self._wake_ev = asyncio.Event()
         try:
             np = await rec.env.run(nn.import_numpy)
             last_stamp = 0.0
             while time.monotonic() < self._deadline():
                 began = time.monotonic()
                 watching = began < self._live_until
+                stationary = (not watching) and bool(self._items) and (began - self._motion_at >= self.tail_s)
                 # Живая открытая камера идёт отдельной очередью, чтобы фоновые позы других камер не тормозили её.
                 sem = (getattr(rec, "live_pose_sem", None) if watching else None) or getattr(rec, "pose_sem", rec.face_sem)
                 fallback_shot: tuple[Any, float, float] | None = None
@@ -298,25 +344,35 @@ class PoseWatch:
                 items: list[dict[str, Any]] | None = None
                 used_raw: Any = None
                 frame_mono = 0.0
+                frame_ttl = max(self._effective_ttl(), 5.0)
                 async with sem:
                     # Берём самый свежий кадр и области движения уже ПОСЛЕ входа в очередь нейросети.
                     picked = self._pick_local_frame() or fallback_shot
-                    if picked and picked[1] != last_stamp and time.time() - picked[1] < max(self.ttl_s, 5.0):
+                    if picked and picked[1] != last_stamp and time.time() - picked[1] < frame_ttl:
                         raw, last_stamp, frame_mono = picked
                         used_raw = raw
                         t0 = time.monotonic()
                         mboxes = self._recent_motion(t0)
                         variant = self.active_model()
-                        items, spent = await rec.env.run(
-                            _infer, np, raw, self.size, self.threshold, self.max_people,
+                        infer_args: tuple[Any, ...] = (
+                            np, raw, self.size, self.threshold, self.max_people,
                             None, variant, self._tracker, mboxes,
                         )
+                        if stationary or self.mask or self.min_size > 0.0 or self.keep_min_score != _DEFAULT_KEEP_SCORE or self.stationary_verify_every != _DEFAULT_STAT_VERIFY:
+                            infer_args = (
+                                *infer_args, stationary, self.keep_min_score,
+                                self.stationary_verify_every, self.mask, self.min_size,
+                            )
+                        items, spent = await rec.env.run(_infer, *infer_args)
                         elapsed = time.monotonic() - t0
                         host_load.spent(f"pose:{self.pipe.plan.id}", spent)
                 if items is not None:
                     now_m = time.monotonic()
                     if self.bg_enabled and items:
-                        self._bg_until = max(self._bg_until, now_m + self.tail_s)
+                        cap = now_m + (self._effective_ttl() if stationary else self.tail_s)
+                        if self._motion_at > -1e8:
+                            cap = min(cap, self._motion_at + max(self.tail_s * 3.0, self.max_hold_s))
+                        self._bg_until = max(self._bg_until, cap)
                     if now_m >= self._deadline():
                         break
                     had_prev = bool(self._items)
@@ -327,19 +383,37 @@ class PoseWatch:
                     if items or had_prev:
                         self._note_analytics(items, frame_mono)
                     if self.bg_enabled:
-                        await self._update_postures(items, used_raw, now_m)
+                        step_ref = self.stationary_step_s if (stationary and not self.is_rising()) else self.step_s
+                        await self._update_postures(items, used_raw, now_m, step_ref=step_ref)
                     if changed:
                         self._notify_live()
-                pause = max(self.step_s, elapsed * _MIN_PACE_MULT)
+                # При подтверждении новой позы (`is_rising`) не замедляемся до `stationary_step_s`, чтобы поза успела подтвердиться.
+                woke_during_infer = self._motion_at > began or time.monotonic() < self._live_until
+                stat_sleep = stationary and bool(self._items) and not self.is_rising() and not woke_during_infer
+                base_step = self.stationary_step_s if stat_sleep else self.step_s
+                pause = max(base_step, elapsed * _MIN_PACE_MULT)
                 left = self._deadline() - time.monotonic()
                 if left <= 0.0:
                     break
-                await asyncio.sleep(min(max(0.05, pause - (time.monotonic() - began)), left))
+                wait_s = min(max(0.05, pause - (time.monotonic() - began)), left)
+                if stat_sleep:
+                    self._wake_ev.clear()
+                    self._in_stationary_sleep = True
+                    try:
+                        await asyncio.wait_for(self._wake_ev.wait(), timeout=wait_s)
+                    except asyncio.TimeoutError:
+                        pass
+                    finally:
+                        self._in_stationary_sleep = False
+                else:
+                    await asyncio.sleep(wait_s)
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001
             LOGGER.warning("Камера %s: ошибка распознавания поз: %s", self.pipe.plan.id, err)
         finally:
+            self._in_stationary_sleep = False
+            self._wake_ev = None
             if self.task is asyncio.current_task():
                 self.task = None
             self._override_model = None

@@ -30,7 +30,7 @@ class PlateWatch:
         cfg = _plate_cfg(params)
         self.tune = plate.tune_of(cfg) if cfg is not None else None
         self.hi_res = bool(cfg.get("hiRes")) if cfg is not None else False
-        self.mask = cfg.get("mask") if cfg is not None else None
+        self.mask = cfg.get("mask") if (cfg is not None and "mask" in cfg) else params.get("mask")
         self.task: asyncio.Task[None] | None = None
         self.until = 0.0
         self._live_until = 0.0
@@ -211,7 +211,7 @@ class PlateWatch:
                     had_moving = self._observe(result, last_stamp, began, watching=watching)
                     checked_after_motion = began >= self._motion_at
                     if had_moving or self.active:
-                        cap = began + tune.tail_s if watching else min(began + tune.tail_s, self._motion_at + max(tune.tail_s * 3.0, 20.0))
+                        cap = began + tune.tail_s if watching else min(began + tune.tail_s, self._motion_at + max(tune.tail_s * 3.0, tune.max_hold_s))
                         self.until = max(self.until, cap)
                 left_any = False
                 for num, info in list(self.active.items()):

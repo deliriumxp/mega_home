@@ -402,3 +402,24 @@ def test_plate_roi_вырезает_область_движения_и_пере�
     bx, by, bw, bh = res["plates"][0]["box"]
     assert 0.35 < bx < 0.55 and 0.40 < by < 0.60 and bw > 0.05 and bh > 0.02
     assert len(ocr_boxes) == 1 and ocr_boxes[0][0] > 700.0
+
+
+def test_plate_watch_наследует_маску_камеры_и_использует_настраиваемый_max_hold_s() -> None:
+    from types import SimpleNamespace
+    from mega_home.core import plate_watch
+
+    mask = [[[0.0, 0.0], [1.0, 0.0], [1.0, 0.4], [0.0, 0.4]]]
+    pipe = SimpleNamespace(
+        plan=SimpleNamespace(id="cam-pl", detect=SimpleNamespace(params={"mask": mask, "plate": {"maxHoldSec": 240}})),
+        rec=SimpleNamespace(),
+    )
+    pw = plate_watch.PlateWatch(pipe)  # type: ignore[arg-type]
+    assert pw.mask == mask
+    assert pw.tune.max_hold_s == 240.0
+    assert plate.tune_of({}).max_hold_s == 180.0
+    # Явный `plate.mask = []` перекрывает общую маску камеры.
+    pipe_empty = SimpleNamespace(
+        plan=SimpleNamespace(id="cam-pl2", detect=SimpleNamespace(params={"mask": mask, "plate": {"mask": []}})),
+        rec=SimpleNamespace(),
+    )
+    assert plate_watch.PlateWatch(pipe_empty).mask == []  # type: ignore[arg-type]

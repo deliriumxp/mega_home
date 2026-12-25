@@ -554,8 +554,8 @@ class CameraPipeline:
             is_motion_probe=(lambda r=run: (not r.active) and r.moving > 0) if run is not None else (lambda: False),
             is_watching=lambda: time.monotonic() < self._live_until,
             is_present=(
-                lambda r=run: any(w.present for w in r.watches.values()) or self.poses.active_present()
-            ) if run is not None else self.poses.active_present,
+                lambda r=run: any(w.present for w in r.watches.values()) or self.poses.active_present() or bool(self.faces.names) or bool(self.plates.active)
+            ) if run is not None else (lambda: self.poses.active_present() or bool(self.faces.names) or bool(self.plates.active)),
             is_rising=(
                 lambda r=run: any(not w.present and w.hits > 0 for w in r.watches.values()) or self.poses.is_rising()
             ) if run is not None else self.poses.is_rising,
@@ -565,8 +565,10 @@ class CameraPipeline:
                 or any(w.present for w in r.watches.values())
                 or self.poses.active_present()
                 or self.poses.is_rising()
+                or bool(self.faces.names)
+                or bool(self.plates.active)
                 or time.monotonic() < self._live_until
-            ) if run is not None else (lambda: self.poses.active_present() or self.poses.is_rising() or time.monotonic() < self._live_until),
+            ) if run is not None else (lambda: self.poses.active_present() or self.poses.is_rising() or bool(self.faces.names) or bool(self.plates.active) or time.monotonic() < self._live_until),
         )
         self._av_readers[spec.key] = reader
         return reader
