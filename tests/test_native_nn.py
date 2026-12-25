@@ -405,6 +405,25 @@ def test_cha_и_winograd_без_паддинга_совпадают_с_numpy() -
     out_ref = nn.run_graph(np, g_cha, x)[0]
     assert np.allclose(out_nat, out_ref, atol=1e-4)
 
+    # 1b. Squeeze-and-Excitation 2-слойный с PReLU и HardSigmoid (OP_SE2, GhostFaceNet)
+    cmid = 12
+    w1 = rng.standard_normal((cmid, c)).astype(np.float32) * 0.15
+    b1 = rng.standard_normal((cmid,)).astype(np.float32) * 0.1
+    a1 = rng.uniform(0.05, 0.3, size=(cmid,)).astype(np.float32)
+    w2 = rng.standard_normal((c, cmid)).astype(np.float32) * 0.15
+    b2 = rng.standard_normal((c,)).astype(np.float32) * 0.1
+    g_se2 = {
+        "ops": [{
+            "op": "se2", "in": [0], "out": 1, "hs_mul": 0.2, "hs_add": 0.5,
+            "se1_w": np.ascontiguousarray(w1), "se1_b": b1, "se1_a": a1,
+            "se2_w": np.ascontiguousarray(w2), "se2_b": b2, "drop": (),
+        }],
+        "outputs": [1],
+    }
+    plan_se2 = native_nn.compile_graph(np, g_se2)
+    assert plan_se2 is not None and plan_se2["c_ops"][0].op == 15
+    assert np.allclose(native_nn.run_graph(np, plan_se2, x)[0], nn.run_graph(np, g_se2, x)[0], atol=1e-4)
+
     # 2. Winograd F(2x2, 3x3) с pad=0 (используется в OCR номеров)
     x2 = rng.standard_normal((32, 31, 63)).astype(np.float32)
     w2 = rng.standard_normal((48, 32 * 9)).astype(np.float32) * 0.08

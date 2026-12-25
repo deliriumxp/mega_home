@@ -108,6 +108,14 @@ def _read_graph(np: Any, path: Path) -> dict[str, Any]:
         ops = []
         for idx, spec in enumerate(meta["ops"]):
             item = dict(spec)
+            if item["op"] == "se2":
+                item["se1_w"] = np.ascontiguousarray(data[f"se1_w{idx}"].astype(np.float32))
+                item["se1_b"] = np.ascontiguousarray(data[f"se1_b{idx}"].astype(np.float32))
+                item["se1_a"] = np.ascontiguousarray(data[f"se1_a{idx}"].astype(np.float32))
+                item["se2_w"] = np.ascontiguousarray(data[f"se2_w{idx}"].astype(np.float32))
+                item["se2_b"] = np.ascontiguousarray(data[f"se2_b{idx}"].astype(np.float32))
+                ops.append(item)
+                continue
             wk = f"w{idx}"
             if wk in data:
                 w = data[wk].astype(np.float32)
@@ -176,6 +184,10 @@ def _read_graph(np: Any, path: Path) -> dict[str, Any]:
             graph["simcc"] = simcc
         if "heatmap" in meta:
             graph["heatmap"] = dict(meta["heatmap"])
+        if "norm" in meta:
+            graph["norm"] = dict(meta["norm"])
+        if "model" in meta:
+            graph["model"] = str(meta["model"])
         from . import native_nn  # noqa: PLC0415
 
         native_plan = native_nn.compile_graph(np, graph)
@@ -354,6 +366,14 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
             if "bias" in item:
                 gate = gate + item["bias"]
             gate = np.clip(gate * np.float32(1.0 / 6.0) + np.float32(0.5), np.float32(0.0), np.float32(1.0))
+            y = inp * gate.reshape(-1, 1, 1)
+        elif op == "se2":
+            gap = inp.mean(axis=(1, 2))
+            mid = item["se1_w"] @ gap + item["se1_b"]
+            mid = np.maximum(mid, np.float32(0.0)) + np.minimum(mid, np.float32(0.0)) * item["se1_a"]
+            gate = item["se2_w"] @ mid + item["se2_b"]
+            hm, ha = np.float32(item.get("hs_mul", 0.2)), np.float32(item.get("hs_add", 0.5))
+            gate = np.clip(gate * hm + ha, np.float32(0.0), np.float32(1.0))
             y = inp * gate.reshape(-1, 1, 1)
         elif op == "shuffle2":
             c, h, wi = inp.shape

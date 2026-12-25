@@ -12,8 +12,18 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
-from mega_home.core import face, recorder as rec, services, video_spec
+from mega_home.core import face, face_quality, recorder as rec, services, video_spec
 from mega_home.core.recorder_api import _installer_only, start_api
+
+
+def _sharp_jpeg(w: int = 320, h: int = 240) -> bytes:
+    """Синтетический JPEG с текстурой (резкость > 50), чтобы не отсекался фильтром размытия."""
+    yy, xx = np.mgrid[0:h, 0:w]
+    pat = (((xx // 8) ^ (yy // 8)) & 1).astype(np.uint8) * 60 + 90
+    arr = np.stack([pat, pat, pat], axis=-1)
+    buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGB").save(buf, "JPEG", quality=92)
+    return buf.getvalue()
 
 
 def test_модели_лиц_грузится_и_работает_прямой_проход() -> None:
@@ -117,12 +127,11 @@ def test_снимки_лиц_в_кольце_и_маршруты_закрыты_
 
 
 def test_recognize_jpeg_вырезает_миниатюру_из_pil_image_и_возвращает_вектор(monkeypatch: pytest.MonkeyPatch) -> None:
-    buf = io.BytesIO()
-    Image.new("RGB", (320, 240), (90, 110, 130)).save(buf, "JPEG")
+    raw = _sharp_jpeg(320, 240)
     pts = np.array([[130.0, 95.0], [170.0, 95.0], [150.0, 115.0], [135.0, 135.0], [165.0, 135.0]], dtype=np.float32)
     monkeypatch.setattr(face, "detect", lambda *_a, **_kw: [(0.92, (110.0, 70.0, 190.0, 160.0), pts)])
 
-    res = face.recognize_jpeg(np, buf.getvalue(), (), threshold=0.35)
+    res = face.recognize_jpeg(np, raw, (), threshold=0.35)
     assert res["match"] is None
     assert "shot" not in res["faces"][0]
     assert res["face"] == {"w": 80, "h": 90, "score": 0.92, "box": [0.3438, 0.2917, 0.25, 0.375]}
@@ -132,7 +141,7 @@ def test_recognize_jpeg_вырезает_миниатюру_из_pil_image_и_в
     assert crop_img.size == (160, 160)
 
     matched = face.recognize_jpeg(
-        np, buf.getvalue(), ({"id": "f_1", "name": "Иван", "vectors": [res["vector"]]},),
+        np, raw, ({"id": "f_1", "name": "Иван", "vectors": [res["vector"]]},),
         tune=face.tune_of({"threshold": 0.35, "shotWidth": 240}),
     )
     assert matched["match"] is not None and matched["match"]["id"] == "f_1" and matched["match"]["score"] >= 0.99
@@ -183,13 +192,9 @@ def test_битый_вектор_в_video_faces_не_роняет_раздел_�
 
 
 def test_recognize_jpeg_распознаёт_несколько_лиц_в_кадре_и_не_теряет_жильца_за_крупным_чужим(monkeypatch) -> None:
-    import io
-    from PIL import Image
     from mega_home.core import face
 
-    buf = io.BytesIO()
-    Image.new("RGB", (320, 240), (120, 120, 120)).save(buf, format="JPEG")
-    raw = buf.getvalue()
+    raw = _sharp_jpeg(320, 240)
 
     vec_stranger = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
     vec_ivan = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
@@ -349,7 +354,7 @@ def test_исключения_закрыты_до_детекции_и_не_по�
     monkeypatch.setattr(face, "align", lambda _np, rgb, _pts: rgb)
     monkeypatch.setattr(face, "embed", lambda *_a: [1.0, 0.0])
     mask = [[[0, 0], [0.5, 0], [0.5, 1], [0, 1]]]
-    result = face.recognize_jpeg(np, buf.getvalue(), (), mask=mask)
+    result = face.recognize_jpeg(np, buf.getvalue(), (), mask=mask, tune=face.tune_of({"minSharpness": 0}))
     assert [f["face"]["box"][0] for f in result["faces"]] == [0.625]
 
 
@@ -459,9 +464,7 @@ def test_параметры_детекции_лиц_управляются_да�
     monkeypatch.setattr(face, "detect", fake_detect)
     monkeypatch.setattr(face, "align", lambda _np, rgb, _pts: rgb.resize((112, 112)))
     monkeypatch.setattr(face, "embed", lambda *_a: np.array([1.0, 0.0], dtype=np.float32))
-    buf = io.BytesIO()
-    Image.new("RGB", (320, 240), (100, 100, 100)).save(buf, "JPEG")
-    res = face.recognize_jpeg(np, buf.getvalue(), (), tune=tune)
+    res = face.recognize_jpeg(np, _sharp_jpeg(320, 240), (), tune=tune)
     assert seen == [{"score_thr": 0.82, "max_w": 480}]
     assert len(res["faces"]) == 1 and res["faces"][0]["face"]["w"] == 70
     assert Image.open(io.BytesIO(res["crop"])).size == (128, 128)
@@ -586,9 +589,7 @@ def test_автономные_лица_работают_по_второму_по
 
 
 def test_трекинг_лиц_пропускает_повторный_эмбеддинг_и_сжатие_кропов(monkeypatch) -> None:
-    buf = io.BytesIO()
-    Image.new("RGB", (320, 240), (90, 110, 130)).save(buf, "JPEG")
-    raw = buf.getvalue()
+    raw = _sharp_jpeg(320, 240)
     pts = np.array([[130.0, 95.0], [170.0, 95.0], [150.0, 115.0], [135.0, 135.0], [165.0, 135.0]], dtype=np.float32)
     embed_calls = 0
     vec_ivan = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -629,9 +630,7 @@ def test_трекинг_лиц_пропускает_повторный_эмбе�
 
 
 def test_детекция_лиц_открывает_jpeg_через_draft_и_догружает_полный_кадр_лишь_при_новом_лице(monkeypatch) -> None:
-    buf = io.BytesIO()
-    Image.new("RGB", (640, 360), (80, 100, 120)).save(buf, "JPEG")
-    raw = buf.getvalue()
+    raw = _sharp_jpeg(640, 360)
     det_sizes: list[tuple[int, int]] = []
     align_sizes: list[tuple[int, int]] = []
     vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -725,3 +724,82 @@ def test_face_tune_принимает_max_hold_s_и_сохраняет_игно�
     assert fw.mask is None  # лица намеренно не режутся маской движения (головы у двери перекрывают верхний фон)
     assert fw.tune.max_hold_s == 150.0
     assert face.tune_of({}).max_hold_s == 120.0
+
+
+def test_фильтр_качества_отсекает_профиль_и_размытие_до_face_rec_сохраняя_рамку(monkeypatch: pytest.MonkeyPatch) -> None:
+    loaded: list[Path] = []
+    monkeypatch.setattr(face, "load_graph", lambda _np, path: loaded.append(path))
+
+    # 1. Сильный поворот (нос у правого глаза -> yaw ~ 0.90 > maxYaw=0.60): отсечён ДО face_rec, но рамка в boxOnly.
+    pts_yaw = np.array([[100.0, 80.0], [160.0, 80.0], [157.0, 100.0], [110.0, 125.0], [150.0, 125.0]], dtype=np.float32)
+    monkeypatch.setattr(face, "detect", lambda *_a, **_kw: [(0.92, (80.0, 50.0, 180.0, 160.0), pts_yaw)])
+    res_yaw = face.recognize_jpeg(np, _sharp_jpeg(320, 240), (), tune=face.tune_of({"maxYaw": 0.60}))
+    assert res_yaw["faces"] == [] and len(res_yaw["boxOnly"]) == 1
+    assert loaded == [face.DET_MODEL]
+
+    # 2. Сильное размытие (однородный кроп -> sharpness=0 < minSharpness=15): отсечён ДО face_rec, рамка в boxOnly.
+    loaded.clear()
+    pts_front = np.array([[110.0, 80.0], [150.0, 80.0], [130.0, 100.0], [115.0, 122.0], [145.0, 122.0]], dtype=np.float32)
+    monkeypatch.setattr(face, "detect", lambda *_a, **_kw: [(0.92, (90.0, 50.0, 170.0, 150.0), pts_front)])
+    buf_blur = io.BytesIO()
+    Image.new("RGB", (320, 240), (110, 110, 110)).save(buf_blur, "JPEG")
+    res_blur = face.recognize_jpeg(np, buf_blur.getvalue(), (), tune=face.tune_of({"minSharpness": 15.0}))
+    assert res_blur["faces"] == [] and len(res_blur["boxOnly"]) == 1
+    assert loaded == [face.DET_MODEL]
+
+
+def test_embed_jpeg_использует_flip_tta_и_возвращает_качество(monkeypatch: pytest.MonkeyPatch) -> None:
+    rec_m = face.load_graph(np, face.REC_MODEL)
+    assert rec_m.get("model") == "ghostfacenet_w13_s2"
+    raw = _sharp_jpeg(320, 240)
+    img = Image.open(io.BytesIO(raw)).resize((112, 112))
+    v_a = face.embed(np, rec_m, img, flip_tta=True)
+    v_b = face.embed(np, rec_m, img.transpose(Image.Transpose.FLIP_LEFT_RIGHT), flip_tta=True)
+    assert float(np.dot(v_a, v_b)) == pytest.approx(1.0, abs=1e-4)
+
+    pts_front = np.array([[130.0, 95.0], [170.0, 95.0], [150.0, 115.0], [135.0, 135.0], [165.0, 135.0]], dtype=np.float32)
+    monkeypatch.setattr(face, "detect", lambda *_a, **_kw: [(0.92, (110.0, 70.0, 190.0, 160.0), pts_front)])
+    out = face.embed_jpeg(np, raw)
+    assert out["ok"] is True and len(out["vector"]) == 512
+    assert out["quality"]["sharpness"] > 15.0 and out["quality"]["yaw"] < 0.05
+
+
+def test_усреднение_векторов_по_треку_опознаёт_жильца_на_втором_кадре(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from mega_home.core import video_pipeline
+
+    ref = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    # Два зашумлённых кадра: каждый отдельно даёт cos=0.40 (< threshold=0.43), а их среднее даёт cos=1.0!
+    v1 = np.array([0.40, 0.9165, 0.0, 0.0], dtype=np.float32)
+    v2 = np.array([0.40, -0.9165, 0.0, 0.0], dtype=np.float32)
+    v1 /= np.linalg.norm(v1)
+    v2 /= np.linalg.norm(v2)
+
+    published: list[tuple[str, dict]] = []
+    rec_ns = SimpleNamespace(
+        faces=({"id": "p1", "name": "Анна", "vectors": (ref,)},),
+        sightings=face.FaceSightings(),
+        publish=lambda _cid, _src, ev, data, **_kw: published.append((ev, data)),
+    )
+    plan = SimpleNamespace(
+        id="onvif-hall", record=None,
+        detect=SimpleNamespace(params={"face": {"threshold": 0.43, "trackFrames": 3, "minSightingPx": 48}}),
+    )
+    pipe = video_pipeline.CameraPipeline(rec_ns, plan, tmp_path)
+    box = [0.3, 0.2, 0.12, 0.18]
+    pipe.faces._observe(np, {
+        "detMs": 10.0, "recMs": 12.0,
+        "faces": [{"match": None, "bestScore": 0.4, "face": {"w": 64, "h": 72, "box": box}, "vector": v1.tolist(), "crop": b"c1", "quality": {"weight": 0.8}}],
+    }, 1.0, 1.0)
+    assert "p1" not in pipe.faces.names
+    # Пока накоплено < trackFrames, tracked требует recheck_due=True для быстрого добора кадров.
+    tr_state = pipe.faces._tracked_state(1.2, pipe.faces.tune)
+    assert tr_state["unknown"][0]["recheck_due"] is True
+
+    pipe.faces._observe(np, {
+        "detMs": 10.0, "recMs": 12.0,
+        "faces": [{"match": None, "bestScore": 0.4, "face": {"w": 64, "h": 72, "box": box}, "vector": v2.tolist(), "crop": b"c2", "quality": {"weight": 0.8}}],
+    }, 1.5, 1.5)
+    assert pipe.faces.names == {"p1": "Анна"}
+    assert any(ev == "face" and d.get("face") == "start" and d.get("name") == "Анна" for ev, d in published)
+    assert face_quality.pose_angles(None) == (0.0, 0.0)

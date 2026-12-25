@@ -13,9 +13,9 @@ _IS_ARM64 = platform.machine().lower() in ("aarch64", "arm64")
 _OP_CODES = {
     "conv": 1, "focus": 2, "maxpool": 3, "upsample2": 4,
     "add": 5, "concat": 6, "flatten": 7, "fc": 8, "act": 9,
-    "slice": 10, "avgpool": 11, "conv_wino": 12, "cha": 13, "shuffle2": 14,
+    "slice": 10, "avgpool": 11, "conv_wino": 12, "cha": 13, "shuffle2": 14, "se2": 15,
 }
-_GRAPH_OPS = ("conv", "focus", "maxpool", "avgpool", "upsample2", "add", "concat", "flatten", "fc", "slice", "cha", "shuffle2")
+_GRAPH_OPS = ("conv", "focus", "maxpool", "avgpool", "upsample2", "add", "concat", "flatten", "fc", "slice", "cha", "shuffle2", "se2")
 _STANDALONE_ACTS = ("relu", "silu", "sigmoid", "prelu", "relu6")
 _ACT_CODES = {"none": 0, "relu": 1, "silu": 2, "sigmoid": 3, "prelu": 4, "relu6": 5}
 
@@ -210,6 +210,18 @@ def _pack_op(np: Any, cop: MegaOp, op_name: str, item: dict[str, Any], keep_refs
         if "bias" in item:
             cop.b, _ = _bind_vec(np, item["bias"], keep_refs)
             cop.has_bias = 1
+    elif op_name == "se2":
+        w1 = np.ascontiguousarray(item["se1_w"], dtype=np.float32)
+        w2 = np.ascontiguousarray(item["se2_w"], dtype=np.float32)
+        keep_refs.extend((w1, w2))
+        cop.w, cop.cout, cop.cin_g = w1.ctypes.data, w1.shape[0], w1.shape[1]
+        cop.b, _ = _bind_vec(np, item["se1_b"], keep_refs)
+        cop.has_bias = 1
+        cop.act_w, cop.prelu_size = _bind_vec(np, item["se1_a"], keep_refs)
+        cop.wscale = w2.ctypes.data
+        cop.wsum_scaled, _ = _bind_vec(np, item["se2_b"], keep_refs)
+        cop.groups = int(round(float(item.get("hs_mul", 0.2)) * 10000))
+        cop.stride = int(round(float(item.get("hs_add", 0.5)) * 10000))
 
 
 def build_plan(np: Any, graph: dict[str, Any], *, arm_sdot: bool = False) -> dict[str, Any] | None:
@@ -250,7 +262,7 @@ def build_plan(np: Any, graph: dict[str, Any], *, arm_sdot: bool = False) -> dic
         # Zero-copy alias для slice и flatten: разделяем слот входа без memcpy, продлевая время жизни слота.
         if op_name in ("slice", "flatten") and in_tids[0] != 0 and out_tid not in outputs:
             reused = tid_to_slot[in_tids[0]]
-        elif op_name in ("add", *_STANDALONE_ACTS, "cha"):
+        elif op_name in ("add", *_STANDALONE_ACTS, "cha", "se2"):
             for cand in in_tids:
                 if cand != 0 and cand not in outputs:
                     cslot = tid_to_slot[cand]

@@ -6,7 +6,7 @@ import asyncio
 import time
 from typing import TYPE_CHECKING, Any
 
-from . import face, host_load, nn
+from . import face, face_quality, host_load, nn
 from .const import LOGGER
 from .live_boxes import BoxTracker, box_iou, center_dist, keep_named_boxes
 
@@ -46,6 +46,7 @@ class FaceWatch:
         self._scores: dict[str, float] = {}
         self._vec_lists: dict[str, list[float]] = {}
         self.unknown: list[dict[str, Any]] = []
+        self._vec_tracks: list[dict[str, Any]] = []
 
     def _wake(self, now: float) -> None:
         if self.tune is None:
@@ -115,6 +116,7 @@ class FaceWatch:
         self._areas.clear()
         self._scores.clear()
         self._vec_lists.clear()
+        self._vec_tracks.clear()
         if self._tracker.clear() or had_names:
             self._note_analytics(time.time())
             self._notify_live()
@@ -143,7 +145,10 @@ class FaceWatch:
                     "area": u["_area"],
                     "bestScore": u.get("bestScore", 0.0),
                     "vector": u.get("vector") or [],
-                    "recheck_due": now - float(u.get("_embed_at", -1e9)) >= tune.recheck_s,
+                    "recheck_due": (
+                        now - float(u.get("_embed_at", -1e9)) >= tune.recheck_s
+                        or int(u.get("_samples") or 1) < tune.track_frames
+                    ),
                 }
                 for u in self.unknown
                 if u.get("face", {}).get("box")
@@ -217,10 +222,38 @@ class FaceWatch:
             vector=item["vector"], crop=item["crop"],
         )
 
+    def _blend_track(self, np: Any, box: list[float] | None, vec: Any, weight: float, now: float, tune: face.FaceTune) -> tuple[Any, int]:
+        """Накопить взвешенное среднее L2-нормированных векторов по треку рамки за `track_frames` кадров."""
+        if tune.track_frames <= 1 or not box or len(vec) == 0:
+            return vec, 1
+        best_tr: dict[str, Any] | None = None
+        best_sc = 0.0
+        for tr in self._vec_tracks:
+            ov = box_iou(box, tr["box"])
+            dc = center_dist(box, tr["box"])
+            if ov >= 0.20 or dc <= 0.18:
+                sc = ov - dc * 0.5
+                if best_tr is None or sc > best_sc:
+                    best_tr, best_sc = tr, sc
+        if best_tr is None:
+            best_tr = {"box": list(box), "samples": [], "seen": now}
+            self._vec_tracks.append(best_tr)
+        best_tr["box"] = list(box)
+        best_tr["seen"] = now
+        samples: list[tuple[Any, float]] = best_tr["samples"]
+        samples.append((vec, weight))
+        if len(samples) > tune.track_frames:
+            del samples[:-tune.track_frames]
+        if len(samples) == 1:
+            return vec, 1
+        return face_quality.blend_vectors(np, samples), len(samples)
+
     def _observe(self, np: Any, result: dict[str, Any], at: float, now: float) -> bool:
         # Дедупликация снимков и удержание имени не должны скрывать или задерживать рамки.
         tune = self.tune or face.FaceTune()
         now_mono = time.monotonic()
+        self._vec_tracks = [tr for tr in self._vec_tracks if now - tr["seen"] <= max(tune.tail_s, 3.0)]
+        profiles = getattr(self.pipe.rec, "faces", ()) or ()
         prev_named = dict(self.boxes)
         prev_names = tuple(self.names.items())
         matched_named: dict[str, list[float]] = {}
@@ -233,7 +266,19 @@ class FaceWatch:
             info = item["face"]
             if info.get("box"):
                 visible_new.append(info["box"])
+            q_weight = float((item.get("quality") or {}).get("weight", 1.0))
+            sample_cnt = 1
             match = item.get("match")
+            if not item.get("reused"):
+                vec, sample_cnt = self._blend_track(np, info.get("box"), vec, q_weight, now, tune)
+                if sample_cnt > 1 and profiles:
+                    avg_match, avg_sim = face_quality.match_profiles(np, vec, profiles, tune.threshold)
+                    if avg_match is not None and (match is None or avg_match["score"] >= float(match["score"])):
+                        match = avg_match
+                        item["match"] = avg_match
+                    if avg_sim > float(item.get("bestScore") or 0.0):
+                        item["bestScore"] = round(avg_sim, 3)
+                    item["vector"] = [round(float(v), 4) for v in vec]
 
             def same(other: Any) -> bool:
                 return len(other) == len(vec) and float(np.dot(other, vec)) >= tune.same_score
@@ -247,13 +292,16 @@ class FaceWatch:
                     continue
                 item["_vec"] = vec
                 item["_area"] = info["w"] * info["h"]
+                item["_rank"] = item["_area"] * q_weight
+                item["_samples"] = sample_cnt
                 item["_embed_at"] = now
                 for i, prev in enumerate(self.unknown):
                     if same(prev["_vec"]):
-                        if item["_area"] > prev["_area"]:
+                        if item["_rank"] > float(prev.get("_rank", prev["_area"])):
                             self.unknown[i] = item
                         else:
                             prev["_embed_at"] = now
+                            prev["_samples"] = max(int(prev.get("_samples") or 1), sample_cnt)
                             if info.get("box"):
                                 prev["face"]["box"] = info["box"]
                         break

@@ -1,8 +1,8 @@
-"""Экспериментальное распознавание лиц на контроллере (ТОЛЬКО НЕКОММЕРЧЕСКОЕ ИСПОЛЬЗОВАНИЕ).
+"""Распознавание лиц на контроллере (коммерчески чистые модели MIT).
 
-Связка: YuNet (`face_det.npz`, MIT, 119 КБ) → выравнивание по 5 точкам 112×112 → MobileFaceNet
-(`face_rec.npz`, WebFace600K, только некоммерческий тест на реальном железе, ~3 МБ).
-Исполнитель — чистый numpy + Pillow, без `onnxruntime`, OpenCV и `homeassistant.*`.
+Связка: YuNet (`face_det.npz`, MIT, 119 КБ) → выравнивание по 5 точкам 112×112 → GhostFaceNet W1.3 S2
+(`face_rec.npz`, HamadYA/GhostFaceNets, MIT, ~4,7 МБ, 59,5 MMACs) с фильтром качества (ракурс и резкость).
+Исполнитель — `_megann` / чистый numpy + Pillow, без `onnxruntime`, OpenCV и `homeassistant.*`.
 Модели грузятся лениво при первом вызове; если распознавание лиц не включено, память не тратится.
 """
 
@@ -33,7 +33,7 @@ DETECT_SCORE_THR = 0.75
 MAX_FACES_PER_FRAME = 5
 
 _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
-    "threshold": ("threshold", 0.35, 0.15, 0.9, False),
+    "threshold": ("threshold", 0.43, 0.15, 0.9, False),
     "detect_threshold": ("detectThreshold", DETECT_SCORE_THR, 0.1, 0.99, False),
     "keep_threshold": ("keepThreshold", 0.99, 0.1, 0.99, False),
     "min_face_px": ("minFacePx", MIN_FACE_PX, 16, 512, True),
@@ -52,6 +52,10 @@ _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "recheck_s": ("recheckSec", 2.5, 0.2, 30.0, False),
     "max_hold_s": ("maxHoldSec", 120.0, 15.0, 600.0, False),
     "shot_width": ("shotWidth", 480, 160, 1280, True),
+    "max_yaw": ("maxYaw", 0.60, 0.2, 1.0, False),
+    "max_roll": ("maxRoll", 25.0, 5.0, 60.0, False),
+    "min_sharpness": ("minSharpness", 12.0, 0.0, 200.0, False),
+    "track_frames": ("trackFrames", 3, 1, 8, True),
 }
 # Параметры детекции и очереди лиц из конфига менеджера (единая таблица имён, умолчаний и границ).
 FaceTune: Any = make_dataclass("FaceTune", [(a, int if s[4] else float, s[1]) for a, s in _TUNE_SPEC.items()], frozen=True)
@@ -69,7 +73,7 @@ def _bound(raw: Any, default: float, lo: float, hi: float, as_int: bool = False)
 def tune_of(cfg: Any) -> Any:
     return FaceTune(**{a: _bound(cfg.get(k), d, lo, hi, i) for a, (k, d, lo, hi, i) in _TUNE_SPEC.items()}) if isinstance(cfg, dict) else FaceTune()
 
-from . import native_nn
+from . import face_quality, native_nn
 from .nn import import_numpy, limit_blas_threads, load_graph, run_graph  # noqa: F401
 
 
@@ -136,12 +140,24 @@ def align(np: Any, img_rgb: Any, pts: Any) -> Any:
     return img_rgb.transform((112, 112), getattr(Image, "Transform", Image).AFFINE, (float(a), float(-b), float(tx), float(b), float(a), float(ty)), resample=getattr(Image, "Resampling", Image).BILINEAR)
 
 
-def embed(np: Any, rec_model: dict[str, Any], aligned_rgb: Any) -> Any:
-    """Нормированный 512-мерный вектор выровненного лица 112×112 RGB."""
-    arr = np.ascontiguousarray(((np.asarray(aligned_rgb, dtype=np.float32) - 127.5) * (1.0 / 127.5)).transpose(2, 0, 1))
-    vec = run_graph(np, rec_model, arr)[0].reshape(-1)
-    norm = float(np.linalg.norm(vec))
-    return vec / norm if norm > 1e-8 else vec
+def _l2_norm(np: Any, vec: Any) -> Any:
+    v = vec.reshape(-1)
+    norm = float(np.linalg.norm(v))
+    return v / norm if norm > 1e-8 else v
+
+
+def embed(np: Any, rec_model: dict[str, Any], aligned_rgb: Any, *, flip_tta: bool = False) -> Any:
+    """Нормированный 512-мерный вектор выровненного лица 112×112 RGB (опционально с Flip-TTA)."""
+    norm_cfg = rec_model.get("norm") if isinstance(rec_model, dict) else None
+    mean = float(norm_cfg.get("mean", 127.5)) if isinstance(norm_cfg, dict) else 127.5
+    scale = float(norm_cfg.get("scale", 1.0 / 128.0)) if isinstance(norm_cfg, dict) else 1.0 / 128.0
+    arr = np.ascontiguousarray(((np.asarray(aligned_rgb, dtype=np.float32) - mean) * scale).transpose(2, 0, 1))
+    vec = _l2_norm(np, run_graph(np, rec_model, arr)[0])
+    if not flip_tta:
+        return vec
+    flipped = np.ascontiguousarray(arr[:, :, ::-1])
+    vec_flip = _l2_norm(np, run_graph(np, rec_model, flipped)[0])
+    return _l2_norm(np, vec + vec_flip)
 
 
 def _open_rgb(raw: bytes, max_w: int = 1280) -> Any:
@@ -177,13 +193,18 @@ def embed_jpeg(np: Any, raw: bytes, score_thr: float = 0.6, min_face_px: int = M
     min_px = _bound(min_face_px, MIN_FACE_PX, 16, 512, True)
     if fw < min_px or fh < min_px:
         return {"ok": False, "error": f"Лицо слишком мелкое ({fw}×{fh} px, нужно от {min_px} px)", "detMs": round(det_ms, 1)}
+    aligned = align(np, rgb, pts)
+    quality = face_quality.quality_info(np, aligned, pts)
+    if quality["yaw"] > 0.90 or quality["roll"] > 55.0:
+        return {"ok": False, "error": "Лицо сильно повёрнуто: загрузите фото анфас", "quality": quality, "detMs": round(det_ms, 1)}
     t1 = time.perf_counter()
-    vec = embed(np, rec, align(np, rgb, pts))
+    vec = embed(np, rec, aligned, flip_tta=True)
     rec_ms = (time.perf_counter() - t1) * 1000
     return {
         "ok": True,
         "vector": [round(float(v), 4) for v in vec],
         "face": {"w": fw, "h": fh, "score": round(fscore, 3)},
+        "quality": quality,
         "detMs": round(det_ms, 1),
         "recMs": round(rec_ms, 1),
     }
@@ -457,6 +478,7 @@ def recognize_jpeg(
     rec: dict[str, Any] | None = None
     t1 = time.perf_counter()
     items: list[dict[str, Any]] = []
+    item_boxes: list[tuple[float, float, float, float]] = []
     for fscore, fbox, pts in eligible:
         fw, fh = int(round(fbox[2] - fbox[0])), int(round(fbox[3] - fbox[1]))
         nbox = _norm_box(fbox, full_w, full_h)
@@ -468,6 +490,7 @@ def recognize_jpeg(
                 "face": {"w": fw, "h": fh, "score": round(fscore, 3), "box": nbox},
                 "bestScore": reused["score"], "vector": reused["vector"], "crop": b"", "reused": True,
             })
+            item_boxes.append(fbox)
             continue
         reused_unk = _pick_tracked(tracked_unk, used_tu, nbox, area, 0.0, 1.15) if tracked_unk else None
         if reused_unk is not None:
@@ -475,28 +498,34 @@ def recognize_jpeg(
                 "match": None, "face": {"w": fw, "h": fh, "score": round(fscore, 3), "box": nbox},
                 "bestScore": reused_unk["bestScore"], "vector": reused_unk["vector"], "crop": b"", "reused": True,
             })
+            item_boxes.append(fbox)
+            continue
+
+        # Отсекаем сильный поворот головы ДО декода полного кадра и нейросети лиц, оставляя живую рамку.
+        yaw, roll = face_quality.pose_angles(pts)
+        if yaw > cfg.max_yaw or roll > cfg.max_roll:
+            box_only.append(nbox)
             continue
 
         if full_rgb is None:
             full_rgb = _open_rgb(raw)
             _exclude(full_rgb, mask)
+        aligned = align(np, full_rgb, pts)
+        sharp = face_quality.sharpness(np, aligned)
+        if cfg.min_sharpness > 0.0 and sharp < cfg.min_sharpness:
+            box_only.append(nbox)
+            continue
+
         if rec is None:
             rec = load_graph(np, REC_MODEL)
-        vec = embed(np, rec, align(np, full_rgb, pts))
-        best_sim, best_profile = -1.0, None
-        for profile in profiles:
-            for ref in profile.get("vectors") or ():
-                if len(ref) != len(vec):
-                    continue
-                ref_arr = ref if isinstance(ref, np.ndarray) and ref.dtype == np.float32 else np.asarray(ref, dtype=np.float32)
-                sim = float(np.dot(vec, ref_arr))
-                if sim > best_sim:
-                    best_sim, best_profile = sim, profile
-        match = (
-            {"id": str(best_profile["id"]), "name": str(best_profile["name"]), "score": round(best_sim, 3)}
-            if best_profile is not None and best_sim >= cfg.threshold
-            else None
-        )
+        vec = embed(np, rec, aligned)
+        match, best_sim = face_quality.match_profiles(np, vec, profiles, cfg.threshold)
+        q_info = {
+            "sharpness": round(sharp, 1),
+            "yaw": round(yaw, 3),
+            "roll": round(roll, 1),
+            "weight": face_quality.quality_weight(sharp, yaw, roll, cfg.max_yaw, cfg.max_roll),
+        }
         need_crop = tracked is None or (
             (match is not None and match["id"] not in known_ids)
             or (match is None and min(fw, fh) >= cfg.min_sighting_px)
@@ -504,10 +533,17 @@ def recognize_jpeg(
         crop = _crop_face_jpeg(full_rgb, fbox, size=cfg.crop_size) if need_crop else b""
         items.append({
             "match": match, "face": {"w": fw, "h": fh, "score": round(fscore, 3), "box": nbox},
-            "bestScore": round(best_sim, 3) if best_profile is not None else 0.0,
-            "vector": [round(float(v), 4) for v in vec], "crop": crop,
+            "bestScore": round(best_sim, 3) if profiles else 0.0,
+            "vector": [round(float(v), 4) for v in vec], "crop": crop, "quality": q_info,
         })
+        item_boxes.append(fbox)
     rec_ms = (time.perf_counter() - t1) * 1000 if rec is not None else 0.0
+
+    if not items:
+        return {
+            "match": None, "face": largest_info, "faces": [], "boxOnly": box_only, "keepBoxes": keep_boxes,
+            "detMs": round(det_ms, 1), "recMs": 0.0, "spent": time.thread_time() - began,
+        }
 
     # Одно и то же имя на одном кадре не дублируем — оставляем лучшее совпадение.
     best_by_pid: dict[str, tuple[float, int]] = {}
@@ -525,7 +561,7 @@ def recognize_jpeg(
         else:
             item["match"] = None
 
-    for item, (_, fbox, _) in zip(items, eligible):
+    for item, fbox in zip(items, item_boxes):
         m = item["match"]
         if m is not None and not item.get("reused"):
             pid = m["id"]

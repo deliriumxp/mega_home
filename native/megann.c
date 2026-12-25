@@ -146,6 +146,7 @@ enum {
     OP_CONV_WINO = 12,
     OP_CHA = 13,
     OP_SHUFFLE2 = 14,
+    OP_SE2 = 15,
 };
 
 enum {
@@ -3754,6 +3755,60 @@ static void op_cha(
     }
 }
 
+static void op_se2(
+    const float *inp,
+    const float * restrict w1,
+    const float * restrict b1,
+    const float * restrict a1,
+    int32_t prelu_size,
+    const float * restrict w2,
+    const float * restrict b2,
+    float hs_mul,
+    float hs_add,
+    float *out,
+    float * restrict scratch,
+    int32_t C,
+    int32_t Cmid,
+    int32_t HW,
+    int32_t cpu_flags
+) {
+    float *gap = scratch;
+    float *mid = scratch + C;
+    float *gate = mid + Cmid;
+    float inv_hw = 1.0f / (float)HW;
+    for (int32_t c = 0; c < C; c++) {
+        const float *src = inp + (size_t)c * HW;
+        float sum = 0.0f;
+        int32_t i = 0;
+#ifdef __ARM_NEON
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        for (; i + 4 <= HW; i += 4) acc = vaddq_f32(acc, vld1q_f32(src + i));
+        sum = vaddvq_f32(acc);
+#endif
+        for (; i < HW; i++) sum += src[i];
+        gap[c] = sum * inv_hw;
+    }
+    gemv_f32(w1, gap, b1, mid, Cmid, C, cpu_flags);
+    for (int32_t c = 0; c < Cmid; c++) {
+        float v = mid[c];
+        if (v < 0.0f) mid[c] = v * prelu_slope(a1, prelu_size, c);
+    }
+    gemv_f32(w2, mid, b2, gate, C, Cmid, cpu_flags);
+    for (int32_t c = 0; c < C; c++) {
+        float g = gate[c] * hs_mul + hs_add;
+        if (g < 0.0f) g = 0.0f;
+        else if (g > 1.0f) g = 1.0f;
+        const float *src = inp + (size_t)c * HW;
+        float *dst = out + (size_t)c * HW;
+        int32_t i = 0;
+#ifdef __ARM_NEON
+        float32x4_t vg = vdupq_n_f32(g);
+        for (; i + 4 <= HW; i += 4) vst1q_f32(dst + i, vmulq_f32(vld1q_f32(src + i), vg));
+#endif
+        for (; i < HW; i++) dst[i] = src[i] * g;
+    }
+}
+
 static inline int64_t i8_scratch_floats(int64_t K) {
     int64_t K8 = (K + 7) & ~7LL;
     return (int64_t)(2 * I8_NTILE) + ((int64_t)I8_NTILE * K8 + 3) / 4 + 16;
@@ -3955,6 +4010,10 @@ int64_t megann_run_graph(
             if (!op->w || (op->has_bias && !op->b) || op->cout != in0.c || op->cin_g != in0.c) return -3;
             int64_t need = (int64_t)in0.c * 2;
             if (need > scratch_floats) scratch_floats = need;
+        } else if (op->op == OP_SE2) {
+            if (!op->w || !op->wscale || op->cin_g != in0.c || op->cout <= 0) return -3;
+            int64_t need = (int64_t)in0.c * 2 + op->cout;
+            if (need > scratch_floats) scratch_floats = need;
         } else if (op->op == OP_SHUFFLE2) {
             if (op->n_in == 2) {
                 TensorShape in1 = tshape[op->in_tid[1]];
@@ -4149,6 +4208,14 @@ int64_t megann_run_graph(
             op_avgpool(inp, out, in0.c, in0.h, in0.w, op->kh, op->stride, op->pt, op->pl, op->pb, op->pr);
         } else if (op->op == OP_CHA) {
             op_cha(inp, op->w, op->has_bias ? op->b : NULL, out, scratch, in0.c, in0.h * in0.w, cpu_flags);
+        } else if (op->op == OP_SE2) {
+            float hs_mul = op->groups > 0 ? (float)op->groups * 1e-4f : 0.2f;
+            float hs_add = op->stride > 0 ? (float)op->stride * 1e-4f : 0.5f;
+            op_se2(
+                inp, op->w, op->has_bias ? op->b : NULL, op->act_w, op->prelu_size,
+                op->wscale, op->wsum_scaled, hs_mul, hs_add, out, scratch,
+                in0.c, op->cout, in0.h * in0.w, cpu_flags
+            );
         } else if (op->op == OP_SHUFFLE2) {
             size_t plane = (size_t)in0.h * in0.w;
             size_t pbytes = plane * sizeof(float);
