@@ -995,6 +995,16 @@ def test_one_euro_сглаживает_шум_игнорирует_неувер�
     tracker.update([p1], 20.5, full=False)
     out = tracker.current_poses()[0]["kpts"][0][0]
     assert 0.5 < out < 0.52
+    # 6) При движении человека пропавший сустав (c < 0.35) НЕ замораживается в старых координатах кадра.
+    flt2 = OneEuroKeypoints()
+    flt2.update([[0.70, 0.45, 0.9] for _ in range(17)], 30.0)
+    moved = [[0.60, 0.78, 0.85] for _ in range(17)]
+    moved[11] = [0.60, 0.95, 0.12]
+    moved[12] = [0.58, 0.95, 0.10]
+    res = flt2.update(moved, 30.6)
+    assert res[11][2] < 0.35
+    assert res[12][2] < 0.35
+    assert res[5][1] > 0.72
 
 
 def test_pose_watch_majority3_гасит_выброс_и_выбирает_aspect_и_320x192(monkeypatch: Any) -> None:

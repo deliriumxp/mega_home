@@ -372,6 +372,9 @@ class AvReader:
                 options={
                     "rtsp_transport": "tcp",
                     "allowed_media_types": "video",
+                    "fflags": "nobuffer",
+                    "flags": "low_delay",
+                    "max_delay": "0",
                     "timeout": "8000000",
                     "probesize": "500000",
                     "analyzeduration": "3000000",

@@ -8,12 +8,14 @@ from typing import Any, Callable
 
 from .live_boxes import box_iou, center_dist
 
-_DEFAULT_MIN_CUTOFF = 0.8
-_DEFAULT_BETA = 0.05
+_DEFAULT_MIN_CUTOFF = 1.2
+_DEFAULT_BETA = 6.0
 _DEFAULT_D_CUTOFF = 1.0
 _DEFAULT_CONF_BETA = 0.02
 _DEFAULT_MIN_CONF = 0.35
 _DEFAULT_MAX_DT = 1.5
+_BODY_MOVE_THR = 0.025
+_JOINT_RESET_JUMP = 0.25
 
 
 def _alpha(cutoff: float, dt: float) -> float:
@@ -84,6 +86,28 @@ class OneEuroKeypoints:
         if dt <= 0.0 or dt > self.max_dt:
             self.reset()
         self._last_ts = now
+        eff_dt = dt if dt > 0.0 else 0.5
+
+        # Оцениваем сдвиг тела по уверенным суставам: при движении нельзя «замораживать» пропавшую точку
+        # в старых абсолютных координатах кадра (иначе ушедшие за край бёдра/колени тянутся шлейфом сзади).
+        dxs: list[float] = []
+        dys: list[float] = []
+        for i in range(17):
+            p = kpts[i]
+            if isinstance(p, (list, tuple)) and len(p) >= 3:
+                x, y, c = float(p[0]), float(p[1]), float(p[2])
+                if math.isfinite(x) and math.isfinite(y) and math.isfinite(c) and c >= self.min_conf:
+                    px, py = self._fx[i].x_prev, self._fy[i].x_prev
+                    if px is not None and py is not None:
+                        dxs.append(x - px)
+                        dys.append(y - py)
+        body_moved = False
+        if dxs:
+            dxs.sort()
+            dys.sort()
+            m = len(dxs) // 2
+            body_moved = math.hypot(dxs[m], dys[m]) > _BODY_MOVE_THR
+
         out: list[list[float]] = []
         for i in range(17):
             p = kpts[i]
@@ -100,18 +124,23 @@ class OneEuroKeypoints:
                 self._fc[i].reset()
                 out.append([0.0, 0.0, 0.0])
                 continue
-            c_hat = self._fc[i].update(c, dt if dt > 0.0 else 0.5)
+            c_hat = self._fc[i].update(c, eff_dt)
             if c >= self.min_conf:
-                x_hat = self._fx[i].update(x, dt if dt > 0.0 else 0.5)
-                y_hat = self._fy[i].update(y, dt if dt > 0.0 else 0.5)
-            elif self._fx[i].x_prev is not None and self._fy[i].x_prev is not None and c_hat >= self.min_conf:
-                # Не тянем уверенную точку к одиночному неуверенному выбросу (`c < 0.35`).
+                px, py = self._fx[i].x_prev, self._fy[i].x_prev
+                if px is not None and py is not None and math.hypot(x - px, y - py) > _JOINT_RESET_JUMP:
+                    self._fx[i].reset()
+                    self._fy[i].reset()
+                x_hat = self._fx[i].update(x, eff_dt)
+                y_hat = self._fy[i].update(y, eff_dt)
+            elif not body_moved and self._fx[i].x_prev is not None and self._fy[i].x_prev is not None and c_hat >= self.min_conf:
+                # У стоящего человека не тянем уверенную точку к одиночному неуверенному выбросу (`c < 0.35`).
                 x_hat = self._fx[i].x_prev
                 y_hat = self._fy[i].x_prev
             else:
                 self._fx[i].reset()
                 self._fy[i].reset()
-                x_hat, y_hat = x, y
+                self._fc[i].reset()
+                x_hat, y_hat, c_hat = x, y, c
             out.append([
                 round(min(max(x_hat, 0.0), 1.0), 4),
                 round(min(max(y_hat, 0.0), 1.0), 4),
