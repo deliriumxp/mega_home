@@ -291,13 +291,10 @@ def classify_pose(kpts: Any, box: Any) -> str | None:
             return "sitting"
         return "standing" if ratio >= 1.35 else None
 
-    # Без видимых коленей и лодыжек: сидящего за столом выдаёт рамка, обрывающаяся сразу под тазом;
-    # на потолочных камерах с пространством под тазом «сидит» не угадываем.
-    if sho and hip and not clipped_bottom:
-        if ratio >= 1.65:
-            return "standing"
-        if ratio < 1.20 and (float(box[1]) + float(box[3]) - hip[1]) < torso_len * 0.55:
-            return "sitting"
+    # Без видимых коленей и лодыжек: «сидит» по одному корпусу не угадываем — стоящий за креслом/столом
+    # даёт ту же обрезанную рамку; ставим только уверенное «стоит» по вытянутому силуэту.
+    if sho and hip and not clipped_bottom and ratio >= 1.65:
+        return "standing"
     return None
 
 

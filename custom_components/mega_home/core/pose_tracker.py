@@ -131,16 +131,21 @@ class PoseTrack:
             self.anchor_h = round(0.6 * full_box[3] + 0.4 * self.anchor_h, 4)
             target = full_box
         else:
-            kcx, kcy = kbox[0] + kbox[2] * 0.5, kbox[1] + kbox[3] * 0.5
-            a_pos = 1.0 if math.hypot(kcx - ocx, kcy - ocy) > 0.05 else 0.75
-            ncx, ncy = a_pos * kcx + (1.0 - a_pos) * ocx, a_pos * kcy + (1.0 - a_pos) * ocy
-            if not strong:
-                nw, nh = ob[2], ob[3]
+            kpts = item.get("kpts") or ()
+            # Если на слабом кадре видны только голова/уши (< 6 точек ≥ 0.35), не утаскиваем кроп с тела наверх.
+            if not strong and sum(1 for p in kpts if p[2] >= 0.35) < 6:
+                target = list(ob)
             else:
-                # Плавный рост без раздутия от объединения лагающего центра; сжатие ограничено якорем тела.
-                nw = min(0.50 * kbox[2] + 0.50 * ob[2], max(self.anchor_w * 1.45, kbox[2])) if kbox[2] >= ob[2] else max(0.15 * kbox[2] + 0.85 * ob[2], self.anchor_w * 0.65, _MIN_BOX_W)
-                nh = min(0.50 * kbox[3] + 0.50 * ob[3], max(self.anchor_h * 1.45, kbox[3])) if kbox[3] >= ob[3] else max(0.15 * kbox[3] + 0.85 * ob[3], self.anchor_h * 0.65, _MIN_BOX_H)
-            target = _clamp_box(ncx - nw * 0.5, ncy - nh * 0.5, ncx + nw * 0.5, ncy + nh * 0.5)
+                kcx, kcy = kbox[0] + kbox[2] * 0.5, kbox[1] + kbox[3] * 0.5
+                a_pos = 1.0 if math.hypot(kcx - ocx, kcy - ocy) > 0.05 else 0.75
+                ncx, ncy = a_pos * kcx + (1.0 - a_pos) * ocx, a_pos * kcy + (1.0 - a_pos) * ocy
+                if not strong:
+                    nw, nh = ob[2], ob[3]
+                else:
+                    # Плавный рост без раздутия от объединения лагающего центра; сжатие ограничено якорем тела.
+                    nw = min(0.50 * kbox[2] + 0.50 * ob[2], max(self.anchor_w * 1.45, kbox[2])) if kbox[2] >= ob[2] else max(0.15 * kbox[2] + 0.85 * ob[2], self.anchor_w * 0.65, _MIN_BOX_W)
+                    nh = min(0.50 * kbox[3] + 0.50 * ob[3], max(self.anchor_h * 1.45, kbox[3])) if kbox[3] >= ob[3] else max(0.15 * kbox[3] + 0.85 * ob[3], self.anchor_h * 0.65, _MIN_BOX_H)
+                target = _clamp_box(ncx - nw * 0.5, ncy - nh * 0.5, ncx + nw * 0.5, ncy + nh * 0.5)
 
         tcx, tcy = target[0] + target[2] * 0.5, target[1] + target[3] * 0.5
         dt = now - self.last_seen
