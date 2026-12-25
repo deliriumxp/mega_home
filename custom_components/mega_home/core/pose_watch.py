@@ -23,6 +23,8 @@ _DEFAULT_STAT_STEP_S = 2.0
 _DEFAULT_STAT_AGE_S = 10.0
 _DEFAULT_MISS_LIMIT = 2
 _DEFAULT_KEEP_SCORE = 0.24
+_DEFAULT_STRONG_SCORE = 0.48
+_DEFAULT_STRONG_SCORE_FAST = 0.72
 _DEFAULT_STAT_VERIFY = 5
 _DEFAULT_MAX_HOLD_S = 180.0
 _MIN_PACE_MULT = 1.15
@@ -93,6 +95,8 @@ class PoseWatch:
         self.stationary_max_age_s = _num(cfg, "stationaryMaxAgeSec", _DEFAULT_STAT_AGE_S, 1.5, 60.0)
         self.miss_limit = int(_num(cfg, "missLimit", float(_DEFAULT_MISS_LIMIT), 1, 6))
         self.keep_min_score = _num(cfg, "keepMinScore", _DEFAULT_KEEP_SCORE, 0.15, 0.60)
+        self.strong_score = _num(cfg, "strongScore", _DEFAULT_STRONG_SCORE, 0.30, 0.85)
+        self.strong_score_fast = _num(cfg, "strongScoreFast", _DEFAULT_STRONG_SCORE_FAST, 0.35, 0.95)
         self.stationary_verify_every = int(_num(cfg, "stationaryVerifyEvery", float(_DEFAULT_STAT_VERIFY), 1, 30))
         self.max_hold_s = _num(cfg, "maxHoldSec", _DEFAULT_MAX_HOLD_S, 15.0, 900.0)
         p_cfg = params.get("person") if isinstance(params.get("person"), dict) else {}
@@ -102,6 +106,8 @@ class PoseWatch:
         self._tracker = pose.PoseBoxTracker(
             stationary_max_age_s=self.stationary_max_age_s,
             miss_limit=self.miss_limit,
+            strong_score=self.strong_score,
+            strong_score_fast=self.strong_score_fast,
         )
         self._postures: dict[str, dict[str, Any]] = {}
         w = int(_num(cfg, "width", 0, 0, 640))
