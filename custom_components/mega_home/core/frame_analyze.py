@@ -166,7 +166,7 @@ def analyze_jpeg(
                     out["personBoxes"] = pboxes_norm
 
     if tracked_poses is None and (want_person or want_pose) and person.MODEL.is_file():
-        variant = person_variant or ("fast" if pose._IS_ARM else "accurate")
+        variant = person_variant or (pose._PERSON_VARIANT if want_pose else ("fast" if pose._IS_ARM else "accurate"))
         pmodel = person.load(np, variant=variant)
         found_people: list[tuple[float, float, float, float]] = []
         thr = min(person_threshold, pose_threshold) if want_pose else person_threshold

@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from . import person
 from .live_boxes import box_iomin, box_iou, center_dist
+from .pose_smooth import OneEuroKeypoints
 
 _TRACK_EXPAND = 1.18
 _TRACK_EXPAND_WIDE = 1.26
@@ -106,6 +107,7 @@ class PoseTrack:
     misses: int = 0
     weak_hits: int = 0
     hits: int = 1
+    smoother: OneEuroKeypoints = field(default_factory=OneEuroKeypoints)
 
     def __getitem__(self, key: str) -> Any:
         return self.crop_box if key == "box" else getattr(self, key)
@@ -124,16 +126,18 @@ class PoseTrack:
 
     def update_from_pose(self, item: dict[str, Any], now: float, *, full_box: list[float] | None = None, strong: bool = True) -> None:
         ob = self.crop_box
-        kbox = kpts_box(item.get("kpts") or [], full_box if full_box is not None else ob)
+        raw_kpts = item.get("kpts") or []
+        sm_kpts = self.smoother.update(raw_kpts, now)
+        # Рамку трекинга и скорость считаем по сырым точкам без двойного лага; наружу отдаём сглаженные One-Euro.
+        kbox = kpts_box(raw_kpts, full_box if full_box is not None else ob)
         ocx, ocy = ob[0] + ob[2] * 0.5, ob[1] + ob[3] * 0.5
         if full_box is not None:
             self.anchor_w = round(0.6 * full_box[2] + 0.4 * self.anchor_w, 4)
             self.anchor_h = round(0.6 * full_box[3] + 0.4 * self.anchor_h, 4)
             target = full_box
         else:
-            kpts = item.get("kpts") or ()
             # Если на слабом кадре видны только голова/уши (< 6 точек ≥ 0.35), не утаскиваем кроп с тела наверх.
-            if not strong and sum(1 for p in kpts if p[2] >= 0.35) < 6:
+            if not strong and sum(1 for p in raw_kpts if p[2] >= 0.35) < 6:
                 target = list(ob)
             else:
                 kcx, kcy = kbox[0] + kbox[2] * 0.5, kbox[1] + kbox[3] * 0.5
@@ -161,7 +165,7 @@ class PoseTrack:
 
         self.crop_box = list(target)
         out_box = list(self.crop_box) if (kbox[3] < self.crop_box[3] * 0.65) else kbox
-        self.pose = {**item, "box": out_box}
+        self.pose = {**item, "box": out_box, "kpts": sm_kpts}
         self.last_seen, self.misses, self.hits = now, 0, self.hits + 1
         # Подтверждение через YOLOX (`full_box`) сбрасывает счётчик слабых кадров до следующего цикла сверки.
         self.weak_hits = 0 if (strong or full_box is not None) else self.weak_hits + 1
@@ -199,7 +203,9 @@ class PoseBoxTracker:
 
     def _make_track(self, item: dict[str, Any], now: float) -> PoseTrack:
         raw_box = list(item["box"])
-        kbox = kpts_box(item.get("kpts") or [], raw_box)
+        smoother = OneEuroKeypoints()
+        sm_kpts = smoother.update(item.get("kpts") or [], now)
+        kbox = kpts_box(sm_kpts, raw_box)
         cbox = _clamp_box(
             min(raw_box[0], kbox[0]), min(raw_box[1], kbox[1]),
             max(raw_box[0] + raw_box[2], kbox[0] + kbox[2]), max(raw_box[1] + raw_box[3], kbox[1] + kbox[3]),
@@ -207,7 +213,8 @@ class PoseBoxTracker:
         tr = PoseTrack(
             track_id=self._next_id, crop_box=cbox,
             anchor_w=max(cbox[2], _MIN_BOX_W), anchor_h=max(cbox[3], _MIN_BOX_H),
-            vx=0.0, vy=0.0, pose={**item, "box": kbox if kbox[3] >= cbox[3] * 0.65 else cbox}, last_seen=now,
+            vx=0.0, vy=0.0, pose={**item, "box": kbox if kbox[3] >= cbox[3] * 0.65 else cbox, "kpts": sm_kpts},
+            last_seen=now, smoother=smoother,
         )
         self._next_id += 1
         return tr
@@ -404,18 +411,19 @@ def detect_poses_tracked(
     detect_fn: Any, np: Any, model: dict[str, Any], frame: Any, tracker: PoseBoxTracker,
     *, now: float | None = None, video_ts: float | None = None, threshold: float = 0.25, max_people: int = 4,
     person_boxes: list[Any] | None = None, person_model: dict[str, Any] | None = None,
+    person_variant: str | None = None,
     motion_boxes: list[Any] | None = None, stationary: bool = False, keep_min_score: float = 0.24,
     stationary_verify_every: int = 5, strong_score: float | None = None, mask: Any = None, min_size: float = 0.0,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Единый шаг трекинга поз: прогноз → кроп → точечная сверка слабых/потерянных → поиск вошедших."""
     ts = time.monotonic() if now is None else now
-    extra = {k: v for k, v in (("mask", mask), ("min_size", min_size)) if v}
+    extra = {k: v for k, v in (("mask", mask), ("min_size", min_size), ("person_variant", person_variant)) if v}
     eff_strong = tracker.effective_strong(model, strong_score)
 
     if person_boxes is not None:
         poses = detect_fn(np, model, frame, threshold=threshold, max_people=max_people, person_boxes=person_boxes, min_score=0.28)
         tracker.update(poses, ts, full=True, video_ts=video_ts, strong_score=eff_strong)
-        return poses, False
+        return tracker.current_poses()[:max_people], False
 
     existing_boxes = tracker.track_boxes()
     use_unified = video_ts is None and (stationary or tracker.miss_limit > 1)
@@ -455,11 +463,11 @@ def detect_poses_tracked(
                     if newcomers:
                         merged = dedup_poses(poses + newcomers)[:max_people]
                         tracker.update(merged, ts, full=False, video_ts=video_ts, strong_score=eff_strong)
-                        return merged, True
+                        return tracker.current_poses()[:max_people], True
             tracker.update(poses, ts, full=False, video_ts=video_ts, strong_score=eff_strong)
-            return poses, True
+            return tracker.current_poses()[:max_people], True
 
     refresh_boxes = ([*motion_boxes, *existing_boxes] if existing_boxes else motion_boxes) if motion_boxes else (existing_boxes or None)
     poses = detect_fn(np, model, frame, threshold=threshold, max_people=max_people, person_model=person_model, motion_boxes=refresh_boxes, min_score=0.28, **extra)
     tracker.update(poses, ts, full=True, video_ts=video_ts, strong_score=eff_strong)
-    return poses, False
+    return tracker.current_poses()[:max_people], False

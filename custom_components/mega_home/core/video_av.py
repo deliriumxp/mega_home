@@ -33,12 +33,20 @@ from .go2rtc_embed import RTSP_PORT
 from .motion import HEIGHT, WIDTH
 from .proc_runner import HEALTHY_S, Refused
 from .recorder_preview import PreviewMuxer, PreviewTune
-from .video_reader import ReaderSpec, _height_16x9
+from .video_reader import ReaderSpec, _DEFAULT_ASPECT, _height_16x9, display_aspect_of
 
 _AV_OK: bool | None = None
 _MAX_QUEUE = 12
 _MAX_LIVE_QUEUE = 2
 _REFORMAT_TLS = threading.local()
+
+
+def _stream_display_aspect(*objs: Any) -> float | None:
+    for obj in objs:
+        w, h = int(getattr(obj, "width", 0) or 0), int(getattr(obj, "height", 0) or 0)
+        if w > 0 and h > 0:
+            return display_aspect_of(w, h, getattr(obj, "sample_aspect_ratio", None))
+    return None
 
 _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "idle_after_s": ("idleAfterSec", 8.0, 2.0, 60.0, False),
@@ -274,11 +282,12 @@ def reformat_frame(frame: Any, *, width: int, height: int, format: str) -> Any:
 class AvFrameRef:
     """Ленивая ссылка на декодированный `AVFrame`: `YUV→RGB` считается только при реальном запуске сети/снимка."""
 
-    __slots__ = ("frame", "width", "height", "captured_at")
+    __slots__ = ("frame", "width", "height", "captured_at", "display_aspect")
 
-    def __init__(self, frame: Any, width: int, height: int, captured_at: float = 0.0) -> None:
+    def __init__(self, frame: Any, width: int, height: int, captured_at: float = 0.0, display_aspect: float = _DEFAULT_ASPECT) -> None:
         self.frame, self.width, self.height = frame, width, height
         self.captured_at = captured_at if captured_at > 0.0 else time.monotonic()
+        self.display_aspect = display_aspect
 
     def reformat_rgb(self, width: int, height: int) -> Any:
         return reformat_frame(self.frame, width=width, height=height, format="rgb24").to_ndarray()
@@ -329,6 +338,7 @@ class AvReader:
         self.stop_ev, self.done, self.error = threading.Event(), asyncio.Event(), ""
         self._thread: threading.Thread | None = None
         self._latest_ref: tuple[AvFrameRef, float] | None = None
+        self.display_aspect: float = _DEFAULT_ASPECT
 
     def latest_ref(self) -> tuple[AvFrameRef, float] | None:
         """Самый свежий декодированный кадр (без копии и swscale) и время снятия `time.time()`."""
@@ -376,6 +386,8 @@ class AvReader:
             # Всегда `NONREF`: в `IDLE` мы просто не зовём `cc.decode(pkt)` на P-пакетах, поэтому опорный
             # I-кадр остаётся в DPB декодера и прокрутка `gop_buf[1:]` при `wake_gop` проходит без ошибок.
             cc.skip_frame = "NONREF"
+            self.display_aspect = _stream_display_aspect(cc, st) or _DEFAULT_ASPECT
+            aspect_from_frame = False
             gate = AdaptiveGate(
                 self.adaptive,
                 keyframes_only=self.spec.keyframes_only,
@@ -399,10 +411,12 @@ class AvReader:
                     self._loop.call_soon_threadsafe(self._on_progress)
 
             def handle_frame(fr: Any, now_m: float, *, force_det: bool, idle_key: bool = False) -> None:
-                nonlocal last_det_at, last_latest_at, det_count, prev_had_motion, prev_idle_gray
+                nonlocal last_det_at, last_latest_at, det_count, prev_had_motion, prev_idle_gray, aspect_from_frame
+                if not aspect_from_frame:
+                    self.display_aspect, aspect_from_frame = (_stream_display_aspect(fr, cc, st) or self.display_aspect), True
                 note_progress(now_m)
                 now_wall = time.time()
-                self._latest_ref = (AvFrameRef(fr, big_w, big_h, now_m), now_wall)
+                self._latest_ref = (AvFrameRef(fr, big_w, big_h, now_m, self.display_aspect), now_wall)
                 if muxer is not None:
                     muxer.push(fr, now_wall)
                 watching = self._is_watching()
@@ -440,10 +454,10 @@ class AvReader:
                             return
                         prev_had_motion = bool(share)
                         boxes = [] if share is None else list(self._detector.boxes)
-                        big_ref = AvFrameRef(fr, big_w, big_h, now_m) if need_big else None
+                        big_ref = AvFrameRef(fr, big_w, big_h, now_m, self.display_aspect) if need_big else None
                         self._loop.call_soon_threadsafe(self._on_motion_result, share, boxes, big_ref)
                     elif self._on_motion is not None:
-                        big_ref = AvFrameRef(fr, big_w, big_h, now_m) if need_big else None
+                        big_ref = AvFrameRef(fr, big_w, big_h, now_m, self.display_aspect) if need_big else None
                         self._loop.call_soon_threadsafe(self._on_motion, gray, big_ref)
 
             # `demux()` без фильтра по потоку: каждый пакет возвращается в Python, чтобы `stop_ev` проверялся

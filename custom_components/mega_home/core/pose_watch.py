@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import host_load, nn, person, pose
 from .const import LOGGER
+from .pose_smooth import PoseVoteWindow
 
 if TYPE_CHECKING:
     from .video_pipeline import CameraPipeline
@@ -54,20 +55,22 @@ def _infer(
     stationary_verify_every: int = _DEFAULT_STAT_VERIFY,
     mask: Any = None,
     min_size: float = 0.0,
+    person_variant: str | None = None,
 ) -> tuple[list[dict[str, Any]], float]:
     t0 = time.thread_time()
     model = pose.load(np, variant=variant, size=size)
     if tracker is not None:
         items, _ = pose.detect_poses_tracked(
             np, model, raw, tracker, threshold=threshold, max_people=max_people,
-            person_boxes=person_boxes, motion_boxes=motion_boxes,
+            person_boxes=person_boxes, person_variant=person_variant, motion_boxes=motion_boxes,
             stationary=stationary, keep_min_score=keep_min_score,
             stationary_verify_every=stationary_verify_every, mask=mask, min_size=min_size,
         )
     else:
         items = pose.detect_poses(
             np, model, raw, threshold=threshold, max_people=max_people,
-            person_boxes=person_boxes, motion_boxes=motion_boxes, mask=mask, min_size=min_size,
+            person_boxes=person_boxes, person_variant=person_variant, motion_boxes=motion_boxes,
+            mask=mask, min_size=min_size,
         )
     return items, time.thread_time() - t0
 
@@ -86,6 +89,14 @@ class PoseWatch:
         self.max_people = int(_num(cfg, "maxPeople", float(pose.DEFAULT_MAX_PEOPLE), 1, 12))
         raw_model = cfg.get("model")
         self.model_variant = raw_model if raw_model in pose.VARIANTS else "accurate"
+        raw_pm = cfg.get("personModel")
+        self.person_variant: str | None = raw_pm if raw_pm in person.VARIANTS else None
+        raw_asp = cfg.get("aspect") if "aspect" in cfg else params.get("aspect")
+        try:
+            asp_val = float(raw_asp) if raw_asp is not None else 0.0
+        except (TypeError, ValueError):
+            asp_val = 0.0
+        self.aspect: float | None = asp_val if (math.isfinite(asp_val) and 0.5 <= asp_val <= 4.0) else None
         self.bg_enabled = bool(cfg.get("enabled")) and self.available
         self.tail_s = _num(cfg, "tailSec", 3.0, 0.5, 15.0)
         self.confirm_s = _num(cfg, "confirmSec", _DEFAULT_CONFIRM_S, 0.2, 10.0)
@@ -110,6 +121,7 @@ class PoseWatch:
             strong_score_fast=self.strong_score_fast,
         )
         self._postures: dict[str, dict[str, Any]] = {}
+        self._vote = PoseVoteWindow(size=3)
         w = int(_num(cfg, "width", 0, 0, 640))
         h = int(_num(cfg, "height", 0, 0, 480))
         self.size = (w, h) if (w >= 128 and h >= 96 and w % 32 == 0 and h % 32 == 0) else None
@@ -196,6 +208,7 @@ class PoseWatch:
         self._live_until = 0.0
         self._override_model = None
         self._tracker.reset()
+        self._vote.clear()
         if time.monotonic() >= self._bg_until and self._items:
             self._items = []
             self._notify_live()
@@ -228,6 +241,21 @@ class PoseWatch:
                 ago = round(max(0.0, now_m - float(st.get("last") or now_m)), 2)
                 emit(ev_name, {ev_name: "stop", "ago": ago}, None)
         self._postures.clear()
+        self._vote.clear()
+
+    def _resolve_aspect(self, raw: Any) -> float:
+        if self.aspect is not None:
+            return self.aspect
+        raw_asp = getattr(raw, "display_aspect", None)
+        if isinstance(raw_asp, (int, float)) and math.isfinite(float(raw_asp)) and 0.5 <= float(raw_asp) <= 4.0:
+            return float(raw_asp)
+        readers = getattr(self.pipe, "_av_readers", None)
+        if isinstance(readers, dict):
+            for reader in readers.values():
+                r_asp = getattr(reader, "display_aspect", None)
+                if isinstance(r_asp, (int, float)) and math.isfinite(float(r_asp)) and 0.5 <= float(r_asp) <= 4.0:
+                    return float(r_asp)
+        return pose._ASPECT  # noqa: SLF001
 
     async def _update_postures(self, items: list[dict[str, Any]], raw: Any, now_m: float, *, step_ref: float | None = None) -> None:
         """События устойчивых поз (`pose_standing` / `pose_sitting` / `pose_lying`) для журнала и датчиков HA."""
@@ -236,9 +264,12 @@ class PoseWatch:
         emit = getattr(self.pipe, "emit", None)
         if emit is None:
             return
+        eff_step = step_ref if step_ref is not None else self.step_s
+        reset_gap = max(1.0, eff_step * 3.0)
+        asp = self._resolve_aspect(raw)
+        voted = self._vote.vote(items, lambda k, b: pose.classify_pose(k, b, aspect=asp), now_m, reset_gap=reset_gap)
         seen: dict[str, tuple[float, list[float]]] = {}
-        for item in items:
-            kind = pose.classify_pose(item.get("kpts"), item.get("box"))
+        for kind, item in voted:
             ev_name = pose.POSE_EVENT_BY_KIND.get(kind or "")
             if not ev_name:
                 continue
@@ -246,8 +277,6 @@ class PoseWatch:
             prev = seen.get(ev_name)
             if prev is None or sc > prev[0]:
                 seen[ev_name] = (sc, list(item["box"]))
-        eff_step = step_ref if step_ref is not None else self.step_s
-        reset_gap = max(1.0, eff_step * 3.0)
         for ev_name, (sc, box) in seen.items():
             st = self._postures.get(ev_name)
             if st is None or (not st["active"] and now_m - st["last"] > reset_gap):
@@ -364,10 +393,15 @@ class PoseWatch:
                             np, raw, self.size, self.threshold, self.max_people,
                             None, variant, self._tracker, mboxes,
                         )
-                        if stationary or self.mask or self.min_size > 0.0 or self.keep_min_score != _DEFAULT_KEEP_SCORE or self.stationary_verify_every != _DEFAULT_STAT_VERIFY:
+                        if (
+                            stationary or self.mask or self.min_size > 0.0
+                            or self.keep_min_score != _DEFAULT_KEEP_SCORE
+                            or self.stationary_verify_every != _DEFAULT_STAT_VERIFY
+                            or self.person_variant is not None
+                        ):
                             infer_args = (
                                 *infer_args, stationary, self.keep_min_score,
-                                self.stationary_verify_every, self.mask, self.min_size,
+                                self.stationary_verify_every, self.mask, self.min_size, self.person_variant,
                             )
                         items, spent = await rec.env.run(_infer, *infer_args)
                         elapsed = time.monotonic() - t0

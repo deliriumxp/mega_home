@@ -235,6 +235,16 @@ def build_plan(np: Any, graph: dict[str, Any], *, arm_sdot: bool = False) -> dic
     next_slot = 0
     keep_refs: list[Any] = []
     c_ops = (MegaOp * len(fused))()
+    # В графах с головой SimCC финальные 1×1-свёртки после последнего сжатия/SPP идут на крошечной карте (8×6)
+    # и наиболее чувствительны к 7-битному квантованию активаций на ARM — оставляем их в FP32.
+    simcc_fp32_from = len(fused)
+    if "simcc" in graph:
+        last_down = max(
+            (i for i, it in enumerate(fused) if it["op"] == "maxpool" or (it["op"] == "conv" and int(it.get("s") or 1) > 1)),
+            default=-1,
+        )
+        if last_down >= 0:
+            simcc_fp32_from = last_down + 1
 
     for sidx, item in enumerate(fused):
         op_name, in_tids, out_tid = item["op"], item["in"], item["out"]
@@ -273,7 +283,12 @@ def build_plan(np: Any, graph: dict[str, Any], *, arm_sdot: bool = False) -> dic
         for k, tid in enumerate(in_tids):
             cop.in_tid[k], cop.in_slot[k] = tid, tid_to_slot[tid]
         cop.out_tid, cop.out_slot = out_tid, out_slot
-        _pack_op(np, cop, op_name, item, keep_refs, allow_i8=(in_tids[0] != 0 and out_tid not in outputs and "cct" not in graph), arm_sdot=arm_sdot)
+        is_simcc_tail_1x1 = sidx >= simcc_fp32_from and op_name == "conv" and "w1" in item
+        _pack_op(
+            np, cop, op_name, item, keep_refs,
+            allow_i8=(in_tids[0] != 0 and out_tid not in outputs and "cct" not in graph and not is_simcc_tail_1x1),
+            arm_sdot=arm_sdot,
+        )
 
     if next_slot > 64:
         return None

@@ -730,3 +730,17 @@ def test_idle_key_changed_отсекает_рассыпанный_шум_мас�
     assert video_av._idle_key_changed(np, prev, flash, det, min_cells=2) is False  # noqa: SLF001
     det.calibrating = True
     assert video_av._idle_key_changed(np, prev, obj, det, min_cells=2) is False  # noqa: SLF001
+
+
+def test_display_aspect_of_учитывает_sar_анаморфный_d1_и_квадратные_4_3() -> None:
+    from fractions import Fraction
+
+    assert video_av.display_aspect_of(2560, 1920) == pytest.approx(4.0 / 3.0)
+    assert video_av.display_aspect_of(640, 480) == pytest.approx(4.0 / 3.0)
+    assert video_av.display_aspect_of(1920, 1080) == pytest.approx(16.0 / 9.0)
+    # Стандартный анаморфный D1/PAL без SAR откатывается на 16:9.
+    assert video_av.display_aspect_of(704, 576) == pytest.approx(16.0 / 9.0)
+    assert video_av.display_aspect_of(720, 480) == pytest.approx(16.0 / 9.0)
+    # Явный SAR перекрывает эвристику D1.
+    assert video_av.display_aspect_of(704, 576, Fraction(12, 11)) == pytest.approx(4.0 / 3.0)
+    assert video_av.display_aspect_of(704, 576, (16, 11)) == pytest.approx(16.0 / 9.0)
