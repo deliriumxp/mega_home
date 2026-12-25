@@ -423,3 +423,75 @@ def test_plate_watch_наследует_маску_камеры_и_исполь�
         rec=SimpleNamespace(),
     )
     assert plate_watch.PlateWatch(pipe_empty).mask == []  # type: ignore[arg-type]
+
+
+def test_plate_ocr_выбирает_валидный_код_региона_рф_и_отсекает_невозможные() -> None:
+    from mega_home.core import plate_ocr
+
+    assert plate_ocr.is_valid_region("77")
+    assert plate_ocr.is_valid_region("777")
+    assert plate_ocr.is_valid_region("977")
+    assert plate_ocr.is_valid_region("180")
+    assert not plate_ocr.is_valid_region("00")
+    assert not plate_ocr.is_valid_region("077")
+    assert not plate_ocr.is_valid_region("412")
+
+    alpha = "0123456789ABEKMHOPCTYX_"
+    probs = np.full((9, len(alpha)), 1e-4, dtype=np.float32)
+    # А123ВС + невозможный регион 077 (0 чуть выше 7, но 777 валиден, а 077 нет!)
+    for si, ch in enumerate("A123BC"):
+        probs[si, alpha.index(ch)] = 0.95
+    probs[6, alpha.index("0")] = 0.55
+    probs[6, alpha.index("7")] = 0.40
+    probs[7, alpha.index("7")] = 0.92
+    probs[8, alpha.index("7")] = 0.90
+    probs /= probs.sum(axis=-1, keepdims=True)
+
+    num_checked, _, _ = plate_ocr.decode_probs(np, probs, alpha, check_region=True)
+    num_raw, _, _ = plate_ocr.decode_probs(np, probs, alpha, check_region=False)
+    assert num_raw == "А123ВС077"
+    assert num_checked == "А123ВС777"
+
+
+def test_plate_watch_посимвольное_голосование_собирает_номер_из_смазанных_кадров() -> None:
+    emitted: list[tuple[str, dict, object]] = []
+    pipe = SimpleNamespace(
+        plan=SimpleNamespace(id="cam1", detect=SimpleNamespace(params={"plate": {"confirmHits": 2, "ocrThreshold": 0.55, "minCharScore": 0.35}})),
+        record=None,
+        rec=SimpleNamespace(plates={"А173ВС77": {"id": "p_7", "plate": "А173ВС77", "label": "Гость"}}),
+        emit=lambda ev, data, file: emitted.append((ev, data, file)),
+        note_live_change=lambda: None,
+    )
+    watch = plate_watch.PlateWatch(pipe)  # type: ignore[arg-type]
+
+    # Кадр 1: смазана 3-я цифра (2=0.45, 7=0.38 -> ошибочно "2"), зато чёткая 5-я буква "С" (0.96).
+    slots1 = [
+        [("А", 0.96)], [("1", 0.95)], [("2", 0.45), ("7", 0.38)], [("3", 0.94)],
+        [("В", 0.95)], [("С", 0.96), ("О", 0.02)], [("7", 0.95)], [("7", 0.95)], [("_", 0.97)],
+    ]
+    # Кадр 2: чёткая 3-я цифра "7" (0.95), но смазана 5-я буква (О=0.48, С=0.40 -> ошибочно "О"), кадр крупнее (quality=1.5).
+    slots2 = [
+        [("А", 0.97)], [("1", 0.96)], [("7", 0.95), ("2", 0.02)], [("3", 0.96)],
+        [("В", 0.95)], [("О", 0.48), ("С", 0.40)], [("7", 0.96)], [("7", 0.96)], [("_", 0.97)],
+    ]
+    box = [0.3, 0.5, 0.12, 0.05]
+    # Оба кадра прошли как weakPlates (поодиночке ошибочны в разных позициях), но голосованием собирают верный А173ВС77!
+    watch._observe({"plates": [], "boxOnly": [box], "weakPlates": [{"number": "А123ВС77", "score": 0.88, "minChar": 0.30, "detScore": 0.7, "box": box, "slotProbs": slots1, "quality": 1.0, "shot": b"s1"}]}, at=10.0, now=1.0)
+    assert emitted == []
+    watch._observe({"plates": [], "boxOnly": [box], "weakPlates": [{"number": "А173ВО77", "score": 0.89, "minChar": 0.32, "detScore": 0.75, "box": box, "slotProbs": slots2, "quality": 1.5, "shot": b"s2"}]}, at=11.0, now=1.5)
+    assert len(emitted) == 1
+    assert emitted[0][1]["number"] == "А173ВС77"
+    assert emitted[0][1]["plateId"] == "p_7"
+
+
+def test_plate_ocr_автоконтраст_трогает_только_тёмные_кропы() -> None:
+    from mega_home.core import plate_ocr
+
+    bright = np.linspace(10, 245, 40 * 100 * 3, dtype=np.float32).reshape(40, 100, 3).astype(np.uint8)
+    assert plate_ocr.auto_contrast_rgb(np, bright) is None
+
+    dark = np.linspace(15, 70, 40 * 100 * 3, dtype=np.float32).reshape(40, 100, 3).astype(np.uint8)
+    enh = plate_ocr.auto_contrast_rgb(np, dark)
+    assert enh is not None
+    assert int(enh.max()) > 220 and int(enh.min()) < 20
+

@@ -10,7 +10,7 @@ import asyncio
 import time
 from typing import TYPE_CHECKING, Any
 
-from . import host_load, nn, plate
+from . import host_load, nn, plate, plate_ocr
 from .const import LOGGER
 from .live_boxes import BoxTracker, box_iou
 
@@ -38,8 +38,8 @@ class PlateWatch:
         self._motion_started = -1e9
         self._motion_boxes: list[tuple[float, list[list[float]]]] = []
         self._tracker = BoxTracker()
-        # Кандидаты на подтверждение: {номер: (число_попаданий, время_последнего, лучший_score)}.
-        self._pending: dict[str, tuple[int, float, float]] = {}
+        # Кандидаты на подтверждение: треки с посимвольным голосованием между кадрами.
+        self._pending: list[dict[str, Any]] = []
         # Подтверждённые активные номера в кадре: {номер: {id, label, score, box, seen, seen_at, moved_at}}.
         self.active: dict[str, dict[str, Any]] = {}
         # Неподвижные нечитаемые рамки `boxOnly`: [(box, hits, seen_at)] и отложенные на повтор [(box, until)].
@@ -218,9 +218,7 @@ class PlateWatch:
                     if began - float(info.get("seen") or 0.0) >= tune.tail_s:
                         self._leave(num)
                         left_any = True
-                for num, (_, seen_at, _) in list(self._pending.items()):
-                    if began - seen_at >= tune.tail_s:
-                        self._pending.pop(num, None)
+                self._pending = [tr for tr in self._pending if began - float(tr["seen_at"]) < tune.tail_s]
                 if left_any:
                     self._note_analytics(time.time())
                     self._notify_live()
@@ -258,52 +256,122 @@ class PlateWatch:
         self._failed_boxes.append((box, 1, now))
         return True
 
+    def _match_pending(self, number: str, box: list[float] | None, has_slots: bool) -> dict[str, Any] | None:
+        max_ham = 2 if has_slots else 1
+        best_tr: dict[str, Any] | None = None
+        best_rank = -1.0
+        for tr in self._pending:
+            tnum = str(tr["number"])
+            tbox = tr.get("box")
+            iou = box_iou(tbox, box) if (tbox and box) else 0.0
+            if tnum == number:
+                return tr
+            ham = sum(a != b for a, b in zip(tnum, number)) if len(tnum) == len(number) else 99
+            if iou >= 0.25 or ham <= max_ham:
+                rank = iou + (1.0 if ham <= 1 else 0.3 if ham <= max_ham else 0.0)
+                if rank > best_rank:
+                    best_rank, best_tr = rank, tr
+        return best_tr
+
+    def _lookup_known(self, number: str, fallback_id: str = "", fallback_label: str = "") -> tuple[str, str]:
+        plates_map = getattr(getattr(self.pipe, "rec", None), "plates", None)
+        if isinstance(plates_map, dict):
+            known = plates_map.get(number)
+            if known:
+                return str(known.get("id") or ""), str(known.get("label") or "")
+            return "", ""
+        return fallback_id, fallback_label
+
+    def _emit_start(self, number: str, known_id: str, label: str, score: float, box: Any, shot: bytes | None, at: float, now: float) -> None:
+        self.active[number] = {"id": known_id, "label": label, "score": score, "box": box, "seen": now, "seen_at": at, "moved_at": now}
+        if self.pipe.record is not None:
+            self.pipe.record.events.mark_plate(number, at, label=label or None, picture=shot, score=score)
+        payload: dict[str, Any] = {"plate": "start", "number": number, "text": self._active_text(), "score": score}
+        if known_id:
+            payload["plateId"] = known_id
+        if label:
+            payload["label"] = label
+        self.pipe.emit("plate", payload, ("image/jpeg", shot) if shot else None)
+
     def _observe(self, result: dict[str, Any], at: float, now: float, *, watching: bool = False) -> bool:
         tune = self.tune or plate.PlateTune()
         now_mono = time.monotonic()
         prev_sig = tuple((k, v.get("box"), v.get("label")) for k, v in self.active.items())
         visible_new: list[list[float]] = []
         moving_hit = False
+        confirmed_boxes: list[list[float]] = []
 
-        for item in result.get("plates") or ():
+        candidates: list[tuple[dict[str, Any], bool]] = [
+            *((it, False) for it in (result.get("plates") or ())),
+            *((it, True) for it in (result.get("weakPlates") or ())),
+        ]
+        for item, is_weak in candidates:
             box = item.get("box")
-            if box:
+            if box and not is_weak:
                 visible_new.append(box)
             number = str(item.get("number") or "")
             if not number:
                 continue
             score, min_char, det_score = float(item.get("score") or 0.0), float(item.get("minChar") or 0.0), float(item.get("detScore") or 0.0)
             known_id, label, shot = str(item.get("id") or ""), str(item.get("label") or ""), item.get("shot") or None
+            slot_probs = item.get("slotProbs")
+            quality = float(item.get("quality") or 0.0)
+
+            if is_weak and box and any(v.get("box") and box_iou(v["box"], box) >= 0.50 for v in self.active.values()):
+                continue
 
             if number not in self.active:
                 moving_hit = True
-                match = number if number in self._pending else next(
-                    (k for k in self._pending if len(k) == len(number) and sum(a != b for a, b in zip(k, number)) <= 1),
-                    None,
+                tr = self._match_pending(number, box, bool(slot_probs))
+                if tr is None:
+                    voter = plate_ocr.SlotVoter() if slot_probs else None
+                    if voter is not None:
+                        voter.add(slot_probs, max(0.2, quality or score))
+                    tr = {
+                        "number": number, "box": box, "hits": 1, "seen_at": now,
+                        "score": score, "min_char": min_char, "shot": shot, "voter": voter,
+                    }
+                    self._pending.append(tr)
+                else:
+                    tr["hits"] = int(tr["hits"]) + 1
+                    tr["seen_at"] = now
+                    if box:
+                        tr["box"] = box
+                    if score >= float(tr["score"]) and shot:
+                        tr["shot"] = shot
+                    voter = tr.get("voter")
+                    if slot_probs:
+                        if voter is None:
+                            voter = plate_ocr.SlotVoter()
+                            tr["voter"] = voter
+                        voter.add(slot_probs, max(0.2, quality or score))
+                        v_num, v_mean, v_min = voter.decode(check_region=bool(tune.check_region))
+                        if v_num:
+                            tr["number"], tr["score"], tr["min_char"] = v_num, round(v_mean, 3), round(v_min, 3)
+                    elif score > float(tr["score"]):
+                        tr["number"], tr["score"], tr["min_char"] = number, score, min_char
+
+                c_num, c_score, c_min = str(tr["number"]), float(tr["score"]), float(tr["min_char"])
+                c_shot = tr.get("shot") or shot
+                known_id, label = self._lookup_known(c_num, known_id if c_num == number else "", label if c_num == number else "")
+                fast_known = not is_weak and bool(known_id) and c_score >= min(0.95, tune.ocr_threshold + 0.15)
+                fast_clear = not is_weak and c_score >= tune.fast_threshold and c_min >= tune.fast_min_char and det_score >= 0.50
+                voted_ok = int(tr["hits"]) >= tune.confirm_hits and c_score >= tune.ocr_threshold and (
+                    not is_weak or c_min >= tune.min_char_score
                 )
-                prev_hits, _, prev_score = self._pending.pop(match, (0, now, 0.0)) if match else (0, now, 0.0)
-                if match and prev_score > score:
-                    number, score = match, prev_score
-                    known = self.pipe.rec.plates.get(number) if getattr(self.pipe, "rec", None) else None
-                    known_id, label = (known["id"], known["label"]) if known else ("", "")
-                hits = prev_hits + 1
-                self._pending[number] = (hits, now, score)
-                # Известный или предельно чёткий кадр подтверждаем сразу; остальные — за confirm_hits кадров.
-                fast_known = bool(known_id) and score >= min(0.95, tune.ocr_threshold + 0.15)
-                fast_clear = score >= tune.fast_threshold and min_char >= tune.fast_min_char and det_score >= 0.50
-                if hits < tune.confirm_hits and not (fast_known or fast_clear):
+                if not (fast_known or fast_clear or voted_ok):
                     continue
-                self._pending.pop(number, None)
-                self.active[number] = {"id": known_id, "label": label, "score": score, "box": box, "seen": now, "seen_at": at, "moved_at": now}
-                if self.pipe.record is not None:
-                    self.pipe.record.events.mark_plate(number, at, label=label or None, picture=shot, score=score)
-                payload: dict[str, Any] = {"plate": "start", "number": number, "text": self._active_text(), "score": score}
-                if known_id:
-                    payload["plateId"] = known_id
-                if label:
-                    payload["label"] = label
-                self.pipe.emit("plate", payload, ("image/jpeg", shot) if shot else None)
-            else:
+                self._pending.remove(tr)
+                if c_num in self.active:
+                    cur = self.active[c_num]
+                    cur["seen"], cur["seen_at"] = now, at
+                    if box:
+                        cur["box"] = box
+                    continue
+                self._emit_start(c_num, known_id, label, c_score, box or tr.get("box"), c_shot, at, now)
+                if box:
+                    confirmed_boxes.append(box)
+            elif not is_weak:
                 cur = self.active[number]
                 cur["seen"] = now
                 cur["seen_at"] = at
@@ -319,6 +387,8 @@ class PlateWatch:
 
         for box in result.get("boxOnly") or ():
             visible_new.append(box)
+            if any(box_iou(box, cb) >= 0.50 for cb in confirmed_boxes):
+                continue
             if self._track_failed_box(box, now, tune):
                 moving_hit = True
         if watching:
