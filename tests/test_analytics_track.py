@@ -333,3 +333,45 @@ def test_video_pipeline_пишет_позу_с_её_временем_захва�
     leave_rows = [r for r in pipe.analytics.take() if not r.get("m")]
     assert len(leave_rows) == 1
     assert leave_rows[0]["p"] == []
+
+
+def test_recorder_сбрасывает_трек_аналитики_внешней_камеры_без_хранилища(tmp_path: Path) -> None:
+    from mega_home.core import recorder as rec_mod
+
+    async def run() -> None:
+        class _Env:
+            def path(self, *parts: str) -> Path:
+                return tmp_path.joinpath(*parts)
+
+            async def run(self, fn, *args, **kwargs):
+                return fn(*args, **kwargs)
+
+            def spawn(self, coro, _name: str):
+                return asyncio.create_task(coro)
+
+        rec = rec_mod.Recorder(_Env(), lambda *_a, **_kw: None, lambda *_a, **_kw: None, lambda _cb: (lambda: None))
+        rec._storage_check = lambda: "хранилище не задано"  # type: ignore[method-assign]
+        rec._run_pipelines = lambda *, record_on: asyncio.sleep(0)  # type: ignore[method-assign]
+        track = analytics_track.AnalyticsTrack("detect-trassir-ch1", ["pose"], pose_model="accurate")
+        now = time.time()
+        track.note_poses(now, [{"box": [0.2, 0.2, 0.2, 0.6], "score": 0.9, "kpts": [[0.3, 0.3, 0.9]] * 17}])
+        pipe = SimpleNamespace(
+            plan=SimpleNamespace(id="detect-trassir-ch1"),
+            record=None,
+            record_on=False,
+            activity=SimpleNamespace(take=lambda _t: []),
+            analytics=track,
+        )
+        rec.pipelines = {"detect-trassir-ch1": pipe}  # type: ignore[dict-item]
+
+        await rec._check()  # noqa: SLF001
+
+        root, is_local = rec.analytics_root(pipe)  # type: ignore[arg-type]
+        assert is_local is True
+        assert root is not None
+        res = analytics_track.read(root, now - 10, now + 10)
+        assert res["recordedKinds"] == ["pose"]
+        assert res["poseModel"] == "accurate"
+        assert len(res["samples"]) == 1
+
+    asyncio.run(run())

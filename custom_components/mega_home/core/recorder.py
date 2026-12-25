@@ -307,6 +307,7 @@ class Recorder:
                 # Писать некуда — запись стоит; начатое в кэше не переносим на флеш. Детекция и кадр камер
                 # конвейера от хранилища не зависят — идут без записи.
                 await self._run_pipelines(record_on=False)
+                await self._flush_analytics(time.time())
                 return
             self._storage_fails = 0
             if self._storage_down:
@@ -326,6 +327,9 @@ class Recorder:
             self._size_scan = asyncio.ensure_future(self._fill_sizes_pass())
         if self._overview is None or self._overview.done():
             self._overview = asyncio.ensure_future(self._overview_pass())
+        await self._flush_analytics(now)
+
+    async def _flush_analytics(self, now: float) -> None:
         # Сила движения (`activity.py`) и единый трек аналитики (`analytics_track.py`): забираются в цикле
         # событий и дописываются в исполнителе; при записи на флеш — не чаще раза в 5 минут.
         local_due = now - self._last_local_analytics_flush >= 300.0
