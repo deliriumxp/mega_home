@@ -226,7 +226,11 @@ class PoseBoxTracker:
         kpts = item.get("kpts") or ()
         if sum(1 for p in kpts if p[2] >= min(0.30, min_score)) < 4 or float(item.get("score") or 0.0) < min_score:
             return False
-        return sum(1 for p in kpts if p[2] >= min(0.35, max(min_score, 0.25))) >= 2
+        if sum(1 for p in kpts if p[2] >= min(0.35, max(min_score, 0.25))) < 2:
+            return False
+        # Без верхней части тела (голова 0..4 или плечи 5..6) не удерживаем ложные «ноги» на окнах и стеллажах.
+        upper_thr = min(0.35, min_score)
+        return len(kpts) < 7 or any(p[2] >= upper_thr for p in kpts[:7])
 
     def strong_item(self, item: dict[str, Any], *, strong_score: float | None = None) -> bool:
         """Уверенный скелет нормального масштаба (≥ 6 точек ≥ 0.40); узкие/мелкие рамки сверяются YOLOX."""
@@ -434,7 +438,10 @@ def detect_poses_tracked(
     if predicted is not None:
         if use_unified:
             crop_poses = detect_fn(np, model, frame, threshold=threshold, max_people=max_people, person_boxes=predicted, tighten_box=True, min_score=keep_min_score, **w_kw)
-            confirmed, to_verify, lost = tracker.step_tracks(crop_poses, ts, min_score=keep_min_score, strong_score=eff_strong, verify_every=stationary_verify_every)
+            # Heatmap-модель (`fast`) даёт ложные пики 0.4–0.5 на пустом фоне после ухода человека: сверяем слабые треки быстрее.
+            is_heatmap = isinstance(model, dict) and model.get("head") == "heatmap"
+            eff_verify = min(stationary_verify_every, 2) if (is_heatmap and stationary_verify_every > 2) else stationary_verify_every
+            confirmed, to_verify, lost = tracker.step_tracks(crop_poses, ts, min_score=keep_min_score, strong_score=eff_strong, verify_every=eff_verify)
             pending = to_verify + lost
             recovered = _roi_detect_boxes(
                 detect_fn, np, model, frame, [tr.crop_box for tr in pending],

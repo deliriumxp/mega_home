@@ -1005,6 +1005,13 @@ def test_one_euro_сглаживает_шум_игнорирует_неувер�
     assert res[11][2] < 0.35
     assert res[12][2] < 0.35
     assert res[5][1] > 0.72
+    # 7) Ложные «ноги» на окне/стеллаже без головы и плеч отбрасываются трекером.
+    lower_only = [[0.0, 0.0, 0.05] for _ in range(17)]
+    lower_only[11] = [0.23, 0.26, 0.50]
+    lower_only[12] = [0.13, 0.24, 0.38]
+    lower_only[13] = [0.22, 0.57, 0.53]
+    lower_only[14] = [0.12, 0.55, 0.63]
+    assert not tracker.valid_item({"box": [0.0, 0.19, 0.32, 0.80], "score": 0.51, "kpts": lower_only}, min_score=0.24)
 
 
 def test_pose_watch_majority3_гасит_выброс_и_выбирает_aspect_и_320x192(monkeypatch: Any) -> None:
