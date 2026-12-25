@@ -481,7 +481,8 @@ def test_pose_watch_публикует_события_устойчивой_по�
 def test_лёгкая_модель_поз_fast_загружается_в_megann_и_выдаёт_17_точек() -> None:
     assert pose.available_models() == ["accurate", "fast"]
     model = pose.load(np, variant="fast")
-    assert model["head"] == "heatmap"
+    assert model["head"] == "simcc"
+    assert (model["width"], model["height"]) == (96, 128)
     assert model["variant"] == "fast"
     assert model["graph"].get("_native") is not None
     rng = np.random.default_rng(7)
