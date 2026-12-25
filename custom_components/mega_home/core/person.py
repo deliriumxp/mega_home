@@ -26,6 +26,34 @@ VARIANTS: dict[str, tuple[int, int]] = {
     "fast": (256, 160),
 }
 DEFAULT_CLASSES: dict[str, tuple[int, ...]] = {"person": (0,)}
+# Сопоставление стандартных номеров COCO-80 от менеджера в семантические имена 9-классовой модели.
+_COCO80_TO_NAME: dict[int, str] = {
+    0: "person",
+    1: "bicycle",
+    2: "car",
+    3: "motorcycle",
+    5: "truck_bus",
+    7: "truck_bus",
+    14: "bird",
+    15: "cat",
+    16: "dog",
+    24: "bag_package",
+    26: "bag_package",
+    28: "bag_package",
+}
+
+
+def _resolve_class_indices(cids: tuple[Any, ...], class_names: tuple[str, ...] | None, n_cls: int) -> list[int]:
+    if not class_names:
+        return [int(c) for c in cids if isinstance(c, int) and 0 <= c < n_cls]
+    name_to_idx = {name: i for i, name in enumerate(class_names) if i < n_cls}
+    out: list[int] = []
+    for c in cids:
+        name = c if isinstance(c, str) else _COCO80_TO_NAME.get(int(c))
+        idx = name_to_idx.get(name) if name is not None else None
+        if idx is not None and idx not in out:
+            out.append(idx)
+    return out
 # Запас выреза вокруг найденной рамки для снимка события.
 MARGIN = 0.2
 # Расширение рамки движения при проверке пересечения с объектом (доля кадра).
@@ -355,6 +383,7 @@ def detect_objects(
     score_floor = max(float(keep_threshold if can_keep else threshold), 0.0)
     best: dict[str, tuple[float, tuple[float, float, float, float]]] = {}
 
+    class_names = model["graph"].get("class_names")
     candidates: list[tuple[float, Box]] = []
     for head, stride in zip(heads, strides):
         _, fh, fw = head.shape
@@ -362,7 +391,7 @@ def detect_objects(
         cls = head[5:]
         n_cls = cls.shape[0]
         for label, cids in classes.items():
-            valid = [c for c in cids if 0 <= c < n_cls]
+            valid = _resolve_class_indices(cids, class_names, n_cls)
             if not valid:
                 continue
             cls_max = cls[valid[0]] if len(valid) == 1 else cls[valid].max(axis=0)

@@ -987,14 +987,14 @@ def test_one_euro_сглаживает_шум_игнорирует_неувер�
     jumped = [[0.8, 0.3, 0.9] for _ in range(17)]
     after_gap = flt.update(jumped, 13.0)
     assert after_gap[0] == [0.8, 0.3, 0.9]
-    # 5) В PoseTrack сглаживание применяется на update_from_pose.
+    # 5) В PoseTrack отдаются сырые точки без лага сглаживания (плавный переход 0,3 с делает клиент).
     tracker = pose.PoseBoxTracker()
     p0 = {"box": [0.4, 0.1, 0.2, 0.7], "score": 0.9, "kpts": [[0.5, 0.4, 0.9] for _ in range(17)]}
     p1 = {"box": [0.4, 0.1, 0.2, 0.7], "score": 0.9, "kpts": [[0.52, 0.4, 0.9] for _ in range(17)]}
     tracker.update([p0], 20.0, full=True)
     tracker.update([p1], 20.5, full=False)
     out = tracker.current_poses()[0]["kpts"][0][0]
-    assert 0.5 < out < 0.52
+    assert out == 0.52
     # 6) При движении человека пропавший сустав (c < 0.35) НЕ замораживается в старых координатах кадра.
     flt2 = OneEuroKeypoints()
     flt2.update([[0.70, 0.45, 0.9] for _ in range(17)], 30.0)
@@ -1014,18 +1014,18 @@ def test_one_euro_сглаживает_шум_игнорирует_неувер�
     assert not tracker.valid_item({"box": [0.0, 0.19, 0.32, 0.80], "score": 0.51, "kpts": lower_only}, min_score=0.24)
 
 
-def test_pose_watch_majority3_гасит_выброс_и_выбирает_aspect_и_320x192(monkeypatch: Any) -> None:
+def test_pose_watch_majority3_гасит_выброс_и_выбирает_aspect_и_fast_yolovx(monkeypatch: Any) -> None:
     from mega_home.core import person as person_mod, video_av
 
-    # По умолчанию этап 1 поиска людей для поз — accurate (320x192).
-    assert pose._PERSON_VARIANT == "accurate"  # noqa: SLF001
+    # По умолчанию этап 1 поиска людей для поз — fast (256x160) на 9-классовой модели.
+    assert pose._PERSON_VARIANT == "fast"  # noqa: SLF001
     seen_variants: list[str] = []
     monkeypatch.setattr(person_mod, "load", lambda _np, *, variant="accurate": seen_variants.append(variant) or {})
     monkeypatch.setattr(person_mod, "detect_objects", lambda *_a, **_kw: ({}, None))
     blank = Image.new("RGB", (320, 180), (20, 20, 20))
     pose.detect_poses(np, {"graph": {}, "width": 192, "height": 256, "mean": 0, "std": 1}, blank)
-    pose.detect_poses(np, {"graph": {}, "width": 192, "height": 256, "mean": 0, "std": 1}, blank, person_variant="fast")
-    assert seen_variants == ["accurate", "fast"]
+    pose.detect_poses(np, {"graph": {}, "width": 192, "height": 256, "mean": 0, "std": 1}, blank, person_variant="accurate")
+    assert seen_variants == ["fast", "accurate"]
 
     async def run() -> None:
         emitted: list[tuple[str, dict[str, Any]]] = []
@@ -1120,5 +1120,83 @@ def test_watch_будит_pose_watch_из_обычного_сна_без_ожи�
         await asyncio.sleep(0.15)
         assert len(calls) >= 2 and (calls[1] - t_watch) < 0.25
         pw.close()
+
+    asyncio.run(run())
+
+
+def test_pose_score_объединяет_голову_в_одну_точку_отсекая_блики_без_тела(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_cx = np.full(17, 48.0, dtype=np.float32)
+    fake_cy = np.full(17, 64.0, dtype=np.float32)
+    # Только 5 лицевых точек (0..4) с 0.90, а все 12 точек тела (5..16) = 0.05 → score = (0.90 + 4*0.05)/5 = 0.22 < 0.24.
+    head_only_conf = np.array([0.90] * 5 + [0.05] * 12, dtype=np.float32)
+    monkeypatch.setattr(pose, "_infer_crop", lambda *_a: (fake_cx, fake_cy, head_only_conf, 0.0))
+    model = {"graph": {}, "head": "simcc", "width": 192, "height": 256, "mean": 0.0, "std": 1.0}
+    img = Image.new("RGB", (320, 180), (20, 20, 20))
+    assert pose.detect_poses(np, model, img, person_boxes=[[0.2, 0.1, 0.2, 0.7]], min_score=0.24) == []
+
+    # Голова (0.90) + оба плеча (0.80, 0.80) + локти (0.60, 0.60) → score = 0.74, проходит.
+    body_conf = np.array([0.90, 0.1, 0.1, 0.1, 0.1, 0.80, 0.80, 0.60, 0.60] + [0.05] * 8, dtype=np.float32)
+    monkeypatch.setattr(pose, "_infer_crop", lambda *_a: (fake_cx, fake_cy, body_conf, 0.0))
+    got = pose.detect_poses(np, model, img, person_boxes=[[0.2, 0.1, 0.2, 0.7]], min_score=0.24)
+    assert len(got) == 1 and abs(got[0]["score"] - 0.74) < 0.01
+
+
+def test_pose_watch_переиспользует_свежие_рамки_людей_и_уступает_живой_камере(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        seen_pboxes: list[Any] = []
+        used_throttled = False
+        raw = np.zeros((120, 160, 3), dtype=np.uint8)
+
+        class _Env:
+            async def run(self, fn: Any, *args: Any) -> Any:
+                return fn(*args)
+
+        class _TrackedSem:
+            def __init__(self) -> None:
+                self.entered = 0
+
+            async def __aenter__(self) -> None:
+                nonlocal used_throttled
+                self.entered += 1
+                used_throttled = True
+
+            async def __aexit__(self, *_a: Any) -> None:
+                pass
+
+        def fake_infer(*args: Any, **_kw: Any) -> tuple[list[dict[str, Any]], float]:
+            seen_pboxes.append(args[5])
+            return [], 0.01
+
+        monkeypatch.setattr(pose_watch, "_infer", fake_infer)
+        throttled_sem = _TrackedSem()
+        stamp = 0.0
+
+        def next_frame() -> tuple[Any, float, float]:
+            nonlocal stamp
+            stamp += 1.0
+            return raw, time.time() + stamp * 0.001, time.monotonic()
+
+        pipe = SimpleNamespace(
+            rec=SimpleNamespace(
+                env=_Env(),
+                face_sem=asyncio.Semaphore(1),
+                pose_sem=asyncio.Semaphore(2),
+                bg_pose_throttled_sem=throttled_sem,
+                live_pose_sem=asyncio.Semaphore(1),
+                has_live_pose=lambda: True,
+            ),
+            plan=SimpleNamespace(id="cam-bg", detect=SimpleNamespace(params={"pose": {"enabled": True, "stepSec": 0.2}})),
+            fresh_frame=next_frame,
+            recent_person_boxes=lambda _age: [[0.2, 0.1, 0.2, 0.7]],
+            note_live_change=lambda: None,
+            note_pose_analytics=lambda *_a: None,
+            emit=lambda *_a: None,
+        )
+        pw = pose_watch.PoseWatch(pipe)  # type: ignore[arg-type]
+        pw.pulse()
+        await asyncio.sleep(0.08)
+        pw.close()
+        assert used_throttled is True
+        assert seen_pboxes and seen_pboxes[0] == [[0.2, 0.1, 0.2, 0.7]]
 
     asyncio.run(run())

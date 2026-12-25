@@ -116,7 +116,10 @@ class ProcessRunner:
                 if time.monotonic() - last > self.stall_s:
                     self.why = f"нет данных дольше {self.stall_s:g} с — поток встал"
                     return
-                self.why = self._reported = ""
+                if self._progressed > 0.0:
+                    self.why = ""
+                if self._progressed >= HEALTHY_S:
+                    self._reported = ""
             await asyncio.wait_for(drain, 1)
             tail = " | ".join(self._tail) or "без слов"
             # Копия без размера кадра — в потоке не пришло ни одного кадра видео (вызывная панель .90.250 2026-10-28: основной

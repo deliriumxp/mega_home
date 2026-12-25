@@ -41,7 +41,7 @@ _ASPECT = 16.0 / 9.0
 _IS_ARM = platform.machine().lower() in ("aarch64", "arm64", "armv7l")
 DEFAULT_SIZE: tuple[int, int] = (192, 256)
 DEFAULT_MAX_PEOPLE = 4 if _IS_ARM else 6
-_PERSON_VARIANT = "accurate"
+_PERSON_VARIANT = "fast"
 _PAD_SCALE = 1.25
 _POSE_POOL_LOCK = threading.Lock()
 _POSE_POOL: ThreadPoolExecutor | None = None
@@ -408,7 +408,13 @@ def detect_poses(
             [round(min(max(float(x), 0.0), 1.0), 4), round(min(max(float(y), 0.0), 1.0), 4), round(float(c), 3)]
             for x, y, c in zip(kx, ky, conf)
         ]
-        top_conf = sorted((float(c) for c in conf), reverse=True)[:5]
+        # Считаем голову как одну общую точку (макс. из 5 лицевых), чтобы блик/лампа без тела не завышали pose_score.
+        if len(conf) >= 5:
+            head_c = max(float(conf[i]) for i in range(5))
+            score_pool = [head_c, *(float(conf[i]) for i in range(5, len(conf)))]
+        else:
+            score_pool = [float(c) for c in conf]
+        top_conf = sorted(score_pool, reverse=True)[:5]
         pose_score = sum(top_conf) / max(len(top_conf), 1)
         kp_floor = min(0.30, min_score)
         if min_score > 0.0 and (pose_score < min_score or sum(1 for c in conf if float(c) >= kp_floor) < 3):

@@ -160,6 +160,9 @@ class PoseWatch:
     def available_models(self) -> list[str]:
         return pose.available_models()
 
+    def is_live(self) -> bool:
+        return time.monotonic() < self._live_until
+
     def _ensure_task(self) -> None:
         if self.task is not None:
             return
@@ -378,9 +381,15 @@ class PoseWatch:
             while time.monotonic() < self._deadline():
                 began = time.monotonic()
                 watching = began < self._live_until
+                live_elsewhere = (not watching) and bool(getattr(rec, "has_live_pose", lambda: False)())
                 stationary = (not watching) and bool(self._items) and (began - self._motion_at >= self.tail_s)
-                # Живая открытая камера идёт отдельной очередью, чтобы фоновые позы других камер не тормозили её.
-                sem = (getattr(rec, "live_pose_sem", None) if watching else None) or getattr(rec, "pose_sem", rec.face_sem)
+                # Живая открытая камера идёт отдельной очередью; пока она открыта, фоновые камеры сжимаются в 1 слот.
+                if watching:
+                    sem = getattr(rec, "live_pose_sem", None) or getattr(rec, "pose_sem", rec.face_sem)
+                elif live_elsewhere:
+                    sem = getattr(rec, "bg_pose_throttled_sem", None) or getattr(rec, "pose_sem", rec.face_sem)
+                else:
+                    sem = getattr(rec, "pose_sem", rec.face_sem)
                 fallback_shot: tuple[Any, float, float] | None = None
                 if self._pick_local_frame() is None:
                     hi = await self.pipe.hi_res_jpeg(timeout_s=2.0)
@@ -399,11 +408,16 @@ class PoseWatch:
                         used_raw = raw
                         t0 = time.monotonic()
                         mboxes = self._recent_motion(t0)
+                        recent_pboxes: list[list[float]] | None = None
+                        if not self._tracker.track_boxes():
+                            recent_fn = getattr(self.pipe, "recent_person_boxes", None)
+                            if recent_fn is not None:
+                                recent_pboxes = recent_fn(0.35) or None
                         variant = self.active_model()
                         live_workers = 2 if (watching and (os.cpu_count() or 1) >= 4) else 1
                         infer_args: tuple[Any, ...] = (
                             np, raw, self.size, self.threshold, self.max_people,
-                            None, variant, self._tracker, mboxes,
+                            recent_pboxes, variant, self._tracker, mboxes,
                         )
                         if (
                             stationary or self.mask or self.min_size > 0.0
@@ -446,6 +460,8 @@ class PoseWatch:
                 stat_sleep = stationary and bool(self._items) and not self.is_rising() and not woke_during_infer
                 scale_fn = getattr(rec, "rate_scale", None)
                 rate_mult = float(scale_fn("live" if watching else "bg", auto=self.auto_rate)) if scale_fn is not None else 1.0
+                if live_elsewhere:
+                    rate_mult = max(rate_mult, 2.0)
                 base_step = self.stationary_step_s if stat_sleep else (self.step_s * rate_mult)
                 pause = base_step if watching else max(base_step, elapsed * _MIN_PACE_MULT)
                 left = self._deadline() - time.monotonic()

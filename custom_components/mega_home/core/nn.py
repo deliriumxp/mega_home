@@ -188,6 +188,8 @@ def _read_graph(np: Any, path: Path) -> dict[str, Any]:
             graph["norm"] = dict(meta["norm"])
         if "model" in meta:
             graph["model"] = str(meta["model"])
+        if isinstance(meta.get("class_names"), list):
+            graph["class_names"] = tuple(str(x) for x in meta["class_names"])
         from . import native_nn  # noqa: PLC0415
 
         native_plan = native_nn.compile_graph(np, graph)

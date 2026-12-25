@@ -228,3 +228,32 @@ def test_замок_нет_shield_вокруг_proc_wait() -> None:
     root = Path(__file__).resolve().parents[1] / "custom_components" / "mega_home"
     bad = [str(p.relative_to(root)) for p in root.rglob("*.py") if "asyncio.shield(proc.wait())" in p.read_text(encoding="utf-8")]
     assert bad == []
+
+
+def test_медленный_отказ_без_прогресса_не_сбрасывает_дедупликацию_журнала(tmp_path: Path, caplog) -> None:  # noqa: ANN001
+    """Объект .90.250 (2026-12-25): ffmpeg падал через ~5 с (`> scan_s=2 с`) с `dimensions not set` и нулевым
+    прогрессом, но цикл очищал `_reported` на первом тике ожидания, из-за чего ошибка писалась каждые 2 минуты."""
+
+    async def scenario() -> int:
+        runner = ProcessRunner(FakeHost(tmp_path), "record:cam-dead", stall_s=30, restart_s=0.05, scan_s=0.02, max_restart_s=0.08)
+        started: list[asyncio.subprocess.Process] = []
+        # Процесс живёт 0.08 с (> scan_s=0.02 с), затем падает с меняющимся адресом памяти.
+        spawn = _spawn(
+            "import sys, time, random; time.sleep(0.08); "
+            "sys.stderr.write(f'[segment @ 0x{random.getrandbits(40):x}] dimensions not set\\n'); sys.exit(234)",
+            started,
+        )
+
+        async def tick() -> float:
+            return 0.0  # прогресса не было
+
+        task = asyncio.ensure_future(runner.run(spawn, tick))
+        await asyncio.sleep(0.55)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return len(started)
+
+    runs = asyncio.run(scenario())
+    assert runs >= 3
+    warned = [r for r in caplog.records if "dimensions not set" in r.getMessage()]
+    assert len(warned) == 1

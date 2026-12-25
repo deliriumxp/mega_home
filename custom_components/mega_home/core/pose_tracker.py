@@ -8,12 +8,11 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from . import person
 from .live_boxes import box_iomin, box_iou, center_dist
-from .pose_smooth import OneEuroKeypoints
 
 _TRACK_EXPAND = 1.18
 _TRACK_EXPAND_WIDE = 1.26
@@ -107,7 +106,6 @@ class PoseTrack:
     misses: int = 0
     weak_hits: int = 0
     hits: int = 1
-    smoother: OneEuroKeypoints = field(default_factory=OneEuroKeypoints)
 
     def __getitem__(self, key: str) -> Any:
         return self.crop_box if key == "box" else getattr(self, key)
@@ -127,8 +125,6 @@ class PoseTrack:
     def update_from_pose(self, item: dict[str, Any], now: float, *, full_box: list[float] | None = None, strong: bool = True) -> None:
         ob = self.crop_box
         raw_kpts = item.get("kpts") or []
-        sm_kpts = self.smoother.update(raw_kpts, now)
-        # Рамку трекинга и скорость считаем по сырым точкам без двойного лага; наружу отдаём сглаженные One-Euro.
         kbox = kpts_box(raw_kpts, full_box if full_box is not None else ob)
         ocx, ocy = ob[0] + ob[2] * 0.5, ob[1] + ob[3] * 0.5
         if full_box is not None:
@@ -165,7 +161,7 @@ class PoseTrack:
 
         self.crop_box = list(target)
         out_box = list(self.crop_box) if (kbox[3] < self.crop_box[3] * 0.65) else kbox
-        self.pose = {**item, "box": out_box, "kpts": sm_kpts}
+        self.pose = {**item, "box": out_box, "kpts": raw_kpts}
         self.last_seen, self.misses, self.hits = now, 0, self.hits + 1
         # Подтверждение через YOLOX (`full_box`) сбрасывает счётчик слабых кадров до следующего цикла сверки.
         self.weak_hits = 0 if (strong or full_box is not None) else self.weak_hits + 1
@@ -203,9 +199,8 @@ class PoseBoxTracker:
 
     def _make_track(self, item: dict[str, Any], now: float) -> PoseTrack:
         raw_box = list(item["box"])
-        smoother = OneEuroKeypoints()
-        sm_kpts = smoother.update(item.get("kpts") or [], now)
-        kbox = kpts_box(sm_kpts, raw_box)
+        raw_kpts = item.get("kpts") or []
+        kbox = kpts_box(raw_kpts, raw_box)
         cbox = _clamp_box(
             min(raw_box[0], kbox[0]), min(raw_box[1], kbox[1]),
             max(raw_box[0] + raw_box[2], kbox[0] + kbox[2]), max(raw_box[1] + raw_box[3], kbox[1] + kbox[3]),
@@ -213,8 +208,8 @@ class PoseBoxTracker:
         tr = PoseTrack(
             track_id=self._next_id, crop_box=cbox,
             anchor_w=max(cbox[2], _MIN_BOX_W), anchor_h=max(cbox[3], _MIN_BOX_H),
-            vx=0.0, vy=0.0, pose={**item, "box": kbox if kbox[3] >= cbox[3] * 0.65 else cbox, "kpts": sm_kpts},
-            last_seen=now, smoother=smoother,
+            vx=0.0, vy=0.0, pose={**item, "box": kbox if kbox[3] >= cbox[3] * 0.65 else cbox, "kpts": raw_kpts},
+            last_seen=now,
         )
         self._next_id += 1
         return tr

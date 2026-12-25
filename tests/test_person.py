@@ -558,3 +558,35 @@ def test_detect_objects_не_отсекает_по_маске_объект_об�
         roi=(0.0, 0.0, 1.0, 80.0 / 192.0), mask=top_mask,
     )
     assert "person" in found
+
+
+def test_сопоставление_классов_coco80_в_9_классовую_модель_без_коллизий(monkeypatch) -> None:
+    """Менеджер шлёт индексы COCO-80 (`animal=[15..19]`, `vehicle=[1,2,3,5,7]`). В 9-классовой модели
+    индексы 5 и 7 — это кошка и птица, а не автобус/грузовик: маппинг по `class_names` обязан развести их чисто."""
+    real = person.load(np, variant="fast")
+    class_names = real["graph"].get("class_names")
+    assert class_names == ("person", "bicycle", "motorcycle", "car", "truck_bus", "cat", "dog", "bird", "bag_package")
+
+    # Голова 9 классов: сработала только кошка (idx=5) и птица (idx=7).
+    head = np.zeros((5 + 9, 6, 10), dtype=np.float32)
+    head[0, 2, 2], head[1, 2, 2], head[2, 2, 2], head[3, 2, 2] = 0.5, 0.5, np.log(1.5), np.log(1.5)
+    head[4, 2, 2], head[5 + 5, 2, 2] = 0.9, 0.9  # cat
+    head[0, 3, 7], head[1, 3, 7], head[2, 3, 7], head[3, 3, 7] = 0.5, 0.5, np.log(1.5), np.log(1.5)
+    head[4, 3, 7], head[5 + 7, 3, 7] = 0.9, 0.85  # bird
+
+    monkeypatch.setattr(person.nn, "run_graph", lambda *_a: [head])
+    model = {"graph": {"strides": (32,), "class_names": class_names}, "width": 320, "height": 192}
+    frame = np.zeros((192, 320, 3), dtype=np.uint8)
+    classes = {"person": (0,), "animal": (15, 16, 17, 18, 19), "vehicle": (1, 2, 3, 5, 7)}
+    found, _ = person.detect_objects(np, model, frame, classes, threshold=0.5)
+    assert "animal" in found and "vehicle" not in found and "person" not in found
+
+    # Проверяем сумку (COCO 24/26/28 → idx 8) и грузовик (COCO 5/7 → idx 4).
+    head2 = np.zeros((5 + 9, 6, 10), dtype=np.float32)
+    head2[0, 2, 2], head2[1, 2, 2], head2[2, 2, 2], head2[3, 2, 2] = 0.5, 0.5, np.log(1.5), np.log(1.5)
+    head2[4, 2, 2], head2[5 + 4, 2, 2] = 0.9, 0.9  # truck_bus
+    head2[0, 3, 7], head2[1, 3, 7], head2[2, 3, 7], head2[3, 3, 7] = 0.5, 0.5, np.log(1.5), np.log(1.5)
+    head2[4, 3, 7], head2[5 + 8, 3, 7] = 0.9, 0.85  # bag_package
+    monkeypatch.setattr(person.nn, "run_graph", lambda *_a: [head2])
+    found2, _ = person.detect_objects(np, model, frame, {"vehicle": (1, 2, 3, 5, 7), "bag": (24, 26, 28)}, threshold=0.5)
+    assert "vehicle" in found2 and "bag" in found2

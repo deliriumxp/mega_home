@@ -125,10 +125,14 @@ class Recorder:
         self.detect_sem = asyncio.Semaphore(parallel)
         self.live_detect_sem = asyncio.Semaphore(1)
         self.pose_sem = asyncio.Semaphore(pose_parallel)
+        self.bg_pose_throttled_sem = asyncio.Semaphore(1)
         self.live_pose_sem = asyncio.Semaphore(1)
         self.analyze_sem = asyncio.Semaphore(1)
         self.governor = cpu_governor.CpuGovernor()
         self._last_local_analytics_flush = 0.0
+
+    def has_live_pose(self) -> bool:
+        return any(p.poses.is_live() for p in self.pipelines.values())
 
     def rate_scale(self, tier: str = "bg", *, auto: bool = True) -> float:
         return self.governor.scale(tier) if auto else 1.0

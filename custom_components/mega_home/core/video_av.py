@@ -589,7 +589,10 @@ class AvRunner:
                 if time.monotonic() - last > self.stall_s:
                     self.why = f"нет данных дольше {self.stall_s:g} с — поток встал"
                     return
-                self.why = self._reported = ""
+                if self._progressed > 0.0:
+                    self.why = ""
+                if self._progressed >= HEALTHY_S:
+                    self._reported = ""
             self.why = f"декодер остановился: {reader.error or 'конец потока'}"
         finally:
             reader.stop()
