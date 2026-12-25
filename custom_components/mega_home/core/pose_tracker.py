@@ -414,14 +414,16 @@ def detect_poses_tracked(
     person_variant: str | None = None,
     motion_boxes: list[Any] | None = None, stationary: bool = False, keep_min_score: float = 0.24,
     stationary_verify_every: int = 5, strong_score: float | None = None, mask: Any = None, min_size: float = 0.0,
+    workers: int = 1,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Единый шаг трекинга поз: прогноз → кроп → точечная сверка слабых/потерянных → поиск вошедших."""
     ts = time.monotonic() if now is None else now
-    extra = {k: v for k, v in (("mask", mask), ("min_size", min_size), ("person_variant", person_variant)) if v}
+    w_kw = {"workers": workers} if workers > 1 else {}
+    extra = {k: v for k, v in (("mask", mask), ("min_size", min_size), ("person_variant", person_variant), ("workers", workers if workers > 1 else 0)) if v}
     eff_strong = tracker.effective_strong(model, strong_score)
 
     if person_boxes is not None:
-        poses = detect_fn(np, model, frame, threshold=threshold, max_people=max_people, person_boxes=person_boxes, min_score=0.28)
+        poses = detect_fn(np, model, frame, threshold=threshold, max_people=max_people, person_boxes=person_boxes, min_score=0.28, **w_kw)
         tracker.update(poses, ts, full=True, video_ts=video_ts, strong_score=eff_strong)
         return tracker.current_poses()[:max_people], False
 
@@ -431,7 +433,7 @@ def detect_poses_tracked(
 
     if predicted is not None:
         if use_unified:
-            crop_poses = detect_fn(np, model, frame, threshold=threshold, max_people=max_people, person_boxes=predicted, tighten_box=True, min_score=keep_min_score)
+            crop_poses = detect_fn(np, model, frame, threshold=threshold, max_people=max_people, person_boxes=predicted, tighten_box=True, min_score=keep_min_score, **w_kw)
             confirmed, to_verify, lost = tracker.step_tracks(crop_poses, ts, min_score=keep_min_score, strong_score=eff_strong, verify_every=stationary_verify_every)
             pending = to_verify + lost
             recovered = _roi_detect_boxes(
@@ -454,7 +456,7 @@ def detect_poses_tracked(
                     tracker.add_tracks(newcomers, ts, max_people=max_people)
             return tracker.current_poses()[:max_people], True
 
-        poses = detect_fn(np, model, frame, threshold=threshold, max_people=max_people, person_boxes=predicted, tighten_box=True, min_score=0.28)
+        poses = detect_fn(np, model, frame, threshold=threshold, max_people=max_people, person_boxes=predicted, tighten_box=True, min_score=0.28, **w_kw)
         if tracker.valid(poses, len(predicted)):
             if motion_boxes and len(poses) < max_people:
                 uncovered = uncovered_motion(motion_boxes, [item["box"] for item in poses])

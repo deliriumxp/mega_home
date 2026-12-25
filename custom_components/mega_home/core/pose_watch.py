@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -56,23 +57,29 @@ def _infer(
     mask: Any = None,
     min_size: float = 0.0,
     person_variant: str | None = None,
+    workers: int = 1,
 ) -> tuple[list[dict[str, Any]], float]:
     t0 = time.thread_time()
+    consume_cpu = getattr(pose, "consume_worker_cpu", None)
+    if consume_cpu is not None:
+        consume_cpu()
     model = pose.load(np, variant=variant, size=size)
+    w_kw = {"workers": workers} if workers > 1 else {}
     if tracker is not None:
         items, _ = pose.detect_poses_tracked(
             np, model, raw, tracker, threshold=threshold, max_people=max_people,
             person_boxes=person_boxes, person_variant=person_variant, motion_boxes=motion_boxes,
             stationary=stationary, keep_min_score=keep_min_score,
-            stationary_verify_every=stationary_verify_every, mask=mask, min_size=min_size,
+            stationary_verify_every=stationary_verify_every, mask=mask, min_size=min_size, **w_kw,
         )
     else:
         items = pose.detect_poses(
             np, model, raw, threshold=threshold, max_people=max_people,
             person_boxes=person_boxes, person_variant=person_variant, motion_boxes=motion_boxes,
-            mask=mask, min_size=min_size,
+            mask=mask, min_size=min_size, **w_kw,
         )
-    return items, time.thread_time() - t0
+    worker_spent = consume_cpu() if consume_cpu is not None else 0.0
+    return items, (time.thread_time() - t0) + worker_spent
 
 
 class PoseWatch:
@@ -128,6 +135,7 @@ class PoseWatch:
         self.task: asyncio.Task[None] | None = None
         self._wake_ev: asyncio.Event | None = None
         self._in_stationary_sleep = False
+        self._in_sleep = False
         self._live_until = 0.0
         self._bg_until = 0.0
         self._motion_at = -1e9
@@ -160,10 +168,10 @@ class PoseWatch:
             return
         self.task = asyncio.create_task(self._run())
 
-    def _signal_wake(self) -> None:
-        # Прерываем ожидание ТОЛЬКО в длинном стационарном сне, не ломая шаг `step_s` при движении и живом просмотре.
+    def _signal_wake(self, *, force: bool = False) -> None:
+        # `pulse()` прерывает только стационарный сон (не ломая `step_s`), а вход в живой просмотр будит любой сон сразу.
         ev = self._wake_ev
-        if ev is not None and self._in_stationary_sleep:
+        if ev is not None and (self._in_stationary_sleep or (force and self._in_sleep)):
             ev.set()
 
     def pulse(self, boxes: list[list[float]] | None = None, now_mono: float | None = None) -> None:
@@ -197,12 +205,14 @@ class PoseWatch:
     def watch(self, live_until: float, *, model: str | None = None) -> None:
         if not self.available:
             return
+        now_m = time.monotonic()
+        entering_live = now_m >= self._live_until
         if model in pose.VARIANTS and model != self._override_model:
             self._override_model = model
             self._tracker.reset()
         self._live_until = max(self._live_until, live_until)
         self._ensure_task()
-        self._signal_wake()
+        self._signal_wake(force=entering_live)
 
     def stop_watch(self) -> None:
         self._live_until = 0.0
@@ -389,6 +399,7 @@ class PoseWatch:
                         t0 = time.monotonic()
                         mboxes = self._recent_motion(t0)
                         variant = self.active_model()
+                        live_workers = 2 if (watching and (os.cpu_count() or 1) >= 4) else 1
                         infer_args: tuple[Any, ...] = (
                             np, raw, self.size, self.threshold, self.max_people,
                             None, variant, self._tracker, mboxes,
@@ -398,10 +409,12 @@ class PoseWatch:
                             or self.keep_min_score != _DEFAULT_KEEP_SCORE
                             or self.stationary_verify_every != _DEFAULT_STAT_VERIFY
                             or self.person_variant is not None
+                            or live_workers > 1
                         ):
                             infer_args = (
                                 *infer_args, stationary, self.keep_min_score,
                                 self.stationary_verify_every, self.mask, self.min_size, self.person_variant,
+                                *(() if live_workers <= 1 else (live_workers,)),
                             )
                         items, spent = await rec.env.run(_infer, *infer_args)
                         elapsed = time.monotonic() - t0
@@ -431,27 +444,27 @@ class PoseWatch:
                 woke_during_infer = self._motion_at > began or time.monotonic() < self._live_until
                 stat_sleep = stationary and bool(self._items) and not self.is_rising() and not woke_during_infer
                 base_step = self.stationary_step_s if stat_sleep else self.step_s
-                pause = max(base_step, elapsed * _MIN_PACE_MULT)
+                pause = base_step if watching else max(base_step, elapsed * _MIN_PACE_MULT)
                 left = self._deadline() - time.monotonic()
                 if left <= 0.0:
                     break
-                wait_s = min(max(0.05, pause - (time.monotonic() - began)), left)
-                if stat_sleep:
-                    self._wake_ev.clear()
-                    self._in_stationary_sleep = True
-                    try:
-                        await asyncio.wait_for(self._wake_ev.wait(), timeout=wait_s)
-                    except asyncio.TimeoutError:
-                        pass
-                    finally:
-                        self._in_stationary_sleep = False
-                else:
-                    await asyncio.sleep(wait_s)
+                wait_s = min(max(0.02 if watching else 0.05, pause - (time.monotonic() - began)), left)
+                self._wake_ev.clear()
+                self._in_sleep = True
+                self._in_stationary_sleep = stat_sleep
+                try:
+                    await asyncio.wait_for(self._wake_ev.wait(), timeout=wait_s)
+                except asyncio.TimeoutError:
+                    pass
+                finally:
+                    self._in_sleep = False
+                    self._in_stationary_sleep = False
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001
             LOGGER.warning("Камера %s: ошибка распознавания поз: %s", self.pipe.plan.id, err)
         finally:
+            self._in_sleep = False
             self._in_stationary_sleep = False
             self._wake_ev = None
             if self.task is asyncio.current_task():

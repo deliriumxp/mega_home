@@ -52,9 +52,9 @@ _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "recheck_s": ("recheckSec", 2.5, 0.2, 30.0, False),
     "max_hold_s": ("maxHoldSec", 120.0, 15.0, 600.0, False),
     "shot_width": ("shotWidth", 480, 160, 1280, True),
-    "max_yaw": ("maxYaw", 0.60, 0.2, 1.0, False),
-    "max_roll": ("maxRoll", 25.0, 5.0, 60.0, False),
-    "min_sharpness": ("minSharpness", 12.0, 0.0, 200.0, False),
+    "max_yaw": ("maxYaw", 1.15, 0.2, 2.0, False),
+    "max_roll": ("maxRoll", 35.0, 5.0, 60.0, False),
+    "min_sharpness": ("minSharpness", 3.0, 0.0, 200.0, False),
     "track_frames": ("trackFrames", 3, 1, 8, True),
 }
 # Параметры детекции и очереди лиц из конфига менеджера (единая таблица имён, умолчаний и границ).
@@ -512,7 +512,10 @@ def recognize_jpeg(
             _exclude(full_rgb, mask)
         aligned = align(np, full_rgb, pts)
         sharp = face_quality.sharpness(np, aligned)
-        if cfg.min_sharpness > 0.0 and sharp < cfg.min_sharpness:
+        # Растягивание среднего лица (32–60 px) в 112×112 занижает дисперсию Лапласиана примерно в (112/px)^2 раз.
+        scale_f = min(1.0, min(fw, fh) / 112.0)
+        eff_min_sharp = cfg.min_sharpness * max(scale_f * scale_f, 0.15)
+        if cfg.min_sharpness > 0.0 and sharp < eff_min_sharp:
             box_only.append(nbox)
             continue
 

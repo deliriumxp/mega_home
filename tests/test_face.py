@@ -803,3 +803,56 @@ def test_усреднение_векторов_по_треку_опознаёт_
     assert pipe.faces.names == {"p1": "Анна"}
     assert any(ev == "face" and d.get("face") == "start" and d.get("name") == "Анна" for ev, d in published)
     assert face_quality.pose_angles(None) == (0.0, 0.0)
+
+
+def test_умеренный_поворот_и_средний_размер_лица_не_отсекаются_на_вызывной_панели(monkeypatch: pytest.MonkeyPatch) -> None:
+    # На боковой панели домофона ракурс 3/4 (yaw ~ 0.85) и среднее лицо 44x52 (sharpness ~ 6) должны доходить до embed().
+    pts_34 = np.array([[100.0, 80.0], [140.0, 80.0], [137.0, 96.0], [108.0, 114.0], [132.0, 114.0]], dtype=np.float32)
+    monkeypatch.setattr(face, "load_graph", lambda _np, _p: {})
+    monkeypatch.setattr(face, "detect", lambda *_a, **_kw: [(0.88, (96.0, 66.0, 140.0, 118.0), pts_34)])
+    monkeypatch.setattr(face_quality, "sharpness", lambda *_a, **_kw: 6.0)
+    embedded: list[int] = []
+    monkeypatch.setattr(face, "embed", lambda _np, _rec, _al: embedded.append(1) or np.ones(8, dtype=np.float32) / np.sqrt(8.0))
+    res = face.recognize_jpeg(np, _sharp_jpeg(320, 240), (), tune=face.tune_of({"minFacePx": 32, "minSharpness": 12.0}))
+    assert len(embedded) == 1 and len(res["faces"]) == 1
+
+
+def test_face_watch_не_блокируется_на_медленном_hi_res_и_использует_sub() -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from mega_home.core import face_watch
+
+    async def run() -> None:
+        hi_calls = 0
+        sub_calls = 0
+
+        async def slow_hi_res() -> tuple[bytes, float]:
+            nonlocal hi_calls
+            hi_calls += 1
+            await asyncio.sleep(0.05)
+            return b"hi", 100.0 + hi_calls
+
+        def fast_latest() -> tuple[bytes, float]:
+            nonlocal sub_calls
+            sub_calls += 1
+            return b"sub", 200.0 + sub_calls
+
+        pipe = SimpleNamespace(
+            plan=SimpleNamespace(id="intercom", detect=SimpleNamespace(params={"face": {"hiRes": True}})),
+            rec=SimpleNamespace(),
+            hi_res_jpeg=slow_hi_res,
+            latest=fast_latest,
+        )
+        fw = face_watch.FaceWatch(pipe)  # type: ignore[arg-type]
+        fw._hi_res_slow = True  # noqa: SLF001
+        loop = asyncio.get_running_loop()
+        # Пока фоновый запрос hi_res идёт, сразу возвращается sub без ожидания.
+        s1 = await fw._next_shot(loop)  # noqa: SLF001
+        assert s1 is not None and s1[0] == b"sub"
+        await asyncio.sleep(0.08)
+        # Как только hi_res пришёл, следующий тик сразу забирает кадр высокого разрешения.
+        s2 = await fw._next_shot(loop)  # noqa: SLF001
+        assert s2 is not None and s2[0] == b"hi"
+        fw._cancel_hi_res()  # noqa: SLF001
+
+    asyncio.run(run())

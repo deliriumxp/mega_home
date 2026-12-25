@@ -47,6 +47,9 @@ class FaceWatch:
         self._vec_lists: dict[str, list[float]] = {}
         self.unknown: list[dict[str, Any]] = []
         self._vec_tracks: list[dict[str, Any]] = []
+        self._hi_res_task: asyncio.Task[None] | None = None
+        self._hi_res_ready: tuple[bytes, float] | None = None
+        self._hi_res_slow = False
 
     def _wake(self, now: float) -> None:
         if self.tune is None:
@@ -101,7 +104,46 @@ class FaceWatch:
             at_s,
         )
 
+    def _cancel_hi_res(self) -> None:
+        if self._hi_res_task is not None:
+            self._hi_res_task.cancel()
+            self._hi_res_task = None
+        self._hi_res_ready = None
+
+    async def _prefetch_hi_res(self) -> None:
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        try:
+            shot = await self.pipe.hi_res_jpeg()
+        except Exception:  # noqa: BLE001
+            return
+        finally:
+            if self._hi_res_task is asyncio.current_task():
+                self._hi_res_task = None
+        if loop.time() - t0 < 0.5:
+            self._hi_res_slow = False
+        if shot is not None:
+            self._hi_res_ready = shot
+
+    async def _next_shot(self, loop: asyncio.AbstractEventLoop) -> tuple[bytes, float] | None:
+        if not self.hi_res:
+            return self.pipe.latest()
+        if self._hi_res_ready is not None:
+            ready, self._hi_res_ready = self._hi_res_ready, None
+            return ready
+        local = self.pipe.latest()
+        if self._hi_res_slow and local is not None:
+            if self._hi_res_task is None:
+                self._hi_res_task = asyncio.create_task(self._prefetch_hi_res())
+            return local
+        t0 = loop.time()
+        shot = await self.pipe.hi_res_jpeg()
+        if loop.time() - t0 >= 0.7:
+            self._hi_res_slow = True
+        return shot
+
     def close(self) -> None:
+        self._cancel_hi_res()
         if self.task is not None:
             self.task.cancel()
             self.task = None
@@ -173,8 +215,8 @@ class FaceWatch:
                 # После затухания движения без найденных лиц не прогоняем YuNet по неподвижному пустому кадру.
                 if not watching and not had_face and not self.names and checked_after_motion and began > self._motion_at + tune.step_s:
                     break
-                # Сетевой запрос к go2rtc — вне семафора CPU, чтобы холодный поток одной камеры не блокировал остальные.
-                shot = await self.pipe.hi_res_jpeg() if self.hi_res else self.pipe.latest()
+                # На камерах с длинным GOP (1,5–2 с на ключевой кадр) не блокируем цикл — между кадрами main проверяем sub.
+                shot = await self._next_shot(loop)
                 if shot and shot[1] != last_stamp and time.time() - shot[1] < max(tune.tail_s, 5.0):
                     raw, last_stamp = shot
                     async with rec.face_sem:
@@ -211,6 +253,7 @@ class FaceWatch:
         except Exception as err:  # noqa: BLE001
             LOGGER.warning("Камера %s: ошибка распознавания лиц: %s", self.pipe.plan.id, err)
         finally:
+            self._cancel_hi_res()
             if self.task is asyncio.current_task():
                 self.task = None
                 self.close()
@@ -276,9 +319,11 @@ class FaceWatch:
                     if avg_match is not None and (match is None or avg_match["score"] >= float(match["score"])):
                         match = avg_match
                         item["match"] = avg_match
+                        item["vector"] = [round(float(v), 4) for v in vec]
+                    elif match is None:
+                        item["vector"] = [round(float(v), 4) for v in vec]
                     if avg_sim > float(item.get("bestScore") or 0.0):
                         item["bestScore"] = round(avg_sim, 3)
-                    item["vector"] = [round(float(v), 4) for v in vec]
 
             def same(other: Any) -> bool:
                 return len(other) == len(vec) and float(np.dot(other, vec)) >= tune.same_score

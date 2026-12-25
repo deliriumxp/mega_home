@@ -19,7 +19,7 @@ _ARCH_FILES = {
     "x86_64": ("x86_64", "_megann_x86_64.so"), "amd64": ("x86_64", "_megann_x86_64.so"),
     "aarch64": ("aarch64", "_megann_aarch64.so"), "arm64": ("aarch64", "_megann_aarch64.so"),
 }
-_MAX_POOLED_ARENAS, _MAX_POOLED_FLOATS = 2, 2_621_440
+_MAX_POOLED_ARENAS, _MAX_POOLED_FLOATS = 4, 2_621_440
 _SGEMM_SYMS = (("scipy_cblas_sgemm64_", 2), ("cblas_sgemm64_", 2), ("scipy_cblas_sgemm32_", 1), ("scipy_cblas_sgemm", 1), ("cblas_sgemm", 1))
 _vp, _i32, _i64, _f32 = ctypes.c_void_p, ctypes.c_int32, ctypes.c_int64, ctypes.c_float
 _pi32, _pi64 = ctypes.POINTER(_i32), ctypes.POINTER(_i64)

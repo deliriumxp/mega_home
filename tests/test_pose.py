@@ -1051,3 +1051,57 @@ def test_pose_watch_majority3_гасит_выброс_и_выбирает_aspect
         assert emitted == [("pose_standing", {"pose_standing": "start", "score": 0.9})]
 
     asyncio.run(run())
+
+
+def test_параллельный_расчёт_поз_по_людям_совпадает_с_последовательным() -> None:
+    model = pose.load(np, variant="fast")
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    frame[40:200, 30:110] = (140, 120, 100)
+    frame[50:210, 170:260] = (110, 150, 130)
+    boxes = [[0.08, 0.15, 0.28, 0.70], [0.52, 0.18, 0.30, 0.72]]
+    ser = pose.detect_poses(np, model, frame, person_boxes=boxes, workers=1)
+    par = pose.detect_poses(np, model, frame, person_boxes=boxes, workers=2)
+    assert par == ser
+    assert pose.consume_worker_cpu() >= 0.0
+
+
+def test_watch_будит_pose_watch_из_обычного_сна_без_ожидания(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        calls: list[float] = []
+        raw = np.zeros((120, 160, 3), dtype=np.uint8)
+
+        class _Env:
+            async def run(self, fn: Any, *args: Any) -> Any:
+                return fn(*args)
+
+        def fake_infer(*_a: Any, **_kw: Any) -> tuple[list[dict[str, Any]], float]:
+            calls.append(time.monotonic())
+            return [], 0.01
+
+        monkeypatch.setattr(pose_watch, "_infer", fake_infer)
+        stamp = 0.0
+
+        def next_frame() -> tuple[Any, float, float]:
+            nonlocal stamp
+            stamp += 1.0
+            return raw, time.time() + stamp * 0.001, time.monotonic()
+
+        pipe = SimpleNamespace(
+            rec=SimpleNamespace(env=_Env(), face_sem=asyncio.Semaphore(1), pose_sem=asyncio.Semaphore(1), live_pose_sem=asyncio.Semaphore(1)),
+            plan=SimpleNamespace(id="cam-wake", detect=SimpleNamespace(params={"pose": {"enabled": True, "stepSec": 3.0}})),
+            fresh_frame=next_frame,
+            note_live_change=lambda: None,
+            note_pose_analytics=lambda *_a: None,
+            emit=lambda *_a: None,
+        )
+        pw = pose_watch.PoseWatch(pipe)  # type: ignore[arg-type]
+        pw.pulse()
+        await asyncio.sleep(0.08)
+        assert len(calls) == 1
+        t_watch = time.monotonic()
+        pw.watch(t_watch + 0.5)
+        await asyncio.sleep(0.15)
+        assert len(calls) >= 2 and (calls[1] - t_watch) < 0.25
+        pw.close()
+
+    asyncio.run(run())
