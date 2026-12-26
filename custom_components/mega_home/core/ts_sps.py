@@ -35,6 +35,7 @@ class TsTrack:
     def __init__(self) -> None:
         self.pid: int | None = None
         self.cc = 0
+        self.first_pts: float | None = None
         self.last_pts: float | None = None
 
     def scan(self, block: bytes) -> None:
@@ -53,21 +54,30 @@ class TsTrack:
             if self.pid is None:
                 return
         pid_hi, pid_lo = self.pid >> 8, self.pid & 0xFF
+        if self.first_pts is None:
+            for at in range(0, whole, PACKET):
+                if (pts := _pkt_pts(block, at, pid_hi, pid_lo)) is not None:
+                    self.first_pts = pts
+                    break
         need_cc = True
         for at in range(whole - PACKET, -1, -PACKET):
-            if block[at] != SYNC or block[at + 2] != pid_lo or (block[at + 1] & 0x1F) != pid_hi:
-                continue
-            control = (block[at + 3] >> 4) & 0x3
-            if not control & 0x1:
+            if block[at] != SYNC or block[at + 2] != pid_lo or (block[at + 1] & 0x1F) != pid_hi or not (block[at + 3] & 0x10):
                 continue
             if need_cc:
-                self.cc = block[at + 3] & 0x0F
-                need_cc = False
-            if block[at + 1] & 0x40:
-                pes = _pes_at(block, at, control)
-                if pes is not None and block[pes + 7] & 0x80 and pes + 14 <= at + PACKET:
-                    self.last_pts = _pts(block[pes + 9 : pes + 14]) / PTS_HZ
-                    return
+                self.cc, need_cc = block[at + 3] & 0x0F, False
+            if (pts := _pkt_pts(block, at, pid_hi, pid_lo)) is not None:
+                self.last_pts = pts
+                return
+
+
+def _pkt_pts(block: bytes, at: int, pid_hi: int, pid_lo: int) -> float | None:
+    if block[at] != SYNC or block[at + 2] != pid_lo or (block[at + 1] & 0x1F) != pid_hi or not (block[at + 1] & 0x40):
+        return None
+    control = (block[at + 3] >> 4) & 0x3
+    if not (control & 0x1):
+        return None
+    pes = _pes_at(block, at, control)
+    return _pts(block[pes + 9 : pes + 14]) / PTS_HZ if (pes is not None and block[pes + 7] & 0x80 and pes + 14 <= at + PACKET) else None
 
 
 def _pes_at(block: bytes, at: int, control: int) -> int | None:

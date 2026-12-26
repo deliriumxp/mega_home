@@ -179,6 +179,9 @@ class PlaybackSession:
     run: list[tuple[float, float]] = field(default_factory=list)
     inpoint: float = 0.0
     first_byte_at: float | None = None
+    gen_base_pts: float | None = None
+    gen_last_pts: float | None = None
+    gen_prev_pts: float | None = None
     paused: bool = False
     proc: Any = None
     gen: int = 0
@@ -357,8 +360,18 @@ class PlaybackSessions:
         return f"http://127.0.0.1:{self.port()}/sessions/{session.id}.ts"
 
     def _played(self, session: PlaybackSession) -> float:
-        """Сколько секунд списка отыграно: `-re` отдаёт его в реальном времени."""
+        """Сколько секунд списка отдано: по точному PTS видеопотока, иначе по монотонным часам."""
+        if session.gen_base_pts is not None and session.gen_last_pts is not None and session.gen_last_pts >= session.gen_base_pts:
+            return session.gen_last_pts - session.gen_base_pts
         return max(clock() - session.gen_started, 0.0)
+
+    def current_pos(self, sid: str) -> tuple[float | None, bool]:
+        """Точная позиция (UTC секунды) последнего отданного в go2rtc кадра и признак мс-точности куска."""
+        session = self._get(sid)
+        exact = bool(session.run and abs(session.run[0][0] - round(session.run[0][0])) > 1e-4)
+        if session.paused or session.reader is None or session.gen_started <= 0.0 or (session.gen_base_pts is None and session.first_byte_at is None):
+            return None, exact
+        return self._position(session), exact
 
     def _position(self, session: PlaybackSession) -> float:
         """Где картинка сейчас — во времени ЗАПИСИ: пустоты ffconcat склеивает встык, поэтому обход кусков."""
@@ -463,6 +476,9 @@ class PlaybackSessions:
                 stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
             session.proc, session.gen_started = proc, clock()
+            session.gen_base_pts = session.gen_last_pts = None
+            session.gen_prev_pts = session.track.last_pts
+            session.track.first_pts = None
             host_load.track(f"play:{session.camera}:{session.id}", getattr(proc, "pid", None))
             errors: list[str] = []
             drain = asyncio.ensure_future(_drain(proc, errors))
@@ -545,6 +561,10 @@ class PlaybackSessions:
             data = fix.feed(chunk)
             if not data:
                 continue
+            if (pts := session.track.last_pts) is not None and (session.gen_base_pts is not None or pts != session.gen_prev_pts):
+                if session.gen_base_pts is None:
+                    session.gen_base_pts = session.track.first_pts if session.track.first_pts is not None else pts
+                session.gen_last_pts = pts
             if session.first_byte_at is None:
                 session.first_byte_at = clock()
             try:
