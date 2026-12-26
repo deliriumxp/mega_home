@@ -28,7 +28,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from urllib.parse import quote
@@ -39,9 +38,37 @@ from aiohttp import web
 from . import host_load
 from .const import LOGGER
 from .go2rtc_embed import API_PORT
+from .mkv_probe import (
+    has_audio,
+    has_audio_from_probe,
+    keyframe_before,
+    keyframe_from_probe,
+    probe_segment,
+    video_start,
+    video_start_from_probe,
+)
 from .recorder_index import PLAY_DIR, Segment, SegmentIndex
+from .recorder_session_plan import (  # noqa: F401 — реэкспорт для существующих вызовов и тестов
+    AUDIO,
+    BACK_S,
+    ERROR_HEAD,
+    FORWARD_S,
+    FRAME_S,
+    OFFSET_PIECES,
+    OFFSET_S,
+    PLAYLIST_S,
+    AudioProbe,
+    Keyframe,
+    PlaybackSession,
+    Spawn,
+    VideoStart,
+    _Planned,
+    _drain,
+    playlist_from,
+    session_command,
+)
 from .recorder_spec import cached_which
-from .ts_sps import SpsFix, TsTrack, closing_packet
+from .ts_sps import SpsFix, closing_packet
 
 if TYPE_CHECKING:
     from .recorder import Recorder
@@ -58,73 +85,16 @@ class SessionsBusy(Exception):
 # Сессия, к которой зритель так и не пришёл (переговоры не начались), и сессия, чей зритель ушёл.
 IDLE_S = 30.0
 GRACE_S = 10.0
-# Сколько записи вперёд кладётся в один список; доиграли — следующий с конца прежнего.
-PLAYLIST_S = 3 * 3600
-# Насколько вперёд от метки в пустоте искать запись — сутки, как у прежнего списка (`recorder_api.FORWARD_S`).
-FORWARD_S = 24 * 3600
-# Насколько НАЗАД от метки годится последний кусок: у живого края идущий кусок ещё не в индексе. Дальше — записи нет.
-BACK_S = 600.0
 # Новых кусков у живого края нет (или ffmpeg падает без единого байта) — ждать столько до новой попытки.
 RETRY_S = 10.0
 # Ответ на перемотку ждёт первых байтов нового места не дольше этого.
 FIRST_BYTES_S = 2.0
-AUDIO = ["-c:a", "libopus", "-b:a", "24k", "-ac", "1"]
 CHUNK = 64 * 1024
+
 
 def clock() -> float:
     """Часы сроков сессий; шов спек — подменять `time.monotonic` нельзя: им живёт цикл событий."""
     return time.monotonic()
-
-
-Spawn = Callable[..., Awaitable[Any]]
-Keyframe = Callable[[Any, Path, float], Awaitable[float]]
-AudioProbe = Callable[[Any, Path], Awaitable[bool]]
-VideoStart = Callable[[Any, Path], Awaitable[float]]
-# Видео куска начинается дальше этого от начала файла — список с началом видео у каждого куска (`_plan`).
-OFFSET_S = 1.0
-# Кусков в таком списке: проба начала видео — ~60 мс на кусок (замер .90.250), и перемотка ждёт их все.
-OFFSET_PIECES = 8
-# Сколько строк ошибок ffmpeg сессии попадает в журнал, когда он не отдал ни байта. ⚠ ПЕРВЫХ: причина —
-# первая строка («Impossible to open '<кусок>'»), дальше её следствия; хвост терял её (объект 2026-10-27).
-ERROR_HEAD = 3
-
-
-def playlist_from(index: SegmentIndex, at_s: float, started: bool = False) -> tuple[list[Segment], float] | None:
-    """Куски с метки ЧЕРЕЗ пустоты (до `PLAYLIST_S` записи) и `inpoint` в первом; нет записи — None.
-
-    Метка в пустоте — ближайшая запись: вперёд в пределах суток, иначе последний кусок до неё с его
-    начала, если он кончился не раньше `BACK_S` до метки. `started` — продолжение: первый кусок, НАЧАВШИЙСЯ после метки, и с его начала.
-    """
-    first = index.first_after(at_s, at_s + FORWARD_S, started) or (None if started else index.last_before(at_s))
-    # ⚠ Назад — только у самой метки (живой край: идущий кусок ещё не в индексе). Без предела камера, переставшая
-    # писать, отдавала на событие 28.10 8:40 запись 27.10 7:39 (объект .90.250), и жилец смотрел вчерашнее под
-    # шапкой события. Дальше — честное «записи у этого момента нет».
-    if first is not None and first[0] + first[1] < at_s - BACK_S:
-        return None
-    if first is None:
-        return None
-    start = at_s if not started and first[0] + first[1] > at_s else first[0]
-    run = [first]
-    for piece in index.between(first[0] + first[1], start + PLAYLIST_S):
-        if piece[0] > run[-1][0]:
-            run.append(piece)
-    return run, max(start - first[0], 0.0)
-
-
-def session_command(binary: str, playlist: Path, offset_s: float, audio: bool = True) -> list[str]:
-    sound = ["-map", "0:a:0?", *AUDIO] if audio else ["-an"]
-    return [
-        binary, "-hide_banner", "-loglevel", "error", "-nostdin",
-        "-probesize", "1000000", "-analyzeduration", "1000000",
-        "-re", "-f", "concat", "-safe", "0", "-i", str(playlist),
-        "-map", "0:v:0", "-c:v", "copy", *sound,
-        "-f", "mpegts", "-output_ts_offset", f"{offset_s:.3f}", "-muxdelay", "0", "-muxpreload", "0",
-        "-flush_packets", "1", "pipe:1",
-    ]
-
-
-# Шаг кадра для продолжения времени: метка нового места — не раньше последней отданной плюс кадр (25 к/с).
-FRAME_S = 0.04
 
 
 def next_offset(session: PlaybackSession) -> float:
@@ -141,78 +111,15 @@ def next_offset(session: PlaybackSession) -> float:
 
 
 async def _default_keyframe(recorder: Any, path: Path, offset: float) -> float:
-    from .recorder_api import keyframe_before  # noqa: PLC0415 — служба импортирует запись, не наоборот
     return await keyframe_before(recorder, path, offset)
 
 
 async def _default_start(recorder: Any, path: Path) -> float:
-    from .recorder_api import video_start  # noqa: PLC0415 — служба импортирует запись, не наоборот
     return await video_start(recorder, path)
 
 
-async def _drain(proc: Any, errors: list[str]) -> None:
-    """Первые ошибки ffmpeg сессии — для журнала; канал читается до конца, иначе ffmpeg встал бы на записи в него."""
-    stream = getattr(proc, "stderr", None)
-    if stream is None:
-        return
-    while line := await stream.readline():
-        if len(errors) < ERROR_HEAD and (text := line.decode(errors="replace").strip()):
-            errors.append(text)
-
-
 async def _default_audio(recorder: Any, path: Path) -> bool:
-    from .recorder_api import has_audio  # noqa: PLC0415 — служба импортирует запись, не наоборот
     return await has_audio(recorder, path)
-
-
-@dataclass
-class PlaybackSession:
-    id: str
-    camera: str
-    stream: str
-    playlist: Path
-    touched: float
-    at_s: float = 0.0
-    gen_started: float = 0.0
-    last_begin: float = 0.0
-    # Куски идущего списка (начало, длина) и `inpoint` первого — по ним время игры переводится во время записи.
-    run: list[tuple[float, float]] = field(default_factory=list)
-    inpoint: float = 0.0
-    first_byte_at: float | None = None
-    gen_base_pts: float | None = None
-    gen_last_pts: float | None = None
-    gen_prev_pts: float | None = None
-    paused: bool = False
-    proc: Any = None
-    gen: int = 0
-    reader: web.StreamResponse | None = None
-    reader_gone_at: float | None = None
-    fresh: asyncio.Event = field(default_factory=asyncio.Event)
-    pump: asyncio.Future[None] | None = None
-    closed: bool = False
-    # Сколько списков собрано: у каждого свой файл (`_plan`).
-    lists: int = 0
-    # Есть ли в записи камеры звук — проверяется на текущем первом куске (`audio_path`); None — ещё не смотрели.
-    audio: bool | None = None
-    audio_path: Path | None = None
-    # Первый кусок идущего списка: пропал с диска — его надо забыть (`_forget_gone`).
-    head: Path | None = None
-    # Видео-PID, счётчик и последняя метка потока зрителю — через все ffmpeg сессии (`ts_sps.TsTrack`).
-    track: TsTrack = field(default_factory=TsTrack)
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    seek_seq: int = 0
-    done: asyncio.Event = field(default_factory=asyncio.Event)
-
-
-@dataclass(frozen=True)
-class _Planned:
-    playlist: Path
-    at_s: float
-    last_begin: float
-    run: list[tuple[float, float]]
-    inpoint: float
-    head: Path
-    audio: bool = True
 
 
 class PlaybackSessions:
@@ -402,7 +309,6 @@ class PlaybackSessions:
             starts = [await self.start(self.rec, head_path)]
         else:
             # Одна проба куска вместо трёх отдельных stat()+probe_segment на каждую перемотку (особенно критично для NAS).
-            from .recorder_api import has_audio_from_probe, keyframe_from_probe, probe_segment, video_start_from_probe  # noqa: PLC0415
             try:
                 head_probe = await probe_segment(self.rec, head_path)
                 audio_on = session.audio if session.audio is not None and head_path == session.audio_path else has_audio_from_probe(head_probe)

@@ -10,17 +10,18 @@ import asyncio
 import time
 from typing import TYPE_CHECKING, Any
 
-from . import custom_obj, host_load, inference_pool, nn
+from . import custom_obj, inference_pool, nn
+from .analytics_watch import AnalyticsWatch
 from .const import LOGGER
 
 if TYPE_CHECKING:
     from .video_pipeline import CameraPipeline
 
 
-class CustomObjWatch:
+class CustomObjWatch(AnalyticsWatch):
     def __init__(self, pipe: CameraPipeline) -> None:
-        self.pipe = pipe
-        self.task: asyncio.Task[None] | None = None
+        params = pipe.plan.detect.params if pipe.plan.detect else {}
+        self._init_watch(pipe, auto_rate=bool(params.get("auto")))
         self._motion_until = 0.0
         self._active: dict[str, str] = {}
         self._hits: dict[str, int] = {}
@@ -80,9 +81,7 @@ class CustomObjWatch:
             self.task = None
 
     def close(self) -> None:
-        if self.task is not None:
-            self.task.cancel()
-            self.task = None
+        self._cancel_task()
         had = bool(self._active)
         for oid in list(self._active):
             self._emit_stop(oid)
@@ -97,11 +96,6 @@ class CustomObjWatch:
             {"id": oid, "name": name, "score": self._scores.get(oid, 0.0)}
             for oid, name in self._active.items()
         ]
-
-    def _notify_live(self) -> None:
-        notify = getattr(self.pipe, "note_live_change", None)
-        if notify is not None:
-            notify()
 
     def _emit_start(self, oid: str, name: str, score: float) -> None:
         self._active[oid] = name
@@ -148,19 +142,9 @@ class CustomObjWatch:
         if changed:
             self._notify_live()
 
-    def _local_frame(self) -> tuple[Any, float] | None:
-        fresh_fn = getattr(self.pipe, "fresh_frame", None)
-        if fresh_fn is not None:
-            got = fresh_fn()
-            if got is not None:
-                return got[0], got[1]
-        return self.pipe.latest()
-
     async def _run(self) -> None:
         loop = asyncio.get_running_loop()
         rec = self.pipe.rec
-        params = self.pipe.plan.detect.params if self.pipe.plan.detect else {}
-        auto_rate = bool(params.get("auto"))
         try:
             np = await rec.env.run(nn.import_numpy)
             last_stamp = 0.0
@@ -177,13 +161,10 @@ class CustomObjWatch:
                         res = await inference_pool.run_nn(
                             rec, custom_obj.evaluate_jpeg, np, raw, objects, tune.threshold, tune.margin,
                         )
-                    host_load.spent(f"custom_obj:{self.pipe.plan.id}", float(res.get("spent") or 0.0))
+                    self._spent("custom_obj", res.get("spent"))
                     self._observe(res.get("results") or [], loop.time(), tune)
                 in_motion = loop.time() < self._motion_until
-                step = tune.step_s if in_motion else tune.idle_step_s
-                scale_fn = getattr(rec, "rate_scale", None)
-                if scale_fn is not None:
-                    step *= float(scale_fn("bg", auto=auto_rate))
+                step = (tune.step_s if in_motion else tune.idle_step_s) * self._rate_scale("bg")
                 await asyncio.sleep(max(0.2, step - (loop.time() - began)))
         except asyncio.CancelledError:
             raise

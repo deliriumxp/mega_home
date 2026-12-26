@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from . import nn, person, pose_tracker
+from .geom_util import point_in_poly as _point_in_poly
 from .pose_tracker import (
     PoseBoxTracker,
     PoseTrack,
@@ -177,17 +178,26 @@ def _run_simcc(np: Any, sc: dict[str, Any], feat: Any) -> tuple[Any, Any]:
     """Голова GAU + SimCC (`(17, 8, 6)` → логиты X `(17, 384)` и Y `(17, 512)`)."""
     x = feat.reshape(17, -1)
     inv_sqrt_d = np.float32(1.0 / math.sqrt(float(x.shape[1])))
-    x = x / np.maximum(np.sqrt((x * x).sum(axis=-1, keepdims=True)) * inv_sqrt_d, np.float32(1e-5)) * sc["g0"]
+    denom0 = np.maximum(np.sqrt(np.einsum("ij,ij->i", x, x)) * inv_sqrt_d, np.float32(1e-5))
+    x = x * ((np.float32(1.0) / denom0)[:, None] * sc["g0"])
     x = x @ sc["w_mlp"]
     inv_sqrt_h = np.float32(1.0 / math.sqrt(float(x.shape[1])))
-    xn = x / np.maximum(np.sqrt((x * x).sum(axis=-1, keepdims=True)) * inv_sqrt_h, np.float32(1e-5)) * sc["g1"]
+    denom1 = np.maximum(np.sqrt(np.einsum("ij,ij->i", x, x)) * inv_sqrt_h, np.float32(1e-5))
+    xn = x * ((np.float32(1.0) / denom1)[:, None] * sc["g1"])
     uv = xn @ sc["w_uv"]
-    uv = uv / (np.float32(1.0) + np.exp(-np.clip(uv, -30.0, 30.0)))
+    sig = np.clip(uv, np.float32(-30.0), np.float32(30.0))
+    np.negative(sig, out=sig)
+    np.exp(sig, out=sig)
+    sig += np.float32(1.0)
+    uv /= sig
     u, v, z = uv[:, :512], uv[:, 512:1024], uv[:, 1024:]
     q = z * sc["gamma"][0] + sc["beta"][0]
     k = z * sc["gamma"][1] + sc["beta"][1]
-    attn = np.maximum((q @ k.T) * np.float32(1.0 / math.sqrt(float(q.shape[1]))), np.float32(0.0))
-    out = x * sc["res"] + (u * ((attn * attn) @ v)) @ sc["w_out"]
+    attn = (q @ k.T) * np.float32(1.0 / math.sqrt(float(q.shape[1])))
+    np.maximum(attn, np.float32(0.0), out=attn)
+    np.multiply(attn, attn, out=attn)
+    out = (u * (attn @ v)) @ sc["w_out"]
+    out += x * sc["res"]
     return out @ sc["w_x"], out @ sc["w_y"]
 
 
@@ -259,24 +269,6 @@ def _angle_deg(a: tuple[float, float], b: tuple[float, float], c: tuple[float, f
     return math.degrees(math.acos(cos_v))
 
 
-def _point_in_poly(x: float, y: float, poly: list[Any]) -> bool:
-    inside = False
-    n = len(poly)
-    if n < 3:
-        return False
-    j = n - 1
-    for i in range(n):
-        try:
-            xi, yi = float(poly[i][0]), float(poly[i][1])
-            xj, yj = float(poly[j][0]), float(poly[j][1])
-        except (TypeError, ValueError, IndexError):
-            return False
-        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-9) + xi):
-            inside = not inside
-        j = i
-    return inside
-
-
 def _foot_masked(box: list[float], mask: Any) -> bool:
     """Проверить, лежит ли точка опоры (низ центра рамки) внутри одной из исключённых зон."""
     if not mask or not isinstance(mask, list):
@@ -343,6 +335,20 @@ def classify_pose(kpts: Any, box: Any, *, aspect: float = _ASPECT) -> str | None
     return None
 
 
+def _open_pose_crop_src(frame: Any, boxes_px: list[tuple[float, float, float, float]], w_px: int, h_px: int, mw: int, mh: int) -> tuple[Any, bool]:
+    # Если все люди крупные, уменьшаем `AVFrame` сразу в `libswscale` без потери пикселей кропа.
+    need_scale = max(
+        max(mw / max((b[2] - b[0]) * _PAD_SCALE, 4.0), mh / max((b[3] - b[1]) * _PAD_SCALE, 4.0))
+        for b in boxes_px
+    )
+    if need_scale < 0.85:
+        cw = max(mw, int(round(w_px * need_scale)))
+        ch = max(mh, int(round(h_px * need_scale)))
+        return frame.reformat_rgb(cw, ch), False
+    src, _, _, is_pil = person.open_frame(frame)
+    return src, is_pil
+
+
 def detect_poses(
     np: Any,
     model: dict[str, Any],
@@ -361,11 +367,28 @@ def detect_poses(
     workers: int = 1,
 ) -> list[dict[str, Any]]:
     """Найти людей и 17 ключевых точек COCO → `[{box: [x,y,w,h], score, kpts: [[x,y,c], ...]}]`."""
-    src, w_px, h_px, is_pil = person.open_frame(frame)
-    if w_px <= 0 or h_px <= 0:
-        return []
+    mw, mh = int(model["width"]), int(model["height"])
+    is_ref = hasattr(frame, "reformat_rgb")
     if person_boxes is not None:
-        boxes_px = _normalize_person_boxes(person_boxes, w_px, h_px)
+        if is_ref:
+            w_px, h_px = int(frame.width), int(frame.height)
+            if w_px <= 0 or h_px <= 0:
+                return []
+            boxes_px = _normalize_person_boxes(person_boxes, w_px, h_px)
+            if not boxes_px:
+                return []
+            boxes_px.sort(key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
+            boxes_px = boxes_px[: max(1, int(max_people))]
+            src, is_pil = _open_pose_crop_src(frame, boxes_px, w_px, h_px, mw, mh)
+        else:
+            src, w_px, h_px, is_pil = person.open_frame(frame)
+            if w_px <= 0 or h_px <= 0:
+                return []
+            boxes_px = _normalize_person_boxes(person_boxes, w_px, h_px)
+            if not boxes_px:
+                return []
+            boxes_px.sort(key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
+            boxes_px = boxes_px[: max(1, int(max_people))]
     else:
         if not nn.resolve_model(person.MODEL, "object_model.npz").is_file():
             return []
@@ -373,31 +396,45 @@ def detect_poses(
         pmodel = person_model or person.load(np, variant=p_var)
         if pmodel is None:
             return []
+        if is_ref:
+            w_px, h_px = int(frame.width), int(frame.height)
+            if w_px <= 0 or h_px <= 0:
+                return []
+            det_input: Any = frame
+        else:
+            src, w_px, h_px, is_pil = person.open_frame(frame)
+            if w_px <= 0 or h_px <= 0:
+                return []
+            det_input = src
         found: list[tuple[float, float, float, float]] = []
         roi = person.motion_roi(motion_boxes) if motion_boxes else None
         person.detect_objects(
-            np, pmodel, src, person.DEFAULT_CLASSES,
+            np, pmodel, det_input, person.DEFAULT_CLASSES,
             threshold=min(max(float(threshold), 0.15), 0.50),
             min_size=min_size,
             people=found, people_all=True, scale_from=(w_px, h_px), roi=roi, mask=mask,
         )
         boxes_px = _normalize_person_boxes(found, w_px, h_px)
-    if not boxes_px:
-        return []
+        if not boxes_px:
+            return []
+        boxes_px.sort(key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
+        boxes_px = boxes_px[: max(1, int(max_people))]
+        if is_ref:
+            src, is_pil = _open_pose_crop_src(frame, boxes_px, w_px, h_px, mw, mh)
 
-    boxes_px.sort(key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
-    boxes_px = boxes_px[: max(1, int(max_people))]
     img_rgb = _to_pil(src, is_pil)
+    crop_w, crop_h = img_rgb.size
+    csx, csy = float(crop_w) / max(float(w_px), 1.0), float(crop_h) / max(float(h_px), 1.0)
     graph, head = model["graph"], model.get("head", "simcc")
-    mw, mh = int(model["width"]), int(model["height"])
     stride = float(model.get("stride") or 4.0)
     inv_w, inv_h = 1.0 / max(float(w_px), 1.0), 1.0 / max(float(h_px), 1.0)
     prepared: list[tuple[list[float], Any, float, float, float, float]] = []
     for box_px in boxes_px:
         x0, y0, x1, y1 = box_px
         raw_box = [round(x0 * inv_w, 4), round(y0 * inv_h, 4), round((x1 - x0) * inv_w, 4), round((y1 - y0) * inv_h, 4)]
-        arr, sx, sy, tx, ty = _crop_input(np, img_rgb, box_px, mw, mh, model["mean"], model["std"])
-        prepared.append((raw_box, arr, sx, sy, tx, ty))
+        cbox = (x0 * csx, y0 * csy, x1 * csx, y1 * csy) if (crop_w != w_px or crop_h != h_px) else box_px
+        arr, sx, sy, tx, ty = _crop_input(np, img_rgb, cbox, mw, mh, model["mean"], model["std"])
+        prepared.append((raw_box, arr, sx / csx, sy / csy, tx / csx, ty / csy))
 
     if workers > 1 and len(prepared) > 1:
         # Независимые графы по людям: 1 барьер на весь кадр (без многопоточного OpenBLAS), 1,66× быстрее на 4 людях.

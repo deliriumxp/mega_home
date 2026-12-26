@@ -15,12 +15,13 @@ from __future__ import annotations
 import io
 import math
 import time
-from dataclasses import make_dataclass
 from pathlib import Path
 from typing import Any
 
 from . import native_nn, nn, plate_ocr
+from .geom_util import point_in_poly as _point_in_poly
 from .nn import load_graph, run_graph
+from .tune_util import TuneSpec, bound as _bound, make_tune_type, parse_tune
 
 DET_MODEL = nn.model_path("plate_det.npz")
 OCR_MODEL = nn.model_path("plate_ocr.npz")
@@ -32,7 +33,7 @@ _DET_WIDTH = 640
 _DET_HEIGHT = 384
 _DFL_BINS = 16
 
-_TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
+_TUNE_SPEC: TuneSpec = {
     "threshold": ("threshold", 0.40, 0.15, 0.95, False),
     "ocr_threshold": ("ocrThreshold", 0.55, 0.2, 0.98, False),
     "min_char_score": ("minCharScore", 0.35, 0.1, 0.95, False),
@@ -65,20 +66,11 @@ _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "max_hold_s": ("maxHoldSec", 180.0, 15.0, 600.0, False),
     "shot_width": ("shotWidth", 480, 160, 1280, True),
 }
-PlateTune: Any = make_dataclass("PlateTune", [(a, int if s[4] else float, s[1]) for a, s in _TUNE_SPEC.items()], frozen=True)
-
-
-def _bound(raw: Any, default: float, lo: float, hi: float, as_int: bool = False) -> Any:
-    try:
-        val = float(raw)
-    except (TypeError, ValueError):
-        val = default
-    clamped = min(max(val, lo), hi) if math.isfinite(val) else default
-    return int(round(clamped)) if as_int else clamped
+PlateTune: Any = make_tune_type("PlateTune", _TUNE_SPEC)
 
 
 def tune_of(cfg: Any) -> Any:
-    return PlateTune(**{a: _bound(cfg.get(k), d, lo, hi, i) for a, (k, d, lo, hi, i) in _TUNE_SPEC.items()}) if isinstance(cfg, dict) else PlateTune()
+    return parse_tune(PlateTune, _TUNE_SPEC, cfg)
 
 
 def normalize_plate(raw: str) -> str:
@@ -106,21 +98,6 @@ def _iou(a: tuple[float, float, float, float], b: tuple[float, float, float, flo
     inter = max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
     union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
     return inter / max(union, 1.0)
-
-
-def _point_in_poly(x: float, y: float, poly: list[Any]) -> bool:
-    inside = False
-    n = len(poly)
-    if n < 3:
-        return False
-    j = n - 1
-    for i in range(n):
-        xi, yi = float(poly[i][0]), float(poly[i][1])
-        xj, yj = float(poly[j][0]), float(poly[j][1])
-        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-9) + xi):
-            inside = not inside
-        j = i
-    return inside
 
 
 def _masked(box: tuple[float, float, float, float], w: int, h: int, mask: Any) -> bool:

@@ -10,7 +10,8 @@ import asyncio
 import time
 from typing import TYPE_CHECKING, Any
 
-from . import host_load, inference_pool, nn, plate, plate_ocr
+from . import inference_pool, nn, plate, plate_ocr
+from .analytics_watch import AnalyticsWatch
 from .const import LOGGER
 from .live_boxes import BoxTracker, box_iou
 
@@ -23,21 +24,15 @@ def _plate_cfg(params: dict[str, Any]) -> dict[str, Any] | None:
     return cfg if isinstance(cfg, dict) else None
 
 
-class PlateWatch:
+class PlateWatch(AnalyticsWatch):
     def __init__(self, pipe: CameraPipeline) -> None:
-        self.pipe = pipe
         params = pipe.plan.detect.params if pipe.plan.detect else {}
         cfg = _plate_cfg(params)
+        self._init_watch(pipe, auto_rate=bool((cfg.get("auto") if isinstance(cfg, dict) and "auto" in cfg else params.get("auto"))))
         self.tune = plate.tune_of(cfg) if cfg is not None else None
-        self.auto_rate = bool((cfg.get("auto") if isinstance(cfg, dict) and "auto" in cfg else params.get("auto")))
         self.hi_res = bool(cfg.get("hiRes")) if cfg is not None else False
         self.mask = cfg.get("mask") if (cfg is not None and "mask" in cfg) else params.get("mask")
-        self.task: asyncio.Task[None] | None = None
-        self.until = 0.0
-        self._live_until = 0.0
-        self._motion_at = -1e9
         self._motion_started = -1e9
-        self._motion_boxes: list[tuple[float, list[list[float]]]] = []
         self._tracker = BoxTracker()
         # Кандидаты на подтверждение: треки с посимвольным голосованием между кадрами.
         self._pending: list[dict[str, Any]] = []
@@ -54,7 +49,7 @@ class PlateWatch:
     def _wake(self, now: float) -> None:
         if self.tune is None:
             return
-        self.until = max(self.until, now + self.tune.tail_s)
+        self._extend_until(now, self.tune.tail_s)
         if self.task is None:
             self.task = asyncio.create_task(self._run(now, self.tune))
 
@@ -64,27 +59,15 @@ class PlateWatch:
         now = asyncio.get_running_loop().time()
         if now - self._motion_at >= self.tune.tail_s:
             self._motion_started = now
-        self._motion_at = now
-        if boxes:
-            cutoff = now - self.tune.motion_win_s
-            self._motion_boxes = [(t, bs) for t, bs in self._motion_boxes if t >= cutoff]
-            self._motion_boxes.append((now, boxes))
+        self._record_motion_boxes(now, boxes, self.tune.motion_win_s)
         self._wake(now)
 
     def watch(self, live_until: float) -> None:
         if self.tune is None:
             return
-        self._live_until = max(self._live_until, live_until)
-        try:
-            now = asyncio.get_running_loop().time()
-        except RuntimeError:
-            return
-        self._wake(now)
-
-    def _notify_live(self) -> None:
-        notify = getattr(self.pipe, "note_live_change", None)
-        if notify is not None:
-            notify()
+        now = self._touch_live(live_until)
+        if now is not None:
+            self._wake(now)
 
     def _active_text(self) -> str:
         return ", ".join(self.active.keys())
@@ -113,9 +96,7 @@ class PlateWatch:
         fn(boxes, items, at_s)
 
     def close(self) -> None:
-        if self.task is not None:
-            self.task.cancel()
-            self.task = None
+        self._cancel_task()
         had = bool(self.active)
         for num in list(self.active):
             self._leave(num)
@@ -142,14 +123,7 @@ class PlateWatch:
         ]
 
     def _recent_motion(self, now: float, tune: plate.PlateTune) -> list[list[float]] | None:
-        if not self._motion_boxes:
-            return None
-        cutoff = now - tune.motion_win_s
-        self._motion_boxes = [(t, bs) for t, bs in self._motion_boxes if t >= cutoff]
-        out: list[list[float]] = []
-        for _, bs in self._motion_boxes:
-            out.extend(bs)
-        return out or None
+        return self._recent_motion_boxes(now, tune.motion_win_s)
 
     def _has_external_motion(self, mboxes: list[list[float]] | None, tune: plate.PlateTune) -> bool:
         if not mboxes:
@@ -167,14 +141,6 @@ class PlateWatch:
         if not self.active or self._pending:
             return False
         return all(now - float(item.get("moved_at") or 0.0) >= tune.burst_s for item in self.active.values())
-
-    def _local_frame(self) -> tuple[Any, float] | None:
-        fresh_fn = getattr(self.pipe, "fresh_frame", None)
-        if fresh_fn is not None:
-            got = fresh_fn()
-            if got is not None:
-                return got[0], got[1]
-        return self.pipe.latest()
 
     async def _run(self, start: float, tune: plate.PlateTune) -> None:
         loop = asyncio.get_running_loop()
@@ -220,7 +186,7 @@ class PlateWatch:
                             result = await inference_pool.run_nn(rec, plate.recognize_jpeg, np, raw, rec.plates, self.mask, tune, prev_plates)
                     if float(result.get("detMs") or 0.0) > 0.0:
                         last_full_scan = began
-                    host_load.spent(f"plate:{self.pipe.plan.id}", float(result.get("spent") or 0.0))
+                    self._spent("plate", result.get("spent"))
                     had_moving = self._observe(result, last_stamp, began, watching=watching)
                     checked_after_motion = began >= self._motion_at
                     if had_moving or self.active:
@@ -245,9 +211,7 @@ class PlateWatch:
                     step = tune.burst_step_s
                 else:
                     step = tune.step_s
-                scale_fn = getattr(rec, "rate_scale", None)
-                rate_mult = float(scale_fn("live" if watching else "priority", auto=self.auto_rate)) if scale_fn is not None else 1.0
-                step *= rate_mult
+                step *= self._rate_scale("live" if watching else "priority")
                 deadline = began + step if watching else min(self.until, began + step)
                 await asyncio.sleep(max(0.0, deadline - loop.time()))
         except Exception as err:  # noqa: BLE001

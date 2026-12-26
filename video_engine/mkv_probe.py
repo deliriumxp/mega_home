@@ -6,13 +6,29 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import struct
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Iterator
+from typing import Any, BinaryIO, Iterator
+
+from .recorder_spec import cached_which
 
 _SEGMENT_IDS = {0x1F43B675, 0x1C53BB6B, 0x1254C367, 0x1654AE6B, 0x1549A966, 0x114D9B74, 0x1941A469, 0x1043A770, 0x1A45DFA3, 0x18538067}
+KEYFRAME_LOOKBACK_S = 12.0
+KEYFRAME_TIMEOUT_S = 5
+# Насколько первый звук куска может разойтись с первым кадром видео: дальше — часы звука сломаны (`has_audio`).
+AV_SKEW_S = 5.0
+PROBE_CACHE_MAX = 512
+
+_PROBES = asyncio.Semaphore(2)
+_WRITE_PROBES = asyncio.Semaphore(1)
+_PROBE_CACHE: OrderedDict[tuple[str, int, int], SegmentProbe] = OrderedDict()
+_PROBE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -191,3 +207,158 @@ def parse_mkv(path: Path, av_skew_s: float = 5.0) -> SegmentProbe | None:
             return SegmentProbe(True, v_min, has_a, tuple(sorted(keyframes)), True)
     except (OSError, _BadMkv):
         return None
+
+
+def _parse_probe(answer: dict[str, Any]) -> SegmentProbe:
+    packets = answer.get("packets", [])
+    if not isinstance(packets, list):
+        packets = []
+    has_codec = any(isinstance(p, dict) and "codec_type" in p for p in packets)
+    v_pts: list[float] = []
+    a_pts: list[float] = []
+    keyframes: list[float] = []
+    for packet in packets:
+        if not isinstance(packet, dict) or "pts_time" not in packet:
+            continue
+        try:
+            pts = float(packet["pts_time"])
+        except (TypeError, ValueError):
+            continue
+        codec = str(packet.get("codec_type") or "video")
+        if codec == "video":
+            v_pts.append(pts)
+            if "K" in str(packet.get("flags", "")):
+                keyframes.append(pts)
+        elif codec == "audio":
+            a_pts.append(pts)
+    if has_codec:
+        v_start = min(v_pts) if v_pts else None
+        has_v = bool(v_pts)
+    else:
+        fmt = answer.get("format")
+        v_start = float(fmt["start_time"]) if isinstance(fmt, dict) and "start_time" in fmt else 0.0
+        has_v = bool(v_pts)
+    has_a = False
+    if a_pts and not (len(a_pts) > 1 and max(a_pts) <= min(a_pts)):
+        has_a = v_start is None or abs(a_pts[0] - v_start) <= AV_SKEW_S
+    return SegmentProbe(
+        has_video=has_v,
+        video_start=v_start,
+        has_audio=has_a,
+        keyframes=tuple(sorted(keyframes)),
+        codec_known=has_codec,
+    )
+
+
+def _stat_key(path: Any) -> tuple[str, int, int] | None:
+    try:
+        st = path.stat()
+    except (OSError, AttributeError):
+        return None
+    return (str(path), st.st_mtime_ns, st.st_size)
+
+
+def cache_probe(path: Any, probe: SegmentProbe) -> None:
+    """Положить результат пробы куска в LRU-кэш под конечным путём после переноса."""
+    key = _stat_key(path)
+    if key is None:
+        return
+    with _PROBE_LOCK:
+        _PROBE_CACHE[key] = probe
+        _PROBE_CACHE.move_to_end(key)
+        if len(_PROBE_CACHE) > PROBE_CACHE_MAX:
+            _PROBE_CACHE.popitem(last=False)
+
+
+async def probe_segment(
+    recorder: Any, path: Any, *, write: bool = False, cache: bool = True,
+) -> SegmentProbe:
+    """Разбор пакетов куска: быстрый MKV по заголовкам, при отказе — ffprobe; LRU-кэш по `(путь, mtime_ns, size)`."""
+    key = await recorder.env.run(_stat_key, path)
+    if cache and key is not None:
+        with _PROBE_LOCK:
+            cached = _PROBE_CACHE.get(key)
+            if cached is not None:
+                _PROBE_CACHE.move_to_end(key)
+                return cached
+    probe = await recorder.env.run(parse_mkv, path, AV_SKEW_S)
+    if probe is None:
+        binary = await cached_which(recorder.env, "ffprobe")
+        if not binary:
+            raise OSError("нет ffprobe")
+        async with (_WRITE_PROBES if write else _PROBES):
+            proc = await asyncio.create_subprocess_exec(
+                binary, "-v", "error", "-show_entries", "packet=codec_type,pts_time,flags", "-of", "json", str(path),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), KEYFRAME_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                raise OSError("ffprobe не ответил") from None
+        if proc.returncode != 0:
+            raise OSError("ffprobe не прочитал кусок")
+        try:
+            answer = json.loads(out.decode() or "{}")
+        except ValueError as err:
+            raise OSError("ffprobe не прочитал кусок") from err
+        probe = _parse_probe(answer)
+    if cache and key is not None:
+        with _PROBE_LOCK:
+            _PROBE_CACHE[key] = probe
+            _PROBE_CACHE.move_to_end(key)
+            if len(_PROBE_CACHE) > PROBE_CACHE_MAX:
+                _PROBE_CACHE.popitem(last=False)
+    return probe
+
+
+async def has_video(recorder: Any, path: Any) -> bool:
+    """Есть ли в куске хоть один пакет видео (`OSError('нет ffprobe')`, если ffprobe не найден)."""
+    return (await probe_segment(recorder, path)).has_video
+
+
+def keyframe_from_probe(probe: SegmentProbe, offset: float) -> float:
+    base = probe.video_start if probe.video_start is not None else 0.0
+    keys = [k - base for k in probe.keyframes]
+    low = max(offset - KEYFRAME_LOOKBACK_S, 0.0)
+    before = [k for k in keys if low <= k <= offset + 0.05]
+    return max(max(before), 0.0) if before else offset
+
+
+def video_start_from_probe(probe: SegmentProbe) -> float:
+    return probe.video_start if probe.video_start is not None else 0.0
+
+
+def has_audio_from_probe(probe: SegmentProbe) -> bool:
+    return True if probe.has_audio is None else probe.has_audio
+
+
+async def keyframe_before(recorder: Any, path: Any, offset: float) -> float:
+    """Время (секунды от начала видео куска) ближайшего ключевого кадра не позже `offset`."""
+    try:
+        probe = await probe_segment(recorder, path)
+    except OSError:
+        return offset
+    return keyframe_from_probe(probe, offset)
+
+
+# Сохранено для прямого импорта в существующих тестах и сессиях.
+_keyframe_before = keyframe_before
+
+
+async def video_start(recorder: Any, path: Any) -> float:
+    """Метка первого кадра видео в куске (секунды файла); не узнали — 0, начало файла."""
+    try:
+        return video_start_from_probe(await probe_segment(recorder, path))
+    except OSError:
+        return 0.0
+
+
+async def has_audio(recorder: Any, path: Any) -> bool:
+    """Годится ли звук куска для просмотра. Не узнали — годится: так играли и раньше."""
+    try:
+        return has_audio_from_probe(await probe_segment(recorder, path))
+    except OSError:
+        return True

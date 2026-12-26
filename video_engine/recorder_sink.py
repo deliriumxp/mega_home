@@ -17,9 +17,9 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from . import activity, event_words
+from . import activity, event_words, recorder_damage, recorder_events
 from .const import LOGGER
-from . import recorder_damage, recorder_events
+from .mkv_probe import cache_probe, probe_segment
 from .recorder_cache import cap_bytes, memory_available, shed
 from .recorder_events import EventMarks
 from .recorder_index import MAX_SEGMENT_S, SegmentIndex, atomic_move, day_of, epoch_of, length_ms, segment_name
@@ -258,9 +258,7 @@ class RecordSink:
                 await self.rec.env.run(self._flush_batch, to_unlink, to_damage)
 
     async def _readable(self, path: Path) -> Any:
-        """В куске есть хоть один пакет видео (`recorder_api.probe_segment`). Нет ffprobe — читается: так было."""
-        from .recorder_api import probe_segment  # noqa: PLC0415 — служба импортирует запись, не наоборот
-
+        """В куске есть хоть один пакет видео (`mkv_probe.probe_segment`). Нет ffprobe — читается: так было."""
         try:
             probe = await probe_segment(self.rec, path, write=True, cache=False)
         except OSError as err:
@@ -328,8 +326,6 @@ class RecordSink:
             self._last_day_dir = target.parent
             atomic_move(path, target)
         if probe is not None:
-            from .recorder_api import cache_probe  # noqa: PLC0415 — служба импортирует запись, не наоборот
-
             cache_probe(target, probe)
         # В индекс — после переноса: сорвавшийся перенос не оставляет в нём куска, которого нет.
         self.index.add(start, length, size)

@@ -9,38 +9,27 @@
 
 from __future__ import annotations
 
-import math
 import time
-from dataclasses import make_dataclass
 from typing import Any, Callable
 
 from . import host_load
+from .tune_util import TuneSpec, make_tune_type, parse_tune
 
-_TUNE_SPEC: dict[str, tuple[str, float, float, float]] = {
-    "target_cpu": ("targetCpu", 70.0, 30.0, 95.0),
-    "high_cpu": ("highCpu", 82.0, 40.0, 99.0),
-    "deadband": ("deadband", 8.0, 2.0, 25.0),
-    "min_scale": ("minScale", 1.0, 0.5, 2.0),
-    "max_scale": ("maxScale", 4.0, 1.0, 10.0),
-    "priority_max_scale": ("priorityMaxScale", 2.0, 1.0, 6.0),
-    "live_max_scale": ("liveMaxScale", 1.8, 1.0, 5.0),
-    "sample_s": ("sampleSec", 2.5, 0.5, 15.0),
+_TUNE_SPEC: TuneSpec = {
+    "target_cpu": ("targetCpu", 70.0, 30.0, 95.0, False),
+    "high_cpu": ("highCpu", 82.0, 40.0, 99.0, False),
+    "deadband": ("deadband", 8.0, 2.0, 25.0, False),
+    "min_scale": ("minScale", 1.0, 0.5, 2.0, False),
+    "max_scale": ("maxScale", 4.0, 1.0, 10.0, False),
+    "priority_max_scale": ("priorityMaxScale", 2.0, 1.0, 6.0, False),
+    "live_max_scale": ("liveMaxScale", 1.8, 1.0, 5.0, False),
+    "sample_s": ("sampleSec", 2.5, 0.5, 15.0, False),
 }
-GovernorTune: Any = make_dataclass("GovernorTune", [(a, float, s[1]) for a, s in _TUNE_SPEC.items()], frozen=True)
-
-
-def _bound(raw: Any, default: float, lo: float, hi: float) -> float:
-    try:
-        val = float(raw)
-    except (TypeError, ValueError):
-        return default
-    return min(max(val, lo), hi) if math.isfinite(val) else default
+GovernorTune: Any = make_tune_type("GovernorTune", _TUNE_SPEC)
 
 
 def tune_of(raw: Any) -> Any:
-    if not isinstance(raw, dict):
-        return GovernorTune()
-    return GovernorTune(**{a: _bound(raw.get(k), d, lo, hi) for a, (k, d, lo, hi) in _TUNE_SPEC.items()})
+    return parse_tune(GovernorTune, _TUNE_SPEC, raw)
 
 
 class CpuGovernor:

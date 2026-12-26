@@ -178,7 +178,8 @@ def test_face_plate_custom_obj_принимают_av_frame_ref_без_image_open
     res = custom_obj.evaluate_jpeg(
         np, ref, [{"id": "o1", "name": "box", "box": (0.0, 0.0, 1.0, 1.0), "pos": np.ones((1, 4), dtype=np.float32), "neg": None, "threshold": 0.5, "margin": 0.0}], 0.5, 0.0,
     )
-    assert res["results"][0]["present"] is True and calls >= 5
+    # С кэшированием RGB на AvFrameRef 5 обращений к двум размерам (160×90 и 320×180) дают ровно 2 конвертации.
+    assert res["results"][0]["present"] is True and calls == 2
     monkeypatch.setattr(Image, "open", real_open)
 
 

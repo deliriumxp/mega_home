@@ -8,7 +8,8 @@ import os
 import time
 from typing import TYPE_CHECKING, Any
 
-from . import host_load, inference_pool, nn, person, pose
+from . import inference_pool, nn, person, pose
+from .analytics_watch import AnalyticsWatch
 from .const import LOGGER
 from .pose_smooth import PoseVoteWindow
 
@@ -82,17 +83,16 @@ def _infer(
     return items, (time.thread_time() - t0) + worker_spent
 
 
-class PoseWatch:
+class PoseWatch(AnalyticsWatch):
     """Цикл оценки поз только пока открыта живая камера с включённым слоем «Позы»."""
 
     def __init__(self, pipe: CameraPipeline) -> None:
-        self.pipe = pipe
         self.available = pose.available()
         params = pipe.plan.detect.params if pipe.plan.detect else {}
         cfg = params.get("pose") if isinstance(params.get("pose"), dict) else {}
+        self._init_watch(pipe, auto_rate=bool(cfg.get("auto") if "auto" in cfg else params.get("auto")))
         self.threshold = _num(cfg, "threshold", _DEFAULT_THR, 0.1, 0.9)
         self.step_s = _num(cfg, "stepSec", _DEFAULT_STEP_S, 0.15, 5.0)
-        self.auto_rate = bool(cfg.get("auto") if "auto" in cfg else params.get("auto"))
         self.ttl_s = _num(cfg, "ttlSec", _DEFAULT_TTL_S, 1.0, 15.0)
         self.max_people = int(_num(cfg, "maxPeople", float(pose.DEFAULT_MAX_PEOPLE), 1, 12))
         raw_model = cfg.get("model")
@@ -133,17 +133,13 @@ class PoseWatch:
         w = int(_num(cfg, "width", 0, 0, 640))
         h = int(_num(cfg, "height", 0, 0, 480))
         self.size = (w, h) if (w >= 128 and h >= 96 and w % 32 == 0 and h % 32 == 0) else None
-        self.task: asyncio.Task[None] | None = None
         self._wake_ev: asyncio.Event | None = None
         self._in_stationary_sleep = False
         self._in_sleep = False
-        self._live_until = 0.0
         self._bg_until = 0.0
-        self._motion_at = -1e9
         self._items: list[dict[str, Any]] = []
         self._updated_at = 0.0
         self._captured_at = 0.0
-        self._motion_boxes: list[tuple[float, list[list[float]]]] = []
 
     def _effective_ttl(self) -> float:
         return max(self.ttl_s, self.stationary_step_s * 2.5, 6.0) if self.bg_enabled else self.ttl_s
@@ -181,11 +177,7 @@ class PoseWatch:
     def pulse(self, boxes: list[list[float]] | None = None, now_mono: float | None = None) -> None:
         """Разбудить фоновую детекцию поз напрямую от движения (без ожидания события «Человек»)."""
         now = time.monotonic() if now_mono is None else now_mono
-        self._motion_at = now
-        if boxes:
-            cutoff = now - _MOTION_WIN_S
-            self._motion_boxes = [(t, bs) for t, bs in self._motion_boxes if t >= cutoff]
-            self._motion_boxes.append((now, boxes))
+        self._record_motion_boxes(now, boxes, _MOTION_WIN_S)
         if not self.bg_enabled:
             return
         self._bg_until = max(self._bg_until, now + self.tail_s)
@@ -197,14 +189,7 @@ class PoseWatch:
         self.pulse(None, now_mono)
 
     def _recent_motion(self, now_mono: float) -> list[list[float]] | None:
-        if not self._motion_boxes:
-            return None
-        cutoff = now_mono - _MOTION_WIN_S
-        self._motion_boxes = [(t, bs) for t, bs in self._motion_boxes if t >= cutoff]
-        out: list[list[float]] = []
-        for _, bs in self._motion_boxes:
-            out.extend(bs)
-        return out or None
+        return self._recent_motion_boxes(now_mono, _MOTION_WIN_S)
 
     def watch(self, live_until: float, *, model: str | None = None) -> None:
         if not self.available:
@@ -235,11 +220,6 @@ class PoseWatch:
             self._captured_at = 0.0
             return []
         return list(self._items)
-
-    def _notify_live(self) -> None:
-        notify = getattr(self.pipe, "note_live_change", None)
-        if notify is not None:
-            notify()
 
     def _note_analytics(self, items: list[dict[str, Any]], captured_at: float) -> None:
         if not self.bg_enabled:
@@ -324,9 +304,7 @@ class PoseWatch:
         self._bg_until = 0.0
         self._captured_at = 0.0
         self._motion_boxes.clear()
-        if self.task is not None:
-            self.task.cancel()
-            self.task = None
+        self._cancel_task()
         self._clear_postures(time.monotonic())
         if self._items:
             self._items = []
@@ -359,18 +337,6 @@ class PoseWatch:
         if self._motion_at > -1e8:
             bg_deadline = min(bg_deadline, self._motion_at + max(self.tail_s * 3.0, self.max_hold_s))
         return max(self._live_until, bg_deadline)
-
-    def _pick_local_frame(self) -> tuple[Any, float, float] | None:
-        fresh_fn = getattr(self.pipe, "fresh_frame", None)
-        if fresh_fn is not None:
-            got = fresh_fn()
-            if got is not None:
-                return got
-        latest_raw = getattr(self.pipe, "latest_raw", None)
-        shot = latest_raw() if latest_raw is not None else self.pipe.latest()
-        if shot is None:
-            return None
-        return shot[0], shot[1], time.monotonic() - max(0.0, time.time() - shot[1])
 
     async def _run(self) -> None:
         rec = self.pipe.rec
@@ -436,7 +402,7 @@ class PoseWatch:
                             )
                         items, spent = await inference_pool.run_nn(rec, _infer, *infer_args)
                         elapsed = time.monotonic() - t0
-                        host_load.spent(f"pose:{self.pipe.plan.id}", spent)
+                        self._spent("pose", spent)
                 if items is not None:
                     now_m = time.monotonic()
                     if self.bg_enabled and items:
@@ -461,8 +427,7 @@ class PoseWatch:
                 # При подтверждении новой позы (`is_rising`) не замедляемся до `stationary_step_s`, чтобы поза успела подтвердиться.
                 woke_during_infer = self._motion_at > began or time.monotonic() < self._live_until
                 stat_sleep = stationary and bool(self._items) and not self.is_rising() and not woke_during_infer
-                scale_fn = getattr(rec, "rate_scale", None)
-                rate_mult = float(scale_fn("live" if watching else "bg", auto=self.auto_rate)) if scale_fn is not None else 1.0
+                rate_mult = self._rate_scale("live" if watching else "bg")
                 if live_elsewhere:
                     rate_mult = max(rate_mult, 2.0)
                 base_step = self.stationary_step_s if stat_sleep else (self.step_s * rate_mult)

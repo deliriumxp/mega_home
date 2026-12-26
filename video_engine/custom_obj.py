@@ -11,18 +11,18 @@ import io
 import math
 import threading
 import time
-from dataclasses import make_dataclass
 from pathlib import Path
 from typing import Any
 
 from . import nn
 from .nn import load_graph, run_graph
+from .tune_util import TuneSpec, bound as _bound, make_tune_type, parse_tune
 
 MODEL = nn.model_path("custom_obj_model.npz")
 _DEFAULT_MEAN = (123.675, 116.28, 103.53)
 _DEFAULT_STD = (58.395, 57.12, 57.375)
 
-_TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
+_TUNE_SPEC: TuneSpec = {
     "threshold": ("threshold", 0.62, 0.2, 0.95, False),
     "margin": ("margin", 0.03, 0.0, 0.3, False),
     "step_s": ("stepSec", 1.5, 0.3, 30.0, False),
@@ -32,9 +32,7 @@ _TUNE_SPEC: dict[str, tuple[str, float, float, float, bool]] = {
     "hold_s": ("holdSec", 8.0, 1.0, 120.0, False),
     "crop_size": ("cropSize", 160, 64, 320, True),
 }
-CustomObjTune: Any = make_dataclass(
-    "CustomObjTune", [(a, int if s[4] else float, s[1]) for a, s in _TUNE_SPEC.items()], frozen=True,
-)
+CustomObjTune: Any = make_tune_type("CustomObjTune", _TUNE_SPEC)
 
 _LOCK = threading.Lock()
 _CACHED: dict[str, Any] | None = None
@@ -44,19 +42,8 @@ def available() -> bool:
     return nn.resolve_model(MODEL, "custom_obj_model.npz").is_file()
 
 
-def _bound(raw: Any, default: float, lo: float, hi: float, as_int: bool = False) -> Any:
-    try:
-        val = float(raw)
-    except (TypeError, ValueError):
-        val = default
-    clamped = min(max(val, lo), hi) if math.isfinite(val) else default
-    return int(round(clamped)) if as_int else clamped
-
-
 def tune_of(cfg: Any) -> Any:
-    if not isinstance(cfg, dict):
-        return CustomObjTune()
-    return CustomObjTune(**{a: _bound(cfg.get(k), d, lo, hi, i) for a, (k, d, lo, hi, i) in _TUNE_SPEC.items()})
+    return parse_tune(CustomObjTune, _TUNE_SPEC, cfg)
 
 
 def load(np: Any) -> dict[str, Any]:
