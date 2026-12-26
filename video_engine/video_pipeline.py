@@ -156,14 +156,25 @@ class CameraPipeline:
         if cached is not None and now_mono - cached[2] < 0.3:
             return cached[0], cached[1]
         url = f"http://127.0.0.1:{API_PORT}/api/frame.jpeg?src={quote(main.name, safe='')}"
+        hi_sem = getattr(self.rec, "hi_res_sem", None)
         try:
-            async with self.rec.env.session().get(url, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
-                if resp.status < 300:
-                    raw = await resp.read()
-                    if raw:
-                        now_wall = time.time()
-                        self._hi_res_cache = (raw, now_wall, time.monotonic())
-                        return raw, now_wall
+            async def _fetch() -> tuple[bytes, float] | None:
+                async with self.rec.env.session().get(url, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
+                    if resp.status < 300:
+                        raw = await resp.read()
+                        if raw:
+                            now_wall = time.time()
+                            self._hi_res_cache = (raw, now_wall, time.monotonic())
+                            return raw, now_wall
+                return None
+
+            if hi_sem is not None:
+                async with hi_sem:
+                    got = await _fetch()
+            else:
+                got = await _fetch()
+            if got is not None:
+                return got
         except (aiohttp.ClientError, asyncio.TimeoutError):
             pass
         return self.latest()
@@ -323,6 +334,17 @@ class CameraPipeline:
             self.analytics.note_person(self._wall_from_mono(self._person_captured_at if norm else 0.0), norm)
         if changed:
             self.note_live_change()
+
+    def signal_summary(self) -> dict[str, Any] | None:
+        """Лёгкая сводка активных сигналов для `ops.states` без сборки рамок и скелетов."""
+        names = [str(n) for n in self.faces.names.values() if n]
+        objects = sorted(self._active_objects)
+        if not self._person_active and not names and not objects:
+            return None
+        entry: dict[str, Any] = {"person": bool(self._person_active), "faces": names}
+        if objects:
+            entry["objects"] = objects
+        return entry
 
     def live_detect(self, *, watch: bool = False, pose: bool = False, pose_model: str | None = None) -> dict[str, Any]:
         if watch:
@@ -520,6 +542,8 @@ class CameraPipeline:
             on_object_best=self.object_best, live_watch=lambda: time.monotonic() < self._live_until,
             detect_sem=getattr(self.rec, "detect_sem", None),
             live_detect_sem=getattr(self.rec, "live_detect_sem", None),
+            inference_budget=getattr(self.rec, "inference_budget", None),
+            io_run=getattr(getattr(self.rec, "env", None), "run", None),
             fresh_frame=lambda: (got[0] if (got := self.fresh_frame()) is not None else None),
             rate_scale=(lambda tier: self.rec.rate_scale(tier, auto=True)) if (params.get("auto") and hasattr(self.rec, "rate_scale")) else None,
             load_key=f"cam:{self.plan.id}:{spec.key}",
@@ -541,8 +565,24 @@ class CameraPipeline:
         queue: asyncio.Queue[tuple[float | None, list[Any], Any | None]] | None = None
         if spec.detect_fps is not None:
             run, _watch = await self._build_motion_loop(spec, loop, np)
-            queue = asyncio.Queue()
+            queue = asyncio.Queue(maxsize=video_av._MAX_QUEUE)
             self._consumers[spec.key] = [asyncio.ensure_future(self._av_frames(queue, run, spec.key))]
+
+        def _put_drop_old(item: tuple[float | None, list[Any], Any | None], q: Any = queue, r: Any = run) -> None:
+            if q is None:
+                return
+            if q.full():
+                try:
+                    dropped = q.get_nowait()
+                    if r is not None:
+                        r.note_motion(dropped[0], dropped[1])
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+
         self._progress[spec.key] = time.monotonic()
         params = self.plan.detect.params if self.plan.detect else None
         adaptive = video_av.tune_of(params)
@@ -550,9 +590,10 @@ class CameraPipeline:
             spec, self.rec.preview, adaptive, load_key=load_key, loop=loop, np=np,
             on_motion_frame=None,
             detector=run.detector if run is not None else None,
-            on_motion_result=(lambda s, bx, b, q=queue: q.put_nowait((s, bx, b))) if queue is not None else None,
+            on_motion_result=(lambda s, bx, b: _put_drop_old((s, bx, b))) if queue is not None else None,
             on_latest=self.frame.put_lazy if spec.latest else None,
             on_raw=self.frame.put_raw if spec.latest else None,
+            on_clear_lazy=self.frame.clear_lazy if spec.latest else None,
             on_progress=lambda: self._mark(spec.key),
             can_enqueue=(
                 lambda q=queue: q.qsize() < (video_av._MAX_LIVE_QUEUE if time.monotonic() < self._live_until else video_av._MAX_QUEUE)
@@ -657,6 +698,8 @@ class CameraPipeline:
 
     def _retire(self, key: str) -> None:
         self._av_readers.pop(key, None)
+        if not self._av_readers:
+            self.frame.clear_lazy()
         run = self._loops.pop(key, None)
         if run is not None:
             self.faces.close()

@@ -327,13 +327,14 @@ class AvReader:
         detector: Any = None,
         on_motion_result: Callable[[float | None, list[Any], Any | None], None] | None = None,
         has_active_state: Callable[[], bool] | None = None,
+        on_clear_lazy: Callable[[], None] | None = None,
     ) -> None:
         self.spec, self.tune, self.adaptive = spec, tune, adaptive
         self.load_key, self._loop, self._np = load_key, loop, np
         self._on_motion, self._on_latest, self._on_raw, self._on_progress, self._can_enqueue = on_motion_frame, on_latest, on_raw, on_progress, can_enqueue
         self._is_motion_active, self._is_watching, self._is_present = is_motion_active, is_watching, is_present
         self._is_motion_probe, self._is_rising = is_motion_probe, is_rising
-        self._detector, self._on_motion_result = detector, on_motion_result
+        self._detector, self._on_motion_result, self._on_clear_lazy = detector, on_motion_result, on_clear_lazy
         self._has_active_state = has_active_state or (lambda: is_motion_active() or is_motion_probe() or is_present() or is_watching())
         self.stop_ev, self.done, self.error = threading.Event(), asyncio.Event(), ""
         self._thread: threading.Thread | None = None
@@ -407,38 +408,57 @@ class AvReader:
             big_w = self.spec.person_width or self.spec.latest_width
             big_h, lf_h = _height_16x9(big_w), _height_16x9(self.spec.latest_width)
 
-            def note_progress(now_m: float) -> None:
+            def deliver(
+                prog: bool,
+                lazy_fn: Callable[[], bytes] | None,
+                raw_fn: Callable[[], Any] | None,
+                motion_res: tuple[float | None, list[Any], Any | None] | None,
+                motion_raw: tuple[bytes, Any | None] | None,
+            ) -> None:
+                if prog:
+                    self._on_progress()
+                if lazy_fn is not None and self._on_latest is not None:
+                    self._on_latest(lazy_fn)
+                if raw_fn is not None and self._on_raw is not None:
+                    self._on_raw(raw_fn)
+                if motion_res is not None and self._on_motion_result is not None:
+                    self._on_motion_result(*motion_res)
+                elif motion_raw is not None and self._on_motion is not None:
+                    self._on_motion(*motion_raw)
+
+            def note_progress(now_m: float) -> bool:
                 nonlocal last_prog_at
                 if now_m - last_prog_at >= 1.0:
                     last_prog_at = now_m
-                    self._loop.call_soon_threadsafe(self._on_progress)
+                    return True
+                return False
 
             def handle_frame(fr: Any, now_m: float, *, force_det: bool, idle_key: bool = False) -> None:
                 nonlocal last_det_at, last_latest_at, det_count, prev_had_motion, prev_idle_gray, aspect_from_frame
                 if not aspect_from_frame:
                     self.display_aspect, aspect_from_frame = (_stream_display_aspect(fr, cc, st) or self.display_aspect), True
-                note_progress(now_m)
+                prog = note_progress(now_m)
                 now_wall = time.time()
                 self._latest_ref = (AvFrameRef(fr, big_w, big_h, now_m, self.display_aspect), now_wall)
                 if muxer is not None:
                     muxer.push(fr, now_wall)
                 watching = self._is_watching()
-                # При живом просмотре поднимаем частоту кадров детекции до ≥ 8 Гц, чтобы средний шаг 0,5 с не сползал к 0,6 с.
                 eff_step = min(det_step, 0.125) if (watching and det_step > 0.0) else det_step
                 has_motion_cb = self._on_motion_result is not None or self._on_motion is not None
                 need_det = has_motion_cb and (force_det or (now_m - last_det_at >= eff_step * 0.85)) and self._can_enqueue()
-                # `AvFrameRef` ничего не стоит до реального запуска сети — передаём с каждым кадром, убирая расхождение шагов.
                 need_big = need_det and self.spec.person_width is not None
-                # При живом просмотре обновляем ленивый кадр с частотой декодера (0% CPU вхолостую), чтобы позы не ждали 2 с.
                 lf_fps = max(self.spec.latest_fps, self.spec.detect_fps or 4.0) if watching else self.spec.latest_fps
                 need_lf = self._on_latest is not None and (now_m - last_latest_at >= 0.95 / lf_fps)
+                lazy_fn: Callable[[], bytes] | None = None
+                raw_fn: Callable[[], Any] | None = None
                 if need_lf and self._on_latest is not None:
                     last_latest_at = now_m
                     lw, lh = self.spec.latest_width, lf_h
-                    # Держим лёгкую ссылку на `AVFrame`: в покое 0% затрат на YUV→RGB и JPEG.
-                    self._loop.call_soon_threadsafe(self._on_latest, lambda s=fr, w=lw, h=lh: _encode_jpeg(s, w, h))
+                    lazy_fn = lambda s=fr, w=lw, h=lh: _encode_jpeg(s, w, h)
                     if self._on_raw is not None:
-                        self._loop.call_soon_threadsafe(self._on_raw, lambda s=fr, w=lw, h=lh: _to_rgb(s, w, h))
+                        raw_fn = lambda s=fr, w=lw, h=lh: _to_rgb(s, w, h)
+                motion_res: tuple[float | None, list[Any], Any | None] | None = None
+                motion_raw: tuple[bytes, Any | None] | None = None
                 if need_det:
                     last_det_at = now_m
                     gray = _y_plane_to_motion(self._np, fr)
@@ -453,15 +473,17 @@ class AvReader:
                             prev_idle_gray = None
                         share = self._detector.detect(gray)
                         # Кадр с `0.0` сразу после ненулевого `share` пропускать нельзя — иначе `moving` не сбросится.
-                        if not share and not prev_had_motion and not self._has_active_state():
-                            return
-                        prev_had_motion = bool(share)
-                        boxes = [] if share is None else list(self._detector.boxes)
-                        big_ref = AvFrameRef(fr, big_w, big_h, now_m, self.display_aspect) if need_big else None
-                        self._loop.call_soon_threadsafe(self._on_motion_result, share, boxes, big_ref)
+                        if share or prev_had_motion or self._has_active_state():
+                            prev_had_motion = bool(share)
+                            boxes = [] if share is None else list(self._detector.boxes)
+                            big_ref = AvFrameRef(fr, big_w, big_h, now_m, self.display_aspect) if need_big else None
+                            motion_res = (share, boxes, big_ref)
                     elif self._on_motion is not None:
                         big_ref = AvFrameRef(fr, big_w, big_h, now_m, self.display_aspect) if need_big else None
-                        self._loop.call_soon_threadsafe(self._on_motion, gray, big_ref)
+                        motion_raw = (gray, big_ref)
+                # Одно межпоточное пробуждение цикла на кадр вместо 3–4 раздельных `call_soon_threadsafe`.
+                if prog or lazy_fn is not None or raw_fn is not None or motion_res is not None or motion_raw is not None:
+                    self._loop.call_soon_threadsafe(deliver, prog, lazy_fn, raw_fn, motion_res, motion_raw)
 
             # `demux()` без фильтра по потоку: каждый пакет возвращается в Python, чтобы `stop_ev` проверялся
             # даже если в потоке идут только аудио/метаданные без видео.
@@ -493,7 +515,8 @@ class AvReader:
                     elif not self.spec.keyframes_only and gop_buf:
                         action, gate.active = "wake_gop", True
                     if action == "skip":
-                        note_progress(now_m)
+                        if note_progress(now_m):
+                            self._loop.call_soon_threadsafe(self._on_progress)
                         if muxer is not None:
                             muxer.push(None, time.time())
                         continue
@@ -531,6 +554,8 @@ class AvReader:
                 except Exception:  # noqa: BLE001
                     pass
             try:
+                if self._on_clear_lazy is not None:
+                    self._loop.call_soon_threadsafe(self._on_clear_lazy)
                 self._loop.call_soon_threadsafe(self.done.set)
             except RuntimeError:
                 pass

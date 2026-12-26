@@ -268,6 +268,10 @@ def _plate_shot(img_rgb: Any, box: tuple[float, float, float, float], width: int
 
 
 def _open_full(raw_jpeg: Any) -> Any:
+    if hasattr(raw_jpeg, "reformat_rgb"):
+        from PIL import Image  # noqa: PLC0415
+
+        return Image.fromarray(raw_jpeg.reformat_rgb(int(raw_jpeg.width), int(raw_jpeg.height)), mode="RGB")
     if not isinstance(raw_jpeg, (bytes, bytearray)) and hasattr(raw_jpeg, "size"):
         return raw_jpeg
     from PIL import Image  # noqa: PLC0415
@@ -281,23 +285,39 @@ def _open_full(raw_jpeg: Any) -> Any:
 
 
 def _open_for_detect(raw_jpeg: Any, det_w: int, det_h: int) -> tuple[Any, int, int, bool]:
-    """Открыть JPEG под вход `YOLOv9-t` через `libjpeg draft()` (или переиспользовать готовый `PIL.Image`)."""
-    if not isinstance(raw_jpeg, (bytes, bytearray)) and hasattr(raw_jpeg, "size"):
-        return raw_jpeg, raw_jpeg.width, raw_jpeg.height, False
+    """Открыть кадр под вход `YOLOv9-t`: прямой YUV→RGB из `AvFrameRef`, готовый `PIL.Image` или одиночный `draft()`."""
     from PIL import Image  # noqa: PLC0415
 
+    if hasattr(raw_jpeg, "reformat_rgb"):
+        full_w, full_h = int(raw_jpeg.width), int(raw_jpeg.height)
+        mw, mh = _align32(det_w, 256), _align32(det_h, 160)
+        sc = min(mw / max(full_w, 1), mh / max(full_h, 1))
+        nw, nh = max(1, min(mw, round(full_w * sc))), max(1, min(mh, round(full_h * sc)))
+        img = Image.fromarray(raw_jpeg.reformat_rgb(nw, nh), mode="RGB")
+        return img, full_w, full_h, (nw < full_w or nh < full_h)
+    if not isinstance(raw_jpeg, (bytes, bytearray)) and hasattr(raw_jpeg, "size"):
+        return raw_jpeg, raw_jpeg.width, raw_jpeg.height, False
     opened = Image.open(io.BytesIO(raw_jpeg))
-    opened.draft("RGB", (1280, 720))
     full_w, full_h = opened.size
-    mw, mh = _align32(det_w, 256), _align32(det_h, 160)
-    sc = min(mw / max(full_w, 1), mh / max(full_h, 1))
-    nw, nh = max(1, min(mw, round(full_w * sc))), max(1, min(mh, round(full_h * sc)))
-    shrunk = False
-    if nw < full_w or nh < full_h:
+    if full_w > 1920 or full_h > 1080:
+        opened.draft("RGB", (1280, 720))
+        full_w, full_h = opened.size
         d2 = Image.open(io.BytesIO(raw_jpeg))
+        mw, mh = _align32(det_w, 256), _align32(det_h, 160)
+        sc = min(mw / max(full_w, 1), mh / max(full_h, 1))
+        nw, nh = max(1, min(mw, round(full_w * sc))), max(1, min(mh, round(full_h * sc)))
         d2.draft("RGB", (nw, nh))
-        if d2.size != (full_w, full_h):
-            opened, shrunk = d2, True
+        shrunk = d2.size != (full_w, full_h)
+        if shrunk:
+            opened = d2
+    else:
+        mw, mh = _align32(det_w, 256), _align32(det_h, 160)
+        sc = min(mw / max(full_w, 1), mh / max(full_h, 1))
+        nw, nh = max(1, min(mw, round(full_w * sc))), max(1, min(mh, round(full_h * sc)))
+        shrunk = False
+        if nw < full_w or nh < full_h:
+            opened.draft("RGB", (nw, nh))
+            shrunk = opened.size != (full_w, full_h)
     img = opened if opened.mode == "RGB" else opened.convert("RGB")
     img.load()
     return img, full_w, full_h, shrunk

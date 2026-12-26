@@ -134,8 +134,8 @@ class RecordSink:
                 continue
         return added
 
-    def _scan_cache(self) -> list[tuple[Path, int]]:
-        out: list[tuple[Path, int]] = []
+    def _scan_cache(self) -> list[tuple[Path, int, float]]:
+        out: list[tuple[Path, int, float]] = []
         try:
             it = os.scandir(self.cache)
         except OSError:
@@ -145,19 +145,34 @@ class RecordSink:
                 if not entry.name.endswith(".mkv"):
                     continue
                 try:
-                    size = entry.stat().st_size
+                    st = entry.stat()
+                    size, mtime = st.st_size, st.st_mtime
                 except OSError:
-                    size = 0
-                out.append((Path(entry.path), size))
+                    size, mtime = 0, 0.0
+                out.append((Path(entry.path), size, mtime))
         out.sort(key=lambda item: item[0].name)
         self.cache_count = len(out)
-        self.cache_bytes = sum(size for _, size in out)
+        self.cache_bytes = sum(size for _, size, _ in out)
         return out
+
+    def _read_and_scan(self, final: bool) -> tuple[bool, list[tuple[Path, int, float]] | None]:
+        """Дочитать список и (если нужно) просканировать кэш за один заход в исполнитель."""
+        changed = self._read_list()
+        if not final and not changed and not self._listed:
+            return False, None
+        return changed, self._scan_cache()
+
+    def _flush_batch(self, unlinks: list[Path], damaged: list[tuple[float, float]]) -> None:
+        for path in unlinks:
+            path.unlink(missing_ok=True)
+        if damaged and not self.rec.problem():
+            for begin, end in damaged:
+                recorder_damage.append(self.index.root / day_of(begin), begin, end)
 
     async def collect(self, final: bool = False) -> float:
         """Разобрать готовое; ответ — монотонное время последнего готового куска (прогресс читателя)."""
         await self._collect(final)
-        if not self.rec.problem():
+        if self.events.marks and not await self.rec.env.run(self.rec.problem):
             items = self.events.take()
             if items:
                 await self.rec.env.run(self._write_events, items)
@@ -176,68 +191,71 @@ class RecordSink:
         ffmpeg не успел закрыть в список (остановлен): длительность у него спрашивает ffprobe."""
         if self._saving is not None and self._saving.done() and self.why.startswith("хранилище не отвечает"):
             self.why = ""  # опоздавший перенос вернулся — хранилище снова отвечает
-        changed = await self.rec.env.run(self._read_list)
-        if not final and not changed and not self._listed:
+        _changed, entries = await self.rec.env.run(self._read_and_scan, final)
+        if entries is None:
             return
-        entries = await self.rec.env.run(self._scan_cache)
-        ready = entries if final else [(path, size) for path, size in entries if path.name in self._listed]
+        ready = entries if final else [(path, size, mtime) for path, size, mtime in entries if path.name in self._listed]
         if ready:
             self._last_ready = time.monotonic()
         now = time.time()
-        names = {path.name for path, _size in entries}
+        names = {path.name for path, _size, _mtime in entries}
         for stale in [name for name in self._listed if name not in names]:
             del self._listed[stale]
-        for path, size in ready:
-            start = epoch_of(path.stem)
-            if start is None:
-                self._listed.pop(path.name, None)
-                await self.rec.env.run(path.unlink, True)
-                continue
-            length = self._listed.get(path.name, 0.0) or await self.rec.probe(path)
-            if length > MAX_SEGMENT_S:
-                # ⚠ Метки камеры скакнули (обрыв RTP, `bad cseq`): список ffmpeg считает длину по ним, и кусок
-                # в 10 часов лёг бы в индекс (замер 2026-10-25) — окна поиска записи не знают таких.
-                measured = await self.rec.probe(path)
-                if not 0 < measured <= MAX_SEGMENT_S:
-                    LOGGER.warning("Запись %s: кусок %s длиной %.0f с отброшен", self.spec.id, path.name, length)
+        to_unlink: list[Path] = []
+        to_damage: list[tuple[float, float]] = []
+        try:
+            for path, size, mtime in ready:
+                start = epoch_of(path.stem)
+                if start is None:
                     self._listed.pop(path.name, None)
+                    to_unlink.append(path)
+                    continue
+                length = self._listed.get(path.name, 0.0) or await self.rec.probe(path)
+                if length > MAX_SEGMENT_S:
+                    # ⚠ Метки камеры скакнули (обрыв RTP, `bad cseq`): список ffmpeg считает длину по ним, и кусок
+                    # в 10 часов лёг бы в индекс (замер 2026-10-25) — окна поиска записи не знают таких.
+                    measured = await self.rec.probe(path)
+                    if not 0 < measured <= MAX_SEGMENT_S:
+                        LOGGER.warning("Запись %s: кусок %s длиной %.0f с отброшен", self.spec.id, path.name, length)
+                        self._listed.pop(path.name, None)
+                        self.dropped += 1
+                        to_unlink.append(path)
+                        continue
+                    length = measured
+                if length <= 0:
+                    self._listed.pop(path.name, None)
+                    to_unlink.append(path)
+                    continue
+                if mtime > 0.0:
+                    est = mtime - length
+                    if start <= est <= start + 1.15:
+                        start += min(max(int(round((est - start) * 1000)), 1), 999) / 1000.0
+                self._measure(size, length)
+                if not self.spec.motion_mode or self.wanted(start, start + length, now):
+                    if self._saving is not None and not self._saving.done():
+                        return
+                    readable = await self._readable(path)
+                    if not readable:
+                        # Не читается — в архив не кладётся, на его месте отметка (`recorder_damage.py`).
+                        self._listed.pop(path.name, None)
+                        self.damaged, self.damaged_at = self.damaged + 1, time.time()
+                        LOGGER.warning("Запись %s: кусок %s не читается — отброшен, участок отмечен", self.spec.id, path.name)
+                        to_unlink.append(path)
+                        to_damage.append((start, start + length))
+                        continue
+                    probe = None if isinstance(readable, bool) else readable
+                    if not await self._save_bounded(path, start, length, probe):
+                        return  # хранилище не отвечает: остальные ждут в кэше, пределом их держит `guard_once`
+                    self.events.recorded(start, start + length, self.spec.pre_s, self.spec.post_s)
+                elif start + length + self.spec.pre_s < now - SEGMENT_S or final:
                     self.dropped += 1
-                    await self.rec.env.run(path.unlink, True)
+                    to_unlink.append(path)
+                else:
                     continue
-                length = measured
-            if length <= 0:
                 self._listed.pop(path.name, None)
-                await self.rec.env.run(path.unlink, True)
-                continue
-            try:
-                est = await self.rec.env.run(os.path.getmtime, path) - length
-                if start <= est <= start + 1.15:
-                    start += min(max(int(round((est - start) * 1000)), 1), 999) / 1000.0
-            except OSError:
-                pass
-            self._measure(size, length)
-            if not self.spec.motion_mode or self.wanted(start, start + length, now):
-                if self._saving is not None and not self._saving.done():
-                    return
-                readable = await self._readable(path)
-                if not readable:
-                    # Не читается — в архив не кладётся, на его месте отметка (`recorder_damage.py`).
-                    self._listed.pop(path.name, None)
-                    self.damaged, self.damaged_at = self.damaged + 1, time.time()
-                    LOGGER.warning("Запись %s: кусок %s не читается — отброшен, участок отмечен", self.spec.id, path.name)
-                    await self.rec.env.run(path.unlink, True)
-                    await self.rec.env.run(self._mark_damaged, start, start + length)
-                    continue
-                probe = None if isinstance(readable, bool) else readable
-                if not await self._save_bounded(path, start, length, probe):
-                    return  # хранилище не отвечает: остальные ждут в кэше, пределом их держит `guard_once`
-                self.events.recorded(start, start + length, self.spec.pre_s, self.spec.post_s)
-            elif start + length + self.spec.pre_s < now - SEGMENT_S or final:
-                self.dropped += 1
-                await self.rec.env.run(path.unlink, True)
-            else:
-                continue
-            self._listed.pop(path.name, None)
+        finally:
+            if to_unlink or to_damage:
+                await self.rec.env.run(self._flush_batch, to_unlink, to_damage)
 
     async def _readable(self, path: Path) -> Any:
         """В куске есть хоть один пакет видео (`recorder_api.probe_segment`). Нет ffprobe — читается: так было."""

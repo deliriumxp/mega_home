@@ -10,7 +10,7 @@ import asyncio
 import time
 from typing import TYPE_CHECKING, Any
 
-from . import custom_obj, host_load, nn
+from . import custom_obj, host_load, inference_pool, nn
 from .const import LOGGER
 
 if TYPE_CHECKING:
@@ -148,6 +148,14 @@ class CustomObjWatch:
         if changed:
             self._notify_live()
 
+    def _local_frame(self) -> tuple[Any, float] | None:
+        fresh_fn = getattr(self.pipe, "fresh_frame", None)
+        if fresh_fn is not None:
+            got = fresh_fn()
+            if got is not None:
+                return got[0], got[1]
+        return self.pipe.latest()
+
     async def _run(self) -> None:
         loop = asyncio.get_running_loop()
         rec = self.pipe.rec
@@ -162,12 +170,12 @@ class CustomObjWatch:
                     break
                 tune = self._tune()
                 began = loop.time()
-                shot = self.pipe.latest()
+                shot = self._local_frame()
                 if shot is not None and shot[1] != last_stamp and time.time() - shot[1] < max(tune.idle_step_s * 2.0, 30.0):
                     raw, last_stamp = shot
-                    async with rec.custom_obj_sem:
-                        res = await rec.env.run(
-                            custom_obj.evaluate_jpeg, np, raw, objects, tune.threshold, tune.margin,
+                    async with inference_pool.acquire_slot(rec, inference_pool.PRIO_BG, getattr(rec, "custom_obj_sem", None)):
+                        res = await inference_pool.run_nn(
+                            rec, custom_obj.evaluate_jpeg, np, raw, objects, tune.threshold, tune.margin,
                         )
                     host_load.spent(f"custom_obj:{self.pipe.plan.id}", float(res.get("spent") or 0.0))
                     self._observe(res.get("results") or [], loop.time(), tune)

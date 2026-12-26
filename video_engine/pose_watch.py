@@ -8,7 +8,7 @@ import os
 import time
 from typing import TYPE_CHECKING, Any
 
-from . import host_load, nn, person, pose
+from . import host_load, inference_pool, nn, person, pose
 from .const import LOGGER
 from .pose_smooth import PoseVoteWindow
 
@@ -383,13 +383,16 @@ class PoseWatch:
                 watching = began < self._live_until
                 live_elsewhere = (not watching) and bool(getattr(rec, "has_live_pose", lambda: False)())
                 stationary = (not watching) and bool(self._items) and (began - self._motion_at >= self.tail_s)
-                # Живая открытая камера идёт отдельной очередью; пока она открыта, фоновые камеры сжимаются в 1 слот.
+                # Живая открытая камера идёт вне очереди (`PRIO_LIVE`); в старых заглушках — через раздельные семафоры.
                 if watching:
-                    sem = getattr(rec, "live_pose_sem", None) or getattr(rec, "pose_sem", rec.face_sem)
+                    prio = inference_pool.PRIO_LIVE
+                    sem = getattr(rec, "live_pose_sem", None) or getattr(rec, "pose_sem", getattr(rec, "face_sem", None))
                 elif live_elsewhere:
-                    sem = getattr(rec, "bg_pose_throttled_sem", None) or getattr(rec, "pose_sem", rec.face_sem)
+                    prio = inference_pool.PRIO_BG
+                    sem = getattr(rec, "bg_pose_throttled_sem", None) or getattr(rec, "pose_sem", getattr(rec, "face_sem", None))
                 else:
-                    sem = getattr(rec, "pose_sem", rec.face_sem)
+                    prio = inference_pool.PRIO_BG
+                    sem = getattr(rec, "pose_sem", getattr(rec, "face_sem", None))
                 fallback_shot: tuple[Any, float, float] | None = None
                 if self._pick_local_frame() is None:
                     hi = await self.pipe.hi_res_jpeg(timeout_s=2.0)
@@ -400,7 +403,7 @@ class PoseWatch:
                 used_raw: Any = None
                 frame_mono = 0.0
                 frame_ttl = max(self._effective_ttl(), 5.0)
-                async with sem:
+                async with inference_pool.acquire_slot(rec, prio, sem):
                     # Берём самый свежий кадр и области движения уже ПОСЛЕ входа в очередь нейросети.
                     picked = self._pick_local_frame() or fallback_shot
                     if picked and picked[1] != last_stamp and time.time() - picked[1] < frame_ttl:
@@ -431,7 +434,7 @@ class PoseWatch:
                                 self.stationary_verify_every, self.mask, self.min_size, self.person_variant,
                                 *(() if live_workers <= 1 else (live_workers,)),
                             )
-                        items, spent = await rec.env.run(_infer, *infer_args)
+                        items, spent = await inference_pool.run_nn(rec, _infer, *infer_args)
                         elapsed = time.monotonic() - t0
                         host_load.spent(f"pose:{self.pipe.plan.id}", spent)
                 if items is not None:

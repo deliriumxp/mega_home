@@ -25,13 +25,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import platform
 import shutil
 import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import analytics_track, cpu_governor, custom_obj, face, nn, plate, services, storage
+from . import analytics_track, cpu_governor, custom_obj, face, inference_pool, nn, plate, services, storage
 from .const import LOGGER
 from .host import Host
 from .recorder_cache import RAM_PER_CAMERA, cap_bytes, memory_available, ram_fits, shed  # noqa: F401
@@ -116,21 +115,8 @@ class Recorder:
         self.custom_objects: dict[str, list[dict[str, Any]]] = {}
         self.custom_obj_tune = custom_obj.CustomObjTune()
         self.sightings = face.FaceSightings()
-        # На многоядерном x86 пускаем до 2 камер объектов параллельно; для поз на ≥4 ядрах (включая ARM) держим 2 слота,
-        # иначе очередь фоновых камер ограничивает CPU ≤25% и задерживает обновления на 2–3 с.
-        cpus = os.cpu_count() or 1
-        is_arm = platform.machine().lower() in ("aarch64", "arm64", "armv7l")
-        parallel = 2 if (not is_arm and cpus >= 4) else 1
-        pose_parallel = 2 if cpus >= 4 else 1
-        self.face_sem = asyncio.Semaphore(1)
-        self.plate_sem = asyncio.Semaphore(1)
-        self.custom_obj_sem = asyncio.Semaphore(1)
-        self.detect_sem = asyncio.Semaphore(parallel)
-        self.live_detect_sem = asyncio.Semaphore(1)
-        self.pose_sem = asyncio.Semaphore(pose_parallel)
-        self.bg_pose_throttled_sem = asyncio.Semaphore(1)
-        self.live_pose_sem = asyncio.Semaphore(1)
-        self.analyze_sem = asyncio.Semaphore(1)
+        self.inference_budget = inference_pool.InferenceBudget()
+        self.hi_res_sem = asyncio.Semaphore(2)
         self.governor = cpu_governor.CpuGovernor()
         self._last_local_analytics_flush = 0.0
 
@@ -158,17 +144,12 @@ class Recorder:
         return pipeline.activity.pending(start, stop) if pipeline is not None else []
 
     def live_signals(self) -> dict[str, dict[str, Any]]:
-        """Активные детекции по всем камерам: для снимка `ops.states` без отдельных запросов."""
+        """Активные детекции по всем камерам: лёгкая сводка для снимка `ops.states` без рамок и скелетов."""
         out: dict[str, dict[str, Any]] = {}
         for cam_id, pipeline in self.pipelines.items():
-            det = pipeline.live_detect()
-            names = [str(f["name"]) for f in det["faces"] if f.get("name")]
-            objects = list(det.get("objects") or ())
-            if det["person"] or names or objects:
-                entry: dict[str, Any] = {"person": bool(det["person"]), "faces": names}
-                if objects:
-                    entry["objects"] = objects
-                out[cam_id] = entry
+            summary = pipeline.signal_summary()
+            if summary is not None:
+                out[cam_id] = summary
         return out
 
     def apply(self, config: dict[str, Any] | None) -> None:
@@ -262,6 +243,7 @@ class Recorder:
             self._api = None
         # Подключённое для выбора папки — дому больше не нужно (рабочее хранилище живёт до контейнера).
         await self.env.run(storage.unmount, storage.PREVIEW_POINT)
+        self.inference_budget.close(wait=False)
 
     def problem(self) -> str:
         """Почему писать в хранилище нельзя сейчас; пусто — можно (в исполнителе: файловая система)."""
@@ -307,6 +289,7 @@ class Recorder:
 
     async def _check(self) -> None:
         async with self._lock:
+            where = self._where
             # Диск или сетевая папка дома: смонтировать, если пропали (NAS после сбоя сети, USB
             # переподключили, контейнер перезапустился — монтирование живёт до его остановки).
             # ⚠ Проба — ОДНА за раз: `mount(2)` к пропавшему NAS держит поток исполнителя минутами, а
@@ -314,12 +297,17 @@ class Recorder:
             # пул потоков HA — не только запись (ревью хранилища 2026-10-23).
             if self._checking is None or self._checking.done():
                 self._checking = asyncio.ensure_future(self.env.run(self._storage_check))
-            try:
-                problem = await asyncio.wait_for(asyncio.shield(self._checking), STORAGE_CHECK_S)
-            except asyncio.TimeoutError:
-                problem = "хранилище не отвечает (сетевая папка недоступна?)"
-            except Exception as err:  # noqa: BLE001 — отказ ФС (stat по мёртвой точке) — это причина, не падение
-                problem = f"хранилище не отвечает: {err}"
+            checking = self._checking
+        # Не держим `self._lock` на время ожидания проверки (до 90 с), чтобы `reconfigure()` не зависал при отвале NAS.
+        try:
+            problem = await asyncio.wait_for(asyncio.shield(checking), STORAGE_CHECK_S)
+        except asyncio.TimeoutError:
+            problem = "хранилище не отвечает (сетевая папка недоступна?)"
+        except Exception as err:  # noqa: BLE001 — отказ ФС (stat по мёртвой точке) — это причина, не падение
+            problem = f"хранилище не отвечает: {err}"
+        async with self._lock:
+            if self._where != where:
+                return
             if problem:
                 self._storage_fails += 1
                 writing = any(p.record_on for p in self.pipelines.values())
@@ -336,19 +324,23 @@ class Recorder:
                 # Писать некуда — запись стоит; начатое в кэше не переносим на флеш. Детекция и кадр камер
                 # конвейера от хранилища не зависят — идут без записи.
                 await self._run_pipelines(record_on=False)
-                await self._flush_analytics(time.time())
-                return
-            self._storage_fails = 0
-            if self._storage_down:
-                # ⚠ Хранилище вернулось (или впервые годно): индексы, прочитанные без него, — пустые, их перечитать.
-                # Иначе после пропадания питания (контроллер раньше NAS) архив «стёрт» до перезапуска HA (ревью 2026-10-27).
-                for sink in self.sinks():
-                    sink.index.loaded = False
-                    sink.previews.loaded = False
-                self._storage_down = False
-            self.why = ""
-            await self._run_pipelines(record_on=True)
+                need_clean = False
+            else:
+                self._storage_fails = 0
+                if self._storage_down:
+                    # ⚠ Хранилище вернулось (или впервые годно): индексы, прочитанные без него, — пустые, их перечитать.
+                    # Иначе после пропадания питания (контроллер раньше NAS) архив «стёрт» до перезапуска HA (ревью 2026-10-27).
+                    for sink in self.sinks():
+                        sink.index.loaded = False
+                        sink.previews.loaded = False
+                    self._storage_down = False
+                self.why = ""
+                await self._run_pipelines(record_on=True)
+                need_clean = True
         now = time.time()
+        if not need_clean:
+            await self._flush_analytics(now)
+            return
         clean_res = await self.env.run(self._clean_and_probe, now)
         if clean_res is not None:
             self._record_clean(clean_res, now)
@@ -367,7 +359,7 @@ class Recorder:
             rows = pipeline.activity.take(time.time())
             if rows and pipeline.record is not None and pipeline.record_on:
                 await self.env.run(pipeline.record.store_activity, rows)
-            pipeline.analytics.heartbeat(now)
+            pipeline.analytics.heartbeat(now, active_only=pipeline.record is None)
             root, is_local = self.analytics_root(pipeline)
             if root is not None and (not is_local or local_due or pipeline.analytics.pending_count() >= 300):
                 arows = pipeline.analytics.take()

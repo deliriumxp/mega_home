@@ -10,7 +10,7 @@ import asyncio
 import time
 from typing import TYPE_CHECKING, Any
 
-from . import host_load, nn, plate, plate_ocr
+from . import host_load, inference_pool, nn, plate, plate_ocr
 from .const import LOGGER
 from .live_boxes import BoxTracker, box_iou
 
@@ -168,6 +168,14 @@ class PlateWatch:
             return False
         return all(now - float(item.get("moved_at") or 0.0) >= tune.burst_s for item in self.active.values())
 
+    def _local_frame(self) -> tuple[Any, float] | None:
+        fresh_fn = getattr(self.pipe, "fresh_frame", None)
+        if fresh_fn is not None:
+            got = fresh_fn()
+            if got is not None:
+                return got[0], got[1]
+        return self.pipe.latest()
+
     async def _run(self, start: float, tune: plate.PlateTune) -> None:
         loop = asyncio.get_running_loop()
         rec = self.pipe.rec
@@ -185,8 +193,8 @@ class PlateWatch:
                 # Если движение стихло, активных/движущихся номеров нет и контрольный прогон сделан — выходим.
                 if not watching and not had_moving and not self.active and not self._pending and checked_after_motion and began >= self._motion_at + tune.step_s:
                     break
-                # Сетевой запрос к go2rtc — вне семафора CPU, чтобы холодный поток одной камеры не блокировал остальные.
-                shot = await self.pipe.hi_res_jpeg() if self.hi_res else self.pipe.latest()
+                # Сетевой запрос к go2rtc — вне слота CPU, чтобы холодный поток одной камеры не блокировал остальные.
+                shot = await self.pipe.hi_res_jpeg() if self.hi_res else self._local_frame()
                 if shot and shot[1] != last_stamp and time.time() - shot[1] < max(tune.tail_s, 5.0):
                     raw, last_stamp = shot
                     mboxes = None if (watching or self._pending) else self._recent_motion(began, tune)
@@ -200,16 +208,16 @@ class PlateWatch:
                     active_scores = {num: float(item.get("score") or 0.0) for num, item in self.active.items()} if self.active else None
                     self._parked = [(b, until) for b, until in self._parked if until > began]
                     skip_ocr = [b for b, _ in self._parked] or None
-                    async with rec.plate_sem:
+                    async with inference_pool.acquire_slot(rec, inference_pool.PRIO_BG, getattr(rec, "plate_sem", None)):
                         began = loop.time()
                         if getattr(plate.recognize_jpeg, "_supports_motion_filter", False):
-                            result = await rec.env.run(
-                                plate.recognize_jpeg, np, raw, rec.plates, self.mask, tune, prev_plates, active_scores, mboxes, skip_ocr,
+                            result = await inference_pool.run_nn(
+                                rec, plate.recognize_jpeg, np, raw, rec.plates, self.mask, tune, prev_plates, active_scores, mboxes, skip_ocr,
                             )
                         elif getattr(plate.recognize_jpeg, "_supports_active_scores", False):
-                            result = await rec.env.run(plate.recognize_jpeg, np, raw, rec.plates, self.mask, tune, prev_plates, active_scores)
+                            result = await inference_pool.run_nn(rec, plate.recognize_jpeg, np, raw, rec.plates, self.mask, tune, prev_plates, active_scores)
                         else:
-                            result = await rec.env.run(plate.recognize_jpeg, np, raw, rec.plates, self.mask, tune, prev_plates)
+                            result = await inference_pool.run_nn(rec, plate.recognize_jpeg, np, raw, rec.plates, self.mask, tune, prev_plates)
                     if float(result.get("detMs") or 0.0) > 0.0:
                         last_full_scan = began
                     host_load.spent(f"plate:{self.pipe.plan.id}", float(result.get("spent") or 0.0))

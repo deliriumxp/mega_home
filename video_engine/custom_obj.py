@@ -217,19 +217,24 @@ def prepare_objects(np: Any, raw_items: tuple[dict[str, Any], ...]) -> dict[str,
 
 def evaluate_jpeg(
     np: Any,
-    raw_jpeg: bytes,
+    raw_jpeg: Any,
     objects: list[dict[str, Any]],
     default_threshold: float,
     default_margin: float,
 ) -> dict[str, Any]:
-    """Оценить все пользовательские объекты камеры на одном JPEG-кадре."""
+    """Оценить все пользовательские объекты камеры на одном кадре (JPEG, `PIL.Image` или `AvFrameRef`)."""
     if not objects or not available():
         return {"results": [], "spent": 0.0}
     from PIL import Image  # noqa: PLC0415
 
     t0 = time.perf_counter()
     try:
-        img = Image.open(io.BytesIO(raw_jpeg)).convert("RGB")
+        if hasattr(raw_jpeg, "reformat_rgb"):
+            img = Image.fromarray(raw_jpeg.reformat_rgb(int(raw_jpeg.width), int(raw_jpeg.height)), mode="RGB")
+        elif not isinstance(raw_jpeg, (bytes, bytearray)) and hasattr(raw_jpeg, "size"):
+            img = raw_jpeg
+        else:
+            img = Image.open(io.BytesIO(raw_jpeg)).convert("RGB")
     except Exception:  # noqa: BLE001
         return {"results": [], "spent": 0.0}
     model = load(np)

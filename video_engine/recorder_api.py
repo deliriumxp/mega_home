@@ -540,7 +540,7 @@ async def _face_embed(request: web.Request) -> web.Response:
     """Извлечь вектор лица из загруженного фото на самом контроллере (инсталлятор, некоммерческий тест)."""
     import base64  # noqa: PLC0415
 
-    from . import face, nn  # noqa: PLC0415
+    from . import face, inference_pool, nn  # noqa: PLC0415
 
     recorder: Recorder = request.app[_RECORDER]
     body = await _body(request)
@@ -557,8 +557,9 @@ async def _face_embed(request: web.Request) -> web.Response:
         np = await recorder.env.run(nn.import_numpy)
     except ImportError:
         return web.json_response({"ok": False, "error": "в системе нет numpy"}, status=503)
-    async with recorder.face_sem:
-        result = await recorder.env.run(
+    async with inference_pool.acquire_slot(recorder, inference_pool.PRIO_HIGH, getattr(recorder, "face_sem", None)):
+        result = await inference_pool.run_nn(
+            recorder,
             face.embed_jpeg, np, raw, body.get("scoreThr", 0.6), body.get("minFacePx", face.MIN_FACE_PX), body.get("maxW", 640),
         )
     return web.json_response(result, status=200 if result.get("ok") else 422)
@@ -634,7 +635,7 @@ async def _custom_obj_raw_frame(recorder: Recorder, body: dict[str, Any]) -> tup
 
 async def _custom_obj_embed(request: web.Request) -> web.Response:
     """Извлечь вектор области кадра для пользовательского объекта (инсталлятор)."""
-    from . import custom_obj, nn  # noqa: PLC0415
+    from . import custom_obj, inference_pool, nn  # noqa: PLC0415
 
     recorder: Recorder = request.app[_RECORDER]
     body = await _body(request)
@@ -645,16 +646,16 @@ async def _custom_obj_embed(request: web.Request) -> web.Response:
         np = await recorder.env.run(nn.import_numpy)
     except ImportError:
         return web.json_response({"ok": False, "error": "в системе нет numpy"}, status=503)
-    async with recorder.custom_obj_sem:
-        result = await recorder.env.run(
-            custom_obj.embed_jpeg, np, raw, body.get("box"), body.get("cropSize", 160),
+    async with inference_pool.acquire_slot(recorder, inference_pool.PRIO_HIGH, getattr(recorder, "custom_obj_sem", None)):
+        result = await inference_pool.run_nn(
+            recorder, custom_obj.embed_jpeg, np, raw, body.get("box"), body.get("cropSize", 160),
         )
     return web.json_response(result, status=200 if result.get("ok") else 422)
 
 
 async def _custom_obj_test(request: web.Request) -> web.Response:
     """Разовая проверка пользовательского объекта на текущем кадре камеры или загруженном фото."""
-    from . import custom_obj, nn  # noqa: PLC0415
+    from . import custom_obj, inference_pool, nn  # noqa: PLC0415
 
     recorder: Recorder = request.app[_RECORDER]
     body = await _body(request)
@@ -666,8 +667,8 @@ async def _custom_obj_test(request: web.Request) -> web.Response:
     except ImportError:
         return web.json_response({"ok": False, "error": "в системе нет numpy"}, status=503)
     tune = custom_obj.tune_of(body)
-    async with recorder.custom_obj_sem:
-        emb = await recorder.env.run(custom_obj.embed_jpeg, np, raw, body.get("box"), 160, False)
+    async with inference_pool.acquire_slot(recorder, inference_pool.PRIO_HIGH, getattr(recorder, "custom_obj_sem", None)):
+        emb = await inference_pool.run_nn(recorder, custom_obj.embed_jpeg, np, raw, body.get("box"), 160, False)
     if not emb.get("ok"):
         return web.json_response(emb, status=422)
     pos_mat = custom_obj._norm_matrix(np, body.get("pos"))  # noqa: SLF001

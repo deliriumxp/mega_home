@@ -6,7 +6,7 @@ import asyncio
 import time
 from typing import TYPE_CHECKING, Any
 
-from . import face, face_quality, host_load, nn
+from . import face, face_quality, host_load, inference_pool, nn
 from .const import LOGGER
 from .live_boxes import BoxTracker, box_iou, center_dist, keep_named_boxes
 
@@ -142,13 +142,21 @@ class FaceWatch:
         if shot is not None:
             self._hi_res_ready = shot
 
-    async def _next_shot(self, loop: asyncio.AbstractEventLoop) -> tuple[bytes, float] | None:
+    def _local_frame(self) -> tuple[Any, float] | None:
+        fresh_fn = getattr(self.pipe, "fresh_frame", None)
+        if fresh_fn is not None:
+            got = fresh_fn()
+            if got is not None:
+                return got[0], got[1]
+        return self.pipe.latest()
+
+    async def _next_shot(self, loop: asyncio.AbstractEventLoop) -> tuple[Any, float] | None:
         if not self.hi_res:
-            return self.pipe.latest()
+            return self._local_frame()
         if self._hi_res_ready is not None:
             ready, self._hi_res_ready = self._hi_res_ready, None
             return ready
-        local = self.pipe.latest()
+        local = self._local_frame()
         if self._hi_res_slow and local is not None:
             if self._hi_res_task is None:
                 self._hi_res_task = asyncio.create_task(self._prefetch_hi_res())
@@ -239,13 +247,13 @@ class FaceWatch:
                 shot = await self._next_shot(loop)
                 if shot and shot[1] != last_stamp and time.time() - shot[1] < max(tune.tail_s, 5.0):
                     raw, last_stamp = shot
-                    async with rec.face_sem:
+                    async with inference_pool.acquire_slot(rec, inference_pool.PRIO_BG, getattr(rec, "face_sem", None)):
                         began = loop.time()
                         if getattr(face.recognize_jpeg, "_supports_tracked", False):
                             tracked = self._tracked_state(began, tune)
-                            result = await rec.env.run(face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune, tracked)
+                            result = await inference_pool.run_nn(rec, face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune, tracked)
                         else:
-                            result = await rec.env.run(face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune)
+                            result = await inference_pool.run_nn(rec, face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune)
                     host_load.spent(f"face:{self.pipe.plan.id}", float(result.get("spent") or 0.0))
                     had_face = self._observe(np, result, last_stamp, began)
                     checked_after_motion = began >= self._motion_at

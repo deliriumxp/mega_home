@@ -61,6 +61,11 @@ class LatestFrame:
         """Записать ленивый сырой кадр RGB: читается без лишнего сжатия/декода JPEG."""
         self._raw_lazy = (decode, time.time())
 
+    def clear_lazy(self) -> None:
+        """Сбросить отложенные замыкания, удерживающие `AVFrame`, чтобы память освободилась сразу."""
+        self._lazy = None
+        self._raw_lazy = None
+
     def at(self) -> float | None:
         """Время последнего кадра без принудительного сжатия JPEG (для `state()`)."""
         if self._lazy is not None:

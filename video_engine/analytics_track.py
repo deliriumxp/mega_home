@@ -139,8 +139,10 @@ class AnalyticsTrack:
         if len(self._rows) > MAX_PENDING:
             del self._rows[: len(self._rows) - MAX_PENDING]
 
-    def heartbeat(self, now_s: float | None = None) -> None:
+    def heartbeat(self, now_s: float | None = None, *, active_only: bool = False) -> None:
         if not self.recorded_kinds:
+            return
+        if active_only and not (self._ch_active or self._had_active or self._rows):
             return
         self._maybe_meta(int((now_s if now_s is not None else time.time()) * 1000))
 

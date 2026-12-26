@@ -162,9 +162,13 @@ def embed(np: Any, rec_model: dict[str, Any], aligned_rgb: Any, *, flip_tta: boo
     return _l2_norm(np, vec + vec_flip)
 
 
-def _open_rgb(raw: bytes, max_w: int = 1280) -> Any:
+def _open_rgb(raw: Any, max_w: int = 1280) -> Any:
     from PIL import Image  # noqa: PLC0415
 
+    if hasattr(raw, "reformat_rgb"):
+        return Image.fromarray(raw.reformat_rgb(int(raw.width), int(raw.height)), mode="RGB")
+    if not isinstance(raw, (bytes, bytearray)) and hasattr(raw, "size"):
+        return raw
     opened = Image.open(io.BytesIO(raw))
     if max_w > 0:
         opened.draft("RGB", (max_w, max_w))
@@ -359,23 +363,30 @@ def _norm_box(fbox: tuple[float, float, float, float], full_w: int, full_h: int)
 
 
 def _open_for_detect(raw: Any, detect_max_w: int, *, copy_if_img: bool = False) -> tuple[Any, int, int, bool]:
-    """Открыть JPEG под `detect_max_w` через `libjpeg draft()` (или переиспользовать уже декодированный `PIL.Image`)."""
+    """Открыть кадр под `detect_max_w`: прямой YUV→RGB из `AvFrameRef`, готовый `PIL.Image` или одиночный `draft()` для JPEG."""
+    from PIL import Image  # noqa: PLC0415
+
+    if hasattr(raw, "reformat_rgb"):
+        full_w, full_h = int(raw.width), int(raw.height)
+        if 0 < detect_max_w < max(full_w, full_h):
+            sc = min(1.0, detect_max_w / max(full_w, full_h))
+            tw, th = max(1, int(round(full_w * sc))), max(1, int(round(full_h * sc)))
+            return Image.fromarray(raw.reformat_rgb(tw, th), mode="RGB"), full_w, full_h, True
+        return Image.fromarray(raw.reformat_rgb(full_w, full_h), mode="RGB"), full_w, full_h, False
     if not isinstance(raw, (bytes, bytearray)) and hasattr(raw, "size"):
         img = raw.copy() if copy_if_img else raw
         return img, img.width, img.height, False
-    from PIL import Image  # noqa: PLC0415
-
     opened = Image.open(io.BytesIO(raw))
-    opened.draft("RGB", (1280, 1280))
     full_w, full_h = opened.size
     shrunk = False
     if 0 < detect_max_w < max(full_w, full_h):
         sc = min(1.0, detect_max_w / max(full_w, full_h))
         tw, th = max(1, int(round(full_w * sc))), max(1, int(round(full_h * sc)))
-        d2 = Image.open(io.BytesIO(raw))
-        d2.draft("RGB", (tw, th))
-        if d2.size != (full_w, full_h):
-            opened, shrunk = d2, True
+        opened.draft("RGB", (tw, th))
+        shrunk = opened.size != (full_w, full_h)
+    elif max(full_w, full_h) > 1280:
+        opened.draft("RGB", (1280, 1280))
+        full_w, full_h = opened.size
     rgb = opened if opened.mode == "RGB" else opened.convert("RGB")
     rgb.load()
     return rgb, full_w, full_h, shrunk
