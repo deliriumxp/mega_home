@@ -198,6 +198,7 @@ async def _download(
         retry_delay=retry_delay,
         mismatch_msg="не сошлась контрольная сумма",
         size_msg="пакет превышает",
+        stream_fetch=getattr(client, "async_integration_file_stream", None),
     )
     staged = await run(manifest_version, staging)
     if staged != target:

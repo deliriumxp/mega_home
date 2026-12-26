@@ -329,3 +329,37 @@ def test_миграция_кэша_бандла_из_storage(tmp_path: Path) -> 
     assert not (tmp_path / ".storage" / "mega_home_www").exists()
     assert bundle.version == "sha256-old"
     assert (tmp_path / ".storage" / "cache" / "mega_home_www" / "sha256-old" / "index.html").is_file()
+
+
+def test_потоковая_загрузка_проверяет_лимит_на_лету_и_чистит_хвост(tmp_path: Path) -> None:
+    from collections.abc import AsyncIterator
+
+    import pytest
+
+    from mega_home.core.manifest_fetch import download_manifest_files
+
+    chunks_yielded = 0
+
+    async def stream(_path: str) -> AsyncIterator[bytes]:
+        nonlocal chunks_yielded
+        for _ in range(10):
+            chunks_yielded += 1
+            yield b"a" * 8
+
+    async def run_executor(fn, *args):
+        return fn(*args)
+
+    staging = tmp_path / "staging"
+    dest = staging / "big.bin"
+    with pytest.raises(ValueError, match="exceeds"):
+        asyncio.run(download_manifest_files(
+            run_executor,
+            lambda _p: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
+            [("big.bin", hashlib.sha256(b"a" * 80).hexdigest(), dest)],
+            staging,
+            max_total_bytes=20,
+            stream_fetch=stream,
+            size_msg="exceeds",
+        ))
+    assert chunks_yielded <= 3
+    assert not dest.exists()

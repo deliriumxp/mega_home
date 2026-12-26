@@ -91,7 +91,17 @@ def test_лог_вычитывается_иначе_go2rtc_встанет(monkey
     _fake_launch(monkeypatch, proc)
 
     async def scenario() -> None:
-        assert await embed.async_start(FakeHost()) is True
+        env = FakeHost()
+
+        def _spawn_drain(coro, name: str):
+            env.spawned.append(name)
+            if name == "mega_home go2rtc: чтение лога":
+                return asyncio.ensure_future(coro)
+            coro.close()
+            return type("_Pending", (), {"done": lambda _s: False, "cancel": lambda _s: None})()
+
+        env.spawn = _spawn_drain  # type: ignore[method-assign]
+        assert await embed.async_start(env) is True
         assert embed.is_running() is True
         # Даём читателю разобрать то, что уже написано.
         await asyncio.sleep(0)
@@ -202,6 +212,15 @@ def test_смерть_во_время_работы_снимает_службу_�
 
     async def scenario() -> FakeHost:
         env = FakeHost()
+
+        def _spawn_drain(coro, name: str):
+            env.spawned.append(name)
+            if name == "mega_home go2rtc: чтение лога":
+                return asyncio.ensure_future(coro)
+            coro.close()
+            return type("_Pending", (), {"done": lambda _s: False, "cancel": lambda _s: None})()
+
+        env.spawn = _spawn_drain  # type: ignore[method-assign]
         assert await embed.async_start(env) is True
         assert services.resolve("go2rtc") == embed.API_PORT
         proc.returncode = 2
@@ -216,6 +235,7 @@ def test_смерть_во_время_работы_снимает_службу_�
     assert "go2rtc" not in host_load._owners  # noqa: SLF001
     assert "(2)" in embed.state()["why"] and "WRN something" in embed.state()["why"]
     assert env.spawned == [
+        "mega_home go2rtc: чтение лога",
         "mega_home go2rtc: сторож API",
         "mega_home go2rtc: перезапуск после падения",
     ]

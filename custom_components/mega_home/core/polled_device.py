@@ -25,6 +25,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from .host import spawn
 from .templating import dig, render
 
 # Чаще раза в 2 с устройство опрашивать незачем: состояние климата меняется
@@ -150,7 +151,7 @@ class PolledDevice:
 
     def __init__(
         self, spec: DeviceSpec, request: Callable[[], dict[str, Any] | None], perform: Perform,
-        on_change: Callable[[], None],
+        on_change: Callable[[], None], env: Any = None,
     ) -> None:
         self.spec = spec
         # Адрес и учётка — описание доступа (`accesses[]`), его берут при КАЖДОМ запросе:
@@ -158,6 +159,7 @@ class PolledDevice:
         self._request = request
         self._perform = perform
         self._on_change = on_change
+        self._env = env
         self.values: dict[str, Any] = {}
         self.available = False
         self.why = ""
@@ -167,7 +169,7 @@ class PolledDevice:
 
     def start(self) -> None:
         if self._task is None or self._task.done():
-            self._task = asyncio.ensure_future(self._loop())
+            self._task = spawn(self._env, self._loop(), f"mega_home polled {self.spec.id}")
 
     async def shutdown(self) -> None:
         task, self._task = self._task, None

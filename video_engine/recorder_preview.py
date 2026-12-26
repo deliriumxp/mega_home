@@ -20,6 +20,7 @@ import re
 import threading
 import time
 from bisect import bisect_right
+from collections import deque
 from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -313,6 +314,11 @@ class PreviewMuxer:
         rf_cls = getattr(getattr(getattr(av, "video", None), "reformatter", None), "VideoReformatter", None)
         self._rf: Any = rf_cls() if callable(rf_cls) else None
         self._reset_list = True
+        self._cond = threading.Condition()
+        self._queue: deque[tuple[Any | None, float]] = deque(maxlen=2)
+        self._last_enqueued = 0.0
+        self._closed = False
+        self._worker: threading.Thread | None = None
 
     def _open_segment(self, now_wall: float) -> None:
         self._dir.mkdir(parents=True, exist_ok=True)
@@ -364,10 +370,47 @@ class PreviewMuxer:
                 pass
         self._container = self._stream = self._seg_path = None
 
+    def _ensure_worker(self) -> None:
+        if self._worker is None:
+            self._worker = threading.Thread(target=self._run_worker, name="preview-mux", daemon=True)
+            self._worker.start()
+
+    def _run_worker(self) -> None:
+        while True:
+            with self._cond:
+                while not self._queue and not self._closed:
+                    self._cond.wait()
+                if not self._queue and self._closed:
+                    return
+                frame, now_wall = self._queue.popleft()
+            try:
+                self._encode_one(frame, now_wall)
+            except Exception:  # noqa: BLE001 — кодирование превью не должно ронять поток
+                pass
+
     def push(self, frame: Any | None, now_wall: float) -> None:
-        """Записать кадр превью не чаще `fps`; при `frame=None` в длинном GOP дублирует последний I-кадр."""
-        if self._last_at > 0.0 and now_wall - self._last_at < (1.0 / self._fps) * 0.95:
+        """Поставить кадр в ограниченную очередь (drop-oldest), не блокируя `demux()` декодера."""
+        if self._closed:
             return
+        if self._last_enqueued > 0.0 and now_wall - self._last_enqueued < (1.0 / self._fps) * 0.95:
+            return
+        if frame is None:
+            with self._cond:
+                if self._queue or self._last_yuv is None:
+                    return
+                self._last_enqueued = now_wall
+                self._queue.append((None, now_wall))
+                self._cond.notify()
+            self._ensure_worker()
+            return
+        self._last_enqueued = now_wall
+        with self._cond:
+            self._queue.append((frame, now_wall))
+            self._cond.notify()
+        self._ensure_worker()
+
+    def _encode_one(self, frame: Any | None, now_wall: float) -> None:
+        """Записать один кадр превью; при `frame=None` в длинном GOP дублирует последний I-кадр."""
         if frame is not None:
             if self._rf is not None and type(frame).__module__.startswith("av."):
                 try:
@@ -395,4 +438,12 @@ class PreviewMuxer:
         self._last_pts, self._last_at = pts, now_wall
 
     def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._queue.clear()
+            self._cond.notify_all()
+        worker, self._worker = self._worker, None
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=5.0)
+        self._last_yuv = None
         self._close_segment(time.time(), record_list=True)

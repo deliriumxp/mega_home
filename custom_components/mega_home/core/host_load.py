@@ -270,10 +270,13 @@ class HostLoad:
         _owned_inside.clear()
         self._busy = True
         try:
-            if owned:
-                sample = await self.env.run(self.measure, owners, inside, None, owned)
-            else:
-                sample = await self.env.run(self.measure, owners, inside)
+            sample = await (self.env.run(self.measure, owners, inside, None, owned) if owned else self.env.run(self.measure, owners, inside))
+        except BaseException:
+            for k, v in inside.items():
+                _inside[k] = _inside.get(k, 0.0) + v
+            for k, v in owned.items():
+                _owned_inside[k] = _owned_inside.get(k, 0.0) + v
+            raise
         finally:
             self._busy = False
         if sample is not None:

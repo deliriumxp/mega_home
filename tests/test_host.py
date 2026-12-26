@@ -127,3 +127,16 @@ def test_миграция_кэша_сливает_файлы_и_не_удаля�
     monkeypatch.setattr(host_mod.shutil, "move", boom)
     host_mod.migrate_cache_dir(legacy2, target2)
     assert (legacy2 / "bundle").read_bytes() == b"data"
+
+
+def test_close_отменяет_отложенные_таймеры_json_store(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        host = PlainHost(tmp_path)
+        store = host.store("delayed")
+        store.async_delay_save(lambda: {"ok": True}, 10.0)
+        assert store._delayed is not None  # noqa: SLF001
+        handle = store._delayed  # noqa: SLF001
+        await host.close()
+        assert handle.cancelled() and store._delayed is None  # noqa: SLF001
+
+    asyncio.run(scenario())

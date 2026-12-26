@@ -51,9 +51,13 @@ def _clamp_round(val: float, spec: dict[str, Any]) -> int | float:
     return int(val) if val.is_integer() else val
 
 
-def _format_num(value: float, spec: dict[str, Any]) -> str:
-    val = float(_clamp_round(0.0 if abs(value) < 1e-12 else value, spec))
-    r = spec.get("round")
+def _format_num(value: float, spec: dict[str, Any] | int | None) -> str:
+    if isinstance(spec, dict):
+        val, r = float(_clamp_round(0.0 if abs(value) < 1e-12 else value, spec)), spec.get("round")
+    else:
+        val, r = (0.0 if abs(value) < 1e-12 else value), spec
+        if isinstance(r, int) and not isinstance(r, bool):
+            val = round(val, r)
     if r is True or (isinstance(r, int) and not isinstance(r, bool) and r <= 0):
         return str(int(val))
     if isinstance(r, int) and not isinstance(r, bool):
@@ -102,20 +106,11 @@ def _compile_devices(prefix: str, raw_devices: Any) -> dict[str, _DeviceSpec]:
             cmd = raw_c.get("command") if isinstance(raw_c.get("command"), dict) else None
             meta = raw_c.get("meta") if isinstance(raw_c.get("meta"), dict) else {}
             base = f"{prefix}/{dev_id}/controls/{name}"
-            ctrls.append(
-                _ControlSpec(
-                    dev_id,
-                    name,
-                    eid,
-                    json.dumps(meta, ensure_ascii=False, separators=(",", ":")),
-                    st,
-                    cmd,
-                    base,
-                    f"{base}/meta",
-                    f"{base}/meta/error",
-                    f"{base}/on" if cmd is not None else None,
-                )
-            )
+            meta_json = json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
+            ctrls.append(_ControlSpec(
+                dev_id, name, eid, meta_json, st, cmd, base, f"{base}/meta",
+                f"{base}/meta/error", f"{base}/on" if cmd is not None else None,
+            ))
         if ctrls:
             db = f"{prefix}/{dev_id}"
             out[dev_id] = _DeviceSpec(dev_id, str(raw_dev.get("title") or dev_id), f"{db}/meta", f"{db}/meta/error", tuple(ctrls))
@@ -155,9 +150,7 @@ class MqttExporter:
     """Клиент MQTT 3.1.1, экспортирующий сущности `StateSource` в системный брокер (mosquitto)."""
 
     def __init__(self, env: Host, source: StateSource) -> None:
-        self._env, self._source = env, source
-        self._target: tuple[str, int, str, str, str] | None = None
-        self._actor = "MQTT"
+        self._env, self._source, self._target, self._actor = env, source, None, "MQTT"
         self._devices: dict[str, _DeviceSpec] = {}
         self._by_entity: dict[str, list[_ControlSpec]] = {}
         self._by_cmd_topic: dict[str, _ControlSpec] = {}
@@ -170,8 +163,10 @@ class MqttExporter:
         self._client: MqttClient | None = None
         self._runner: asyncio.Task[None] | None = None
         self._cmd_tasks: set[asyncio.Task[None]] = set()
-        self._synced = False
-        self._stopping = False
+        self._synced = self._stopping = False
+
+    def _restart(self, old_topics: list[str]) -> None:
+        self._env.spawn(self._restart_client(old_topics), "mega_home_mqtt_export")
 
     def apply(self, config: dict[str, Any] | None) -> None:
         """Применить раздел `house.mqttExport` конфига менеджера."""
@@ -209,11 +204,11 @@ class MqttExporter:
             self._outbox.clear()
             self._refresh_all_retained(enqueue=False)
             self._target = new_target
-            self._env.spawn(self._restart_client(old_retained), "mega_home_mqtt_export")
+            self._restart(old_retained)
         else:
             self._refresh_all_retained(enqueue=True)
             if self._runner is None or self._runner.done():
-                self._env.spawn(self._restart_client([]), "mega_home_mqtt_export")
+                self._restart([])
 
     def _schedule_disable(self) -> None:
         old = list(self._retained)
@@ -242,10 +237,8 @@ class MqttExporter:
         await self._stop_runner()
 
     def _lifecycle_lock(self) -> asyncio.Lock:
-        lock = getattr(self, "_lock", None)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._lock = lock
+        if (lock := getattr(self, "_lock", None)) is None:
+            lock = self._lock = asyncio.Lock()
         return lock
 
     async def _stop_runner(self) -> None:
@@ -259,15 +252,18 @@ class MqttExporter:
         if runner is not None:
             await asyncio.gather(runner, return_exceptions=True)
 
+    async def _publish_batch(self, client: MqttClient, items: list[tuple[str, bytes, bool]]) -> None:
+        for idx, (topic, data, retain) in enumerate(items):
+            await client.publish(topic, data, qos=0, retain=retain)
+            if (idx + 1) % YIELD_EVERY == 0:
+                await asyncio.sleep(0)
+
     async def _clear_remote(self, client: MqttClient | None, topics: list[str]) -> None:
         self._synced = False
         if client is None or client.closed.is_set() or not topics:
             return
         try:
-            for idx, topic in enumerate(topics):
-                await client.publish(topic, b"", qos=0, retain=True)
-                if (idx + 1) % YIELD_EVERY == 0:
-                    await asyncio.sleep(0)
+            await self._publish_batch(client, [(t, b"", True) for t in topics])
         except MqttError:
             pass
 
@@ -293,10 +289,8 @@ class MqttExporter:
         host, port, user, password, prefix = target
         attempt = 0
         while not self._stopping and self._target == target:
-            sync_topic = f"{prefix}/_sync"
-            sync_token = token_hex(8).encode("ascii")
-            sync_done = asyncio.Event()
-            broker_retained: dict[str, bytes] = {}
+            sync_topic, sync_token = f"{prefix}/_sync", token_hex(8).encode("ascii")
+            sync_done, broker_retained = asyncio.Event(), {}
             self._synced = False
 
             def on_message(topic: str, data: bytes, retained: bool) -> None:
@@ -314,12 +308,8 @@ class MqttExporter:
                     task.add_done_callback(self._cmd_tasks.discard)
 
             client = MqttClient(
-                host,
-                port,
-                user,
-                password,
-                client_id=f"mega_home-export-{token_hex(4)}",
-                on_message=on_message,
+                host, port, user, password,
+                client_id=f"mega_home-export-{token_hex(4)}", on_message=on_message,
             )
             self._client = client
             try:
@@ -343,19 +333,10 @@ class MqttExporter:
 
                 # Выгружаем только отличия: устаревшие темы гасим пустым retained, неизменённые не трогаем.
                 snap = dict(self._retained)
-                sent = 0
-                for stale in list(broker_retained):
-                    if stale not in snap:
-                        await client.publish(stale, b"", qos=0, retain=True)
-                        sent += 1
-                        if sent % YIELD_EVERY == 0:
-                            await asyncio.sleep(0)
-                for topic, data in snap.items():
-                    if broker_retained.get(topic, b"") != data:
-                        await client.publish(topic, data, qos=0, retain=True)
-                        sent += 1
-                        if sent % YIELD_EVERY == 0:
-                            await asyncio.sleep(0)
+                diff = [(t, b"", True) for t in list(broker_retained) if t not in snap] + [
+                    (t, data, True) for t, data in snap.items() if broker_retained.get(t, b"") != data
+                ]
+                await self._publish_batch(client, diff)
 
                 await self._pump_outbox(client)
             except asyncio.CancelledError:
@@ -382,16 +363,14 @@ class MqttExporter:
             while self._outbox and not client.closed.is_set():
                 topic, data, retain = self._outbox.popleft()
                 await client.publish(topic, data, qos=0, retain=retain)
-                sent += 1
-                if sent % YIELD_EVERY == 0:
+                if (sent := sent + 1) % YIELD_EVERY == 0:
                     await asyncio.sleep(0)
             if client.closed.is_set():
                 return
             self._outbox_ev.clear()
             if self._outbox:
                 continue
-            w_out = asyncio.ensure_future(self._outbox_ev.wait())
-            w_cls = asyncio.ensure_future(client.closed.wait())
+            w_out, w_cls = asyncio.ensure_future(self._outbox_ev.wait()), asyncio.ensure_future(client.closed.wait())
             _, pending = await asyncio.wait((w_out, w_cls), return_when=asyncio.FIRST_COMPLETED)
             for p in pending:
                 p.cancel()

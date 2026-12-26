@@ -6,7 +6,8 @@ import asyncio
 import time
 from typing import TYPE_CHECKING, Any
 
-from . import face, face_quality, host_load, nn
+from . import face, face_quality, inference_pool, nn
+from .analytics_watch import AnalyticsWatch
 from .const import LOGGER
 from .live_boxes import BoxTracker, box_iou, center_dist, keep_named_boxes
 
@@ -26,22 +27,16 @@ def _box_near(a: list[float], b: list[float], pad_x: float, pad_y: float) -> boo
     return a[0] < b[0] + b[2] + px and a[0] + a[2] > b[0] - px and a[1] < b[1] + b[3] + py and a[1] + a[3] > b[1] - py
 
 
-class FaceWatch:
+class FaceWatch(AnalyticsWatch):
     def __init__(self, pipe: CameraPipeline) -> None:
-        self.pipe = pipe
         params = pipe.plan.detect.params if pipe.plan.detect else {}
         cfg = _face_cfg(params)
+        self._init_watch(pipe, auto_rate=bool((cfg.get("auto") if isinstance(cfg, dict) and "auto" in cfg else params.get("auto"))))
         self.tune = face.tune_of(cfg) if cfg is not None else None
-        self.auto_rate = bool((cfg.get("auto") if isinstance(cfg, dict) and "auto" in cfg else params.get("auto")))
         self.hi_res = bool(cfg.get("hiRes")) if cfg is not None else False
         self.threshold = self.tune.threshold if self.tune is not None else None
         # Зоны исключения движения не режут лица: дальний фон уже отсечён, а головы у прохода его перекрывают.
         self.mask = cfg.get("mask") if cfg is not None else None
-        self.task: asyncio.Task[None] | None = None
-        self.until = 0.0
-        self._live_until = 0.0
-        self._motion_at = -1e9
-        self._motion_boxes: list[tuple[float, list[list[float]]]] = []
         self._strong_boxes: list[tuple[list[float], float]] = []
         self._had_raw_boxes = False
         self._tracker = BoxTracker()
@@ -63,35 +58,22 @@ class FaceWatch:
     def _wake(self, now: float) -> None:
         if self.tune is None:
             return
-        self.until = max(self.until, now + self.tune.tail_s)
+        self._extend_until(now, self.tune.tail_s)
         if self.task is None:
             self.task = asyncio.create_task(self._run(now, self.tune))
 
     def pulse(self, boxes: list[list[float]] | None = None) -> None:
         if self.tune is None:
             return
-        now = asyncio.get_running_loop().time()
-        self._motion_at = now
-        if boxes:
-            cutoff = now - 2.0
-            self._motion_boxes = [(t, bs) for t, bs in self._motion_boxes if t >= cutoff]
-            self._motion_boxes.append((now, boxes))
-        self._wake(now)
+        self._record_motion_boxes(asyncio.get_running_loop().time(), boxes, 2.0)
+        self._wake(self._motion_at)
 
     def watch(self, live_until: float) -> None:
         if self.tune is None:
             return
-        self._live_until = max(self._live_until, live_until)
-        try:
-            now = asyncio.get_running_loop().time()
-        except RuntimeError:
-            return
-        self._wake(now)
-
-    def _notify_live(self) -> None:
-        notify = getattr(self.pipe, "note_live_change", None)
-        if notify is not None:
-            notify()
+        now = self._touch_live(live_until)
+        if now is not None:
+            self._wake(now)
 
     def _leave(self, pid: str) -> None:
         self.names.pop(pid)
@@ -142,13 +124,13 @@ class FaceWatch:
         if shot is not None:
             self._hi_res_ready = shot
 
-    async def _next_shot(self, loop: asyncio.AbstractEventLoop) -> tuple[bytes, float] | None:
+    async def _next_shot(self, loop: asyncio.AbstractEventLoop) -> tuple[Any, float] | None:
         if not self.hi_res:
-            return self.pipe.latest()
+            return self._local_frame()
         if self._hi_res_ready is not None:
             ready, self._hi_res_ready = self._hi_res_ready, None
             return ready
-        local = self.pipe.latest()
+        local = self._local_frame()
         if self._hi_res_slow and local is not None:
             if self._hi_res_task is None:
                 self._hi_res_task = asyncio.create_task(self._prefetch_hi_res())
@@ -161,9 +143,7 @@ class FaceWatch:
 
     def close(self) -> None:
         self._cancel_hi_res()
-        if self.task is not None:
-            self.task.cancel()
-            self.task = None
+        self._cancel_task()
         had_names = bool(self.names)
         for pid in list(self.names):
             self._leave(pid)
@@ -239,14 +219,14 @@ class FaceWatch:
                 shot = await self._next_shot(loop)
                 if shot and shot[1] != last_stamp and time.time() - shot[1] < max(tune.tail_s, 5.0):
                     raw, last_stamp = shot
-                    async with rec.face_sem:
+                    async with inference_pool.acquire_slot(rec, inference_pool.PRIO_BG, getattr(rec, "face_sem", None)):
                         began = loop.time()
                         if getattr(face.recognize_jpeg, "_supports_tracked", False):
                             tracked = self._tracked_state(began, tune)
-                            result = await rec.env.run(face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune, tracked)
+                            result = await inference_pool.run_nn(rec, face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune, tracked)
                         else:
-                            result = await rec.env.run(face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune)
-                    host_load.spent(f"face:{self.pipe.plan.id}", float(result.get("spent") or 0.0))
+                            result = await inference_pool.run_nn(rec, face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune)
+                    self._spent("face", result.get("spent"))
                     had_face = self._observe(np, result, last_stamp, began)
                     checked_after_motion = began >= self._motion_at
                     if had_face:
@@ -268,9 +248,7 @@ class FaceWatch:
                     step = max(tune.step_s, tune.idle_step_s)
                 else:
                     step = tune.burst_step_s if began - start < tune.burst_s else tune.step_s
-                scale_fn = getattr(rec, "rate_scale", None)
-                rate_mult = float(scale_fn("live" if watching else "priority", auto=self.auto_rate)) if scale_fn is not None else 1.0
-                step *= rate_mult
+                step *= self._rate_scale("live" if watching else "priority")
                 deadline = began + step if watching else min(self.until, began + step)
                 await asyncio.sleep(max(0.0, deadline - loop.time()))
         except Exception as err:  # noqa: BLE001

@@ -21,6 +21,9 @@ import json
 import re
 import socket
 import ssl
+import time
+import weakref
+from collections import OrderedDict
 from typing import Any
 from urllib.parse import quote, unquote
 
@@ -451,6 +454,36 @@ async def client_for(call: dict[str, Any]) -> aiohttp.ClientSession:
     """Сессия aiohttp под разобранный вызов (`prepare_http`): соединитель — `connector_for`."""
     return aiohttp.ClientSession(connector=await connector_for(call["host"], call["port"], call["tls"], call.get("tlsPayload")))
 
+POOL_MAX, POOL_TTL_S = 32, 60.0
+_POOLS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, OrderedDict[tuple[Any, ...], tuple[aiohttp.ClientSession, float]]] = weakref.WeakKeyDictionary()
+
+async def _pooled_session(call: dict[str, Any]) -> aiohttp.ClientSession:
+    """Переиспользуемая сессия с ограничением по `(host, port, tls, tlsPayload)` и TTL (DNS pinning)."""
+    loop = asyncio.get_running_loop()
+    pool = _POOLS.setdefault(loop, OrderedDict())
+    key = (call["host"], call["port"], bool(call["tls"]), json.dumps(call.get("tlsPayload") or {}, sort_keys=True, separators=(",", ":")))
+    now = time.monotonic()
+    if (entry := pool.get(key)) is not None:
+        if not entry[0].closed and now - entry[1] < POOL_TTL_S:
+            pool.move_to_end(key)
+            return entry[0]
+        pool.pop(key, None)
+        if not entry[0].closed:
+            await entry[0].close()
+    sess = await client_for(call)
+    pool[key] = (sess, now)
+    while len(pool) > POOL_MAX:
+        old = pool.popitem(last=False)[1][0]
+        if not old.closed:
+            await old.close()
+    return sess
+
+async def async_close_pool() -> None:
+    """Закрыть все кэшированные HTTP-сессии текущего цикла событий."""
+    for sess, _ in (_POOLS.pop(asyncio.get_running_loop(), None) or {}).values():
+        if not sess.closed:
+            await sess.close()
+
 async def http_send(
     session: aiohttp.ClientSession, call: dict[str, Any], timeout: aiohttp.ClientTimeout
 ) -> aiohttp.ClientResponse:
@@ -508,17 +541,11 @@ async def _http_raw(payload: dict[str, Any], session: Any = None) -> tuple[int, 
     )
     try:
         timeout = aiohttp.ClientTimeout(total=call["timeout"])
-        if reuse:
-            async with await http_send(session, call, timeout) as response:
-                raw = await _read_all(response)
-                headers = {str(k): str(v) for k, v in response.headers.items()}
-                status = response.status
-        else:
-            async with await client_for(call) as own_session:
-                async with await http_send(own_session, call, timeout) as response:
-                    raw = await _read_all(response)
-                    headers = {str(k): str(v) for k, v in response.headers.items()}
-                    status = response.status
+        target_session = session if reuse else await _pooled_session(call)
+        async with await http_send(target_session, call, timeout) as response:
+            raw = await _read_all(response)
+            headers = {str(k): str(v) for k, v in response.headers.items()}
+            status = response.status
     except (aiohttp.ClientError, asyncio.TimeoutError) as err:
         raise OpError(_reason(err), 502) from err
     return status, headers, raw

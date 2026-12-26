@@ -58,7 +58,8 @@ class MegaHomeCoordinator(HomeRuntimeMixin, DataUpdateCoordinator[dict[str, Any]
             if self.data and version == self.data.get("version"):
                 await self._async_sync_bundle()
                 await self.async_sync_packages()
-                self._apply_devices(self.data)
+                if self._applied_version != version:
+                    self._apply_devices(self.data)
                 await self._async_sync_agent()
                 self._on_success()
                 return self.data

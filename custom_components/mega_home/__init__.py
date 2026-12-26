@@ -13,7 +13,7 @@ from homeassistant.helpers.typing import ConfigType
 
 from . import wb_local
 from .coordinator import MegaHomeConfigEntry, MegaHomeCoordinator
-from .core import go2rtc_embed, services
+from .core import connect, go2rtc_embed, services
 from .core.api import ManagerAuthError, ManagerClient
 from .core.const import (
     CONF_MANAGER_URL,
@@ -225,3 +225,4 @@ async def _async_stop_processes(coordinator: MegaHomeCoordinator) -> None:
         await coordinator.mqtt_export.async_stop()
     if getattr(coordinator, "host_load", None) is not None:
         await coordinator.host_load.async_stop()
+    await connect.async_close_pool()

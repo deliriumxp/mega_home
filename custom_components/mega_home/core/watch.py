@@ -30,6 +30,7 @@ from typing import Any
 from . import ops
 from .const import LOGGER
 from .events import StateStream
+from .host import spawn
 from .ops_base import dumps
 
 
@@ -57,10 +58,11 @@ class LinkWatch:
         phone needs the whole house. The manager keeps no copy of it on purpose —
         it is a postman, not a cache (`docs/remote-access.md`).
         """
+        env = getattr(self._coordinator, "env", None)
         if self._task is not None:
-            self._snapshots.add(asyncio.ensure_future(self._snapshot()))
+            self._snapshots.add(spawn(env, self._snapshot(), "mega_home_watch_snapshot"))
             return
-        self._task = asyncio.ensure_future(self._pump())
+        self._task = spawn(env, self._pump(), "mega_home_watch")
 
     def stop(self) -> None:
         if self._task is not None:

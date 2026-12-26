@@ -680,3 +680,98 @@ def test_standalone_не_создаёт_хранилища_видео_и_не_ш
         await coord.env.close()
 
     asyncio.run(run())
+
+
+def test_video_bridge_приоритет_config_и_stop_и_переподключение_и_уровень_stdout(tmp_path: Path, caplog) -> None:
+    import logging
+
+    env = PlainHost(tmp_path / "storage")
+    reconnect_worker = """
+import asyncio, json, os, sys
+from aiohttp import web
+
+async def main():
+    stop = asyncio.Event()
+    conns = 0
+    received = []
+    app = web.Application()
+    async def bridge(req):
+        nonlocal conns
+        conns += 1
+        ws = web.WebSocketResponse()
+        await ws.prepare(req)
+        await ws.send_json({"t": "state", "state": {"enabled": False, "conns": conns, "pid": os.getpid(), "cfgs": len(received)}, "signals": {}})
+        async for msg in ws:
+            if msg.type == web.WSMsgType.TEXT:
+                data = json.loads(msg.data)
+                if data.get("t") == "config":
+                    received.append(data.get("config"))
+                    await ws.send_json({"t": "state", "state": {"enabled": False, "conns": conns, "pid": os.getpid(), "cfgs": len(received)}, "signals": {}})
+                    if conns == 1 and data.get("config", {}).get("dropOnce"):
+                        await ws.close()
+                        break
+                elif data.get("t") == "stop":
+                    stop.set()
+                    break
+        await ws.close()
+        return ws
+    app.router.add_get("/_bridge", bridge)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = int(runner.addresses[0][1])
+    sys.stdout.write("stdout noise line\\n")
+    sys.stdout.write(json.dumps({"ready": True, "port": port}) + "\\n")
+    sys.stdout.flush()
+    sys.stderr.write("stderr warn line\\n")
+    sys.stderr.flush()
+    await stop.wait()
+    await runner.cleanup()
+
+asyncio.run(main())
+""".encode("utf-8")
+    _stage_dir(
+        env.cache_path("mega_home_video") / "v1-rc",
+        "video_engine/worker.py",
+        {"video_engine/__init__.py": b"", "video_engine/worker.py": reconnect_worker},
+    )
+
+    async def no_manifest() -> dict[str, Any]:
+        raise ManagerError("unused")
+    async def no_file(_path: str) -> bytes:
+        raise ManagerError("unused")
+    video_store = PackageStore(env, no_manifest, no_file, dirname="mega_home_video", marker="video_engine/worker.py", max_files=20, max_total_bytes=1024 * 1024)
+    models_store = PackageStore(env, no_manifest, no_file, dirname="mega_home_models", marker="models.json", max_files=20, max_total_bytes=1024 * 1024)
+
+    async def run() -> None:
+        await video_store.async_load()
+        bridge = VideoBridge(env, video_store, models_store, lambda _cb: lambda: None)
+        try:
+            with caplog.at_level(logging.WARNING):
+                bridge.apply({"video": {"enabled": False}, "v": 1})
+                await _wait_until(lambda: bridge.state().get("conns") == 1 and bridge.state().get("cfgs") == 1, timeout=10.0)
+                first_pid = bridge.state()["pid"]
+                # Неизменённый конфиг (с другим порядком ключей) повторно не отправляется.
+                bridge.apply({"v": 1, "video": {"enabled": False}})
+                await asyncio.sleep(0.15)
+                assert bridge.state()["cfgs"] == 1
+                # Обрыв WS: воркер остаётся жив, мост переподключается к тому же PID и пересылает свежий config.
+                bridge.apply({"video": {"enabled": False}, "dropOnce": True})
+                await _wait_until(lambda: bridge.state().get("conns") == 2 and bridge.state().get("cfgs") >= 2, timeout=10.0)
+                assert bridge.state()["pid"] == first_pid
+                # Приоритет config и stop над потоком событий > MAX_OUTBOX.
+                for idx in range(300):
+                    bridge._on_host_event({"i": idx})  # noqa: SLF001
+                bridge.apply({"video": {"enabled": False}, "v": 2})
+                for idx in range(300):
+                    bridge._on_host_event({"j": idx})  # noqa: SLF001
+                await _wait_until(lambda: bridge.state().get("cfgs") >= 3, timeout=10.0)
+        finally:
+            await bridge.async_stop()
+            await env.close()
+        warns = [r.message for r in caplog.records if "video_engine:" in r.message]
+        assert any("stderr warn line" in m for m in warns)
+        assert not any("stdout noise line" in m for m in warns)
+
+    asyncio.run(run())

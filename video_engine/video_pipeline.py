@@ -39,6 +39,7 @@ from .proc_runner import ProcessRunner, Refused
 from .recorder_preview import PreviewSink
 from .recorder_sink import RAM_DIR, RecordSink
 from .recorder_spec import cached_which
+from .video_pipeline_live import PipelineLiveMixin
 from .video_reader import ReaderFds, ReaderSpec, discard_stream, pipe_reader, reader_command, reader_plan, rtsp_locked
 from .video_spec import CameraPlan, record_spec
 
@@ -62,7 +63,7 @@ GO2RTC_TIMEOUT = aiohttp.ClientTimeout(total=10)
 LOCKED_RETRY_S = 1800
 
 
-class CameraPipeline:
+class CameraPipeline(PipelineLiveMixin):
     def __init__(self, recorder: Recorder, plan: CameraPlan, cache_root: Path) -> None:
         self.rec, self.plan = recorder, plan
         self.cache = cache_root / plan.id
@@ -120,82 +121,6 @@ class CameraPipeline:
             self.plan.id, rec_kinds, pose_model=self.poses.model_variant if self.poses.bg_enabled else None,
         )
 
-    def latest(self) -> tuple[bytes, float] | None:
-        return self.frame.jpeg()
-
-    def latest_raw(self) -> tuple[Any, float] | None:
-        return self.frame.rgb()
-
-    def fresh_frame(self) -> tuple[Any, float, float] | None:
-        """Самый свежий декодированный `AvFrameRef` с метками `(ref, wall_ts, mono_ts)`."""
-        for reader in self._av_readers.values():
-            got = reader.latest_ref()
-            if got is not None:
-                return got[0], got[1], got[0].captured_at
-        return None
-
-    def recent_person_boxes(self, max_age_s: float = 0.35) -> list[list[float]] | None:
-        if not self._people_enabled:
-            return None
-        now = time.monotonic()
-        if now - self._person_boxes_at > max_age_s:
-            return None
-        return self._person_tracker.current(now) or None
-
-    async def hi_res_jpeg(self, timeout_s: float = 3.0) -> tuple[bytes, float] | None:
-        """Свежий кадр основного потока по событию (каскад: sub 24/7 + main по движению для номеров/дальних лиц).
-
-        Берёт I-frame из уже открытого в go2rtc потока `main` без постоянного декодера и без второго подключения
-        к камере; при недоступности или на однопоточной камере — мгновенный откат на `latest()`.
-        """
-        main = self.plan.streams.get("main")
-        if main is None or self.plan.detect is None or self.plan.detect.stream == "main":
-            return self.latest()
-        now_mono = time.monotonic()
-        cached = self._hi_res_cache
-        if cached is not None and now_mono - cached[2] < 0.3:
-            return cached[0], cached[1]
-        url = f"http://127.0.0.1:{API_PORT}/api/frame.jpeg?src={quote(main.name, safe='')}"
-        try:
-            async with self.rec.env.session().get(url, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
-                if resp.status < 300:
-                    raw = await resp.read()
-                    if raw:
-                        now_wall = time.time()
-                        self._hi_res_cache = (raw, now_wall, time.monotonic())
-                        return raw, now_wall
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            pass
-        return self.latest()
-
-    def motion_changed(self, on: bool, at: float) -> None:
-        if self.record is not None:
-            self.record.motion(on, at)
-
-    def motion_boxes(self, boxes: list[tuple[int, int, int, int]]) -> None:
-        if not boxes or (not self.plates.enabled and not self.poses.available and self.faces.threshold is None):
-            return
-        norm = [
-            [round(float(x) / motion.WIDTH, 4), round(float(y) / motion.HEIGHT, 4),
-             round(float(r - x) / motion.WIDTH, 4), round(float(b - y) / motion.HEIGHT, 4)]
-            for x, y, r, b in boxes if r > x and b > y
-        ]
-        if norm:
-            if self.plates.enabled:
-                self.plates.pulse(norm)
-            if self.poses.available:
-                self.poses.pulse(norm)
-            if self.faces.threshold is not None:
-                self.faces.pulse(norm)
-
-    def share(self, at: float, value: float) -> None:
-        self.activity.note(at, value)
-        self.faces.pulse()
-        self.plates.pulse()
-        self.custom_objs.pulse()
-        if self.poses.bg_enabled:
-            self.poses.pulse()
-
     def emit(self, event: str, data: dict[str, Any], file: tuple[str, bytes] | None) -> None:
         # `local` — запись по движению и лента внутри дома видят событие без менеджера.
         # Камеры с собственным архивом хранят снимки и лица там (`RecordSink`); общую полку
@@ -234,123 +159,6 @@ class CameraPipeline:
             if self.record is not None:
                 ago = max(0.0, float(data.get("ago") or 0.0))
                 self.record.events.unlabel(event, time.time() - ago)
-
-    def object_best(self, label: str, value: float, picture: bytes | None) -> None:
-        if self.record is not None:
-            self.record.events.update_best(label, picture, value)
-        elif picture and label in self._active_frames:
-            update = getattr(self.rec, "update_file", None)
-            if update is not None:
-                update(self._active_frames[label], ("image/jpeg", picture))
-
-    def person_shot(self, picture: bytes) -> None:
-        if self.record is not None:
-            self.record.events.update_picture("person", picture)
-
-    def person_score(self, value: float) -> None:
-        if self.record is not None:
-            self.record.events.note_score("person", value)
-
-    @property
-    def live_seq(self) -> int:
-        return self._live_seq
-
-    def note_live_change(self) -> None:
-        self._live_seq += 1
-        ev, self._live_wakeup = self._live_wakeup, None
-        if ev is not None:
-            ev.set()
-
-    def person_present(self) -> bool:
-        return bool(self._person_tracker.current(time.monotonic()))
-
-    def _wall_from_mono(self, captured_at: float) -> float:
-        if captured_at <= 0.0:
-            return time.time()
-        lag = min(max(0.0, time.monotonic() - captured_at), 2.0)
-        return time.time() - lag
-
-    def note_pose_analytics(self, pose_items: list[dict[str, Any]], captured_at: float) -> None:
-        """Записать сырые позы (или их уход) в трек аналитики со временем захвата кадра."""
-        if not self.poses.bg_enabled or "pose" not in self.analytics.recorded_kinds:
-            return
-        self.analytics.note_poses(self._wall_from_mono(captured_at), pose_items)
-
-    def note_face_analytics(self, boxes: list[list[float]], faces: list[dict[str, Any]], at_s: float) -> None:
-        if self.faces.threshold is None or "face" not in self.analytics.recorded_kinds:
-            return
-        self.analytics.note_faces(at_s, boxes, faces)
-
-    def note_plate_analytics(self, boxes: list[list[float]], plates: list[dict[str, Any]], at_s: float) -> None:
-        if not self.plates.enabled or "plate" not in self.analytics.recorded_kinds:
-            return
-        self.analytics.note_plates(at_s, boxes, plates)
-
-    def touch_live_watch(self, *, pose: bool = False, pose_model: str | None = None) -> None:
-        self._live_until = time.monotonic() + self._live_watch_s
-        self.faces.watch(self._live_until)
-        self.plates.watch(self._live_until)
-        if pose:
-            self.poses.watch(self._live_until, model=pose_model)
-
-    async def wait_live(self, after: int, timeout: float) -> None:
-        if after != self._live_seq or timeout <= 0.0:
-            return
-        ev = self._live_wakeup
-        if ev is None:
-            ev = asyncio.Event()
-            self._live_wakeup = ev
-        try:
-            await asyncio.wait_for(ev.wait(), min(timeout, 3.0))
-        except asyncio.TimeoutError:
-            return
-
-    def person_boxes(self, boxes: list[tuple[float, float, float, float]]) -> None:
-        # Удержание датчика длится десятки секунд. У координат на видео свой срок и удержание пропусков.
-        norm = [
-            [round(float(x) / motion.WIDTH, 4), round(float(y) / motion.HEIGHT, 4),
-             round(float(r - x) / motion.WIDTH, 4), round(float(b - y) / motion.HEIGHT, 4)]
-            for x, y, r, b in boxes if r > x and b > y
-        ]
-        now = time.monotonic()
-        self._person_boxes_at = now
-        cap = max((getattr(lp, "last_person_captured_at", 0.0) for lp in self._loops.values()), default=0.0)
-        self._person_captured_at = (cap if cap > 0.0 else now) if norm else 0.0
-        if norm and self.poses.bg_enabled:
-            self.poses.pulse(None, now)
-        changed = self._person_tracker.update(norm, now, self._box_hold_s, self._box_ttl_s)
-        if self._people_enabled:
-            self.analytics.note_person(self._wall_from_mono(self._person_captured_at if norm else 0.0), norm)
-        if changed:
-            self.note_live_change()
-
-    def live_detect(self, *, watch: bool = False, pose: bool = False, pose_model: str | None = None) -> dict[str, Any]:
-        if watch:
-            self.touch_live_watch(pose=pose, pose_model=pose_model)
-        now = time.monotonic()
-        boxes = self._person_tracker.current(now)
-        pose_items = self.poses.live_items() if self.poses.available else []
-        pose_cap = self.poses.captured_at if pose_items else 0.0
-        person_age = int(round(max(0.0, now - self._person_captured_at) * 1000)) if (boxes and self._person_captured_at > 0.0) else None
-        pose_age = int(round(max(0.0, now - pose_cap) * 1000)) if pose_cap > 0.0 else None
-        return {
-            "seq": self._live_seq,
-            "person": self._person_active,
-            "personBox": boxes[0] if self._person_active and boxes else None,
-            **({"personBoxes": boxes} if self._people_enabled else {}),
-            **({"personAgeMs": person_age} if person_age is not None else {}),
-            **({"faceBoxes": self.faces.live_boxes()} if self.faces.threshold is not None else {}),
-            **({"plateBoxes": self.plates.live_boxes()} if self.plates.enabled else {}),
-            **({"poses": pose_items, "poseModel": self.poses.active_model(), "poseModels": self.poses.available_models()} if self.poses.available else {}),
-            **({"poseAgeMs": pose_age} if pose_age is not None else {}),
-            "faces": [
-                {"id": pid, "name": name, "box": self.faces.boxes.get(pid)}
-                for pid, name in self.faces.names.items()
-            ],
-            "plates": self.plates.live_items(),
-            **({"customObjects": self.custom_objs.live_items()} if self.custom_objs.enabled else {}),
-            "objects": sorted(self._active_objects),
-        }
 
     async def _restore(self) -> None:
         """Завести в go2rtc потоки камеры, которых там НЕТ (сняты, go2rtc перезапущен) или чей источник сменился.
@@ -520,6 +328,8 @@ class CameraPipeline:
             on_object_best=self.object_best, live_watch=lambda: time.monotonic() < self._live_until,
             detect_sem=getattr(self.rec, "detect_sem", None),
             live_detect_sem=getattr(self.rec, "live_detect_sem", None),
+            inference_budget=getattr(self.rec, "inference_budget", None),
+            io_run=getattr(getattr(self.rec, "env", None), "run", None),
             fresh_frame=lambda: (got[0] if (got := self.fresh_frame()) is not None else None),
             rate_scale=(lambda tier: self.rec.rate_scale(tier, auto=True)) if (params.get("auto") and hasattr(self.rec, "rate_scale")) else None,
             load_key=f"cam:{self.plan.id}:{spec.key}",
@@ -541,8 +351,24 @@ class CameraPipeline:
         queue: asyncio.Queue[tuple[float | None, list[Any], Any | None]] | None = None
         if spec.detect_fps is not None:
             run, _watch = await self._build_motion_loop(spec, loop, np)
-            queue = asyncio.Queue()
+            queue = asyncio.Queue(maxsize=video_av._MAX_QUEUE)
             self._consumers[spec.key] = [asyncio.ensure_future(self._av_frames(queue, run, spec.key))]
+
+        def _put_drop_old(item: tuple[float | None, list[Any], Any | None], q: Any = queue, r: Any = run) -> None:
+            if q is None:
+                return
+            if q.full():
+                try:
+                    dropped = q.get_nowait()
+                    if r is not None:
+                        r.note_motion(dropped[0], dropped[1])
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+
         self._progress[spec.key] = time.monotonic()
         params = self.plan.detect.params if self.plan.detect else None
         adaptive = video_av.tune_of(params)
@@ -550,9 +376,10 @@ class CameraPipeline:
             spec, self.rec.preview, adaptive, load_key=load_key, loop=loop, np=np,
             on_motion_frame=None,
             detector=run.detector if run is not None else None,
-            on_motion_result=(lambda s, bx, b, q=queue: q.put_nowait((s, bx, b))) if queue is not None else None,
+            on_motion_result=(lambda s, bx, b: _put_drop_old((s, bx, b))) if queue is not None else None,
             on_latest=self.frame.put_lazy if spec.latest else None,
             on_raw=self.frame.put_raw if spec.latest else None,
+            on_clear_lazy=self.frame.clear_lazy if spec.latest else None,
             on_progress=lambda: self._mark(spec.key),
             can_enqueue=(
                 lambda q=queue: q.qsize() < (video_av._MAX_LIVE_QUEUE if time.monotonic() < self._live_until else video_av._MAX_QUEUE)
@@ -657,6 +484,8 @@ class CameraPipeline:
 
     def _retire(self, key: str) -> None:
         self._av_readers.pop(key, None)
+        if not self._av_readers:
+            self.frame.clear_lazy()
         run = self._loops.pop(key, None)
         if run is not None:
             self.faces.close()

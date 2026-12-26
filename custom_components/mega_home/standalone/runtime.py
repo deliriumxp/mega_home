@@ -12,6 +12,7 @@ from typing import Any
 from aiohttp import web
 
 from .. import wb_local
+from ..core import connect
 from ..core.api import ManagerClient, ManagerError
 from ..core.const import DEFAULT_UPDATE_INTERVAL, LOGGER, MAX_UPDATE_INTERVAL
 from ..core.host import PlainHost
@@ -175,6 +176,7 @@ class StandaloneCoordinator(HomeRuntimeMixin):
             await self._runner.cleanup()
             self._runner = None
         await self.env.close()
+        await connect.async_close_pool()
         wb_local.unregister()
 
     async def async_request_refresh(self) -> bool:
@@ -192,7 +194,8 @@ class StandaloneCoordinator(HomeRuntimeMixin):
             version = await self.client.async_version()
             if self.data and version == self.data.get("version"):
                 await self._async_sync_bundle(enabled=self._web)
-                self._apply_devices(self.data)
+                if self._applied_version != version:
+                    self._apply_devices(self.data)
                 await self._async_sync_agent()
                 self._on_success()
                 return True

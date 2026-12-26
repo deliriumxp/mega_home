@@ -921,7 +921,7 @@ def test_пауза_отменяет_ждущую_перемотку(tmp_path: P
 
 
 def test_планирование_перемотки_выполняет_одну_общую_пробу_куска(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from video_engine import recorder_api
+    from video_engine import mkv_probe
     from video_engine.mkv_probe import SegmentProbe
 
     world = _World(tmp_path, monkeypatch)
@@ -933,7 +933,8 @@ def test_планирование_перемотки_выполняет_одну
         probe_calls.append(path)
         return SegmentProbe(has_video=True, video_start=0.0, has_audio=False, keyframes=(0.0, 2.0, 4.0), codec_known=True)
 
-    monkeypatch.setattr(recorder_api, "probe_segment", fake_probe)
+    monkeypatch.setattr(mkv_probe, "probe_segment", fake_probe)
+    monkeypatch.setattr(rs, "probe_segment", fake_probe)
 
     sid, _stream, start = asyncio.run(sessions.open("onvif-aa", BASE + 25))
     assert len(probe_calls) == 1

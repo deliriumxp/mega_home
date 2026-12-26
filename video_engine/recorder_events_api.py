@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
-from . import analytics_track, frame_analyze, host_load, nn, pose, recorder_events
+from . import analytics_track, frame_analyze, host_load, inference_pool, nn, pose, recorder_events
 
 if TYPE_CHECKING:
     from .recorder import Recorder
@@ -211,7 +211,7 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
             sid = request.query.get("sid", "")[:48]
             tkey = f"{cam or '_'}|{pose_variant}|{sid}"
         np = await recorder.env.run(nn.import_numpy)
-        sem = getattr(recorder, "analyze_sem", recorder.face_sem)
+        fallback_sem = getattr(recorder, "analyze_sem", getattr(recorder, "face_sem", None))
 
         async def _run_analyze() -> tuple[dict[str, Any], float, int]:
             tracker: frame_analyze.AnalyzeTracker | None = None
@@ -219,12 +219,17 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
                 tracker = analyze_trackers.pop(tkey, None)
                 if tracker is None:
                     while len(analyze_trackers) >= 24:
-                        evicted = next(iter(analyze_trackers))
+                        evicted = next(
+                            (k for k in list(analyze_trackers) if k != tkey and not ((lk := analyze_locks.get(k)) is not None and lk.locked())),
+                            None,
+                        )
+                        if evicted is None:
+                            break
                         analyze_trackers.pop(evicted, None)
                         analyze_locks.pop(evicted, None)
                     tracker = frame_analyze.AnalyzeTracker()
                 analyze_trackers[tkey] = tracker
-            async with sem:
+            async with inference_pool.acquire_slot(recorder, inference_pool.PRIO_HIGH, fallback_sem):
                 t0 = time.monotonic()
                 fn = functools.partial(
                     frame_analyze.analyze_jpeg, np, raw, kinds,
@@ -240,7 +245,7 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
                     video_ts=video_ts,
                     reset_tracker=reset_tracker,
                 )
-                data_res, spent_res = await recorder.env.run(fn)
+                data_res, spent_res = await inference_pool.run_nn(recorder, fn)
                 return data_res, spent_res, max(1, int(round((time.monotonic() - t0) * 1000)))
 
         try:

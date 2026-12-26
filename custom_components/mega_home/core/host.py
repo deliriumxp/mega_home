@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import time
+import weakref
 from collections.abc import Awaitable, Callable, Coroutine
 from datetime import timedelta
 from pathlib import Path
@@ -66,6 +67,13 @@ class KeyStore(Protocol):
 
 
 SAVE_PERIOD_S = 600.0
+
+
+def spawn(env: Any, coro: Coroutine[Any, Any, T], name: str) -> asyncio.Task[T]:
+    """Запустить фоновую задачу через `env.spawn`, либо в текущем цикле, если хозяина нет."""
+    if env is not None and hasattr(env, "spawn"):
+        return env.spawn(coro, name)
+    return asyncio.ensure_future(coro)
 
 
 class PeriodicSave:
@@ -172,6 +180,7 @@ class PlainHost:
         if session is not None:
             self._sessions[True] = session
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._stores: weakref.WeakSet[JsonStore] = weakref.WeakSet()
 
     def session(self, verify_ssl: bool = True) -> aiohttp.ClientSession:
         # ⚠ Сессия на хозяина, а не на вызов: сессия на вызов течёт сокетами.
@@ -199,7 +208,9 @@ class PlainHost:
         return self._root.joinpath("cache", *parts)
 
     def store(self, key: str, version: int = 1, *, private: bool = False) -> KeyStore:
-        return JsonStore(self.path(key), key, version, private=private)
+        store = JsonStore(self.path(key), key, version, private=private)
+        self._stores.add(store)
+        return store
 
     def every(
         self, interval: timedelta, action: Callable[[Any], Awaitable[None] | None]
@@ -224,6 +235,10 @@ class PlainHost:
         return task.cancel
 
     async def close(self) -> None:
+        for store in list(self._stores):
+            if store._delayed is not None:
+                store._delayed.cancel()
+                store._delayed = None
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()

@@ -31,31 +31,11 @@ from typing import Any
 from ..core.const import LOGGER
 from ..core.host import Host
 from ..core.mqtt import MqttClient, MqttError
+from ..core.mqtt_export import _clamp_round, _format_num, _parse_num
 from ..core.relink import Relink
 from ..core.source import CommandRejected, CommandUnknown, EntityState, PlainState
 
 MAX_TEXT = 255
-
-
-def _parse_num(raw: Any) -> float | None:
-    if isinstance(raw, bool) or raw is None:
-        return None
-    try:
-        val = float(raw)
-    except (TypeError, ValueError):
-        return None
-    return val if val == val else None  # noqa: PLR0124 - проверка NaN
-
-
-def _format_num(value: float, precision: int | None) -> str:
-    if abs(value) < 1e-12:
-        value = 0.0
-    if precision is not None:
-        rounded = round(value, precision)
-        if precision <= 0:
-            return str(int(rounded))
-        return f"{rounded:.{precision}f}"
-    return str(int(value)) if value.is_integer() else f"{value:g}"
 
 
 def _topics_of_entity(spec: dict[str, Any]) -> set[str]:
@@ -394,17 +374,7 @@ class MqttStateSource:
             num = _parse_num(raw_arg)
             if num is None:
                 raise CommandRejected(f"Ожидается число для {arg_name}")
-            val = num * float(step.get("scale", 1.0))
-            if (low := _parse_num(step.get("min"))) is not None:
-                val = max(low, val)
-            if (high := _parse_num(step.get("max"))) is not None:
-                val = min(high, val)
-            round_opt = step.get("round")
-            if round_opt is True:
-                return str(int(round(val)))
-            if isinstance(round_opt, int) and not isinstance(round_opt, bool):
-                return _format_num(round(val, round_opt), round_opt)
-            return _format_num(val, None)
+            return _format_num(num * float(step.get("scale", 1.0)), step)
         if step.get("restorePositive"):
             return str(self._last_positive.get(entity_id) or step.get("default", 100))
         if step.get("toggle"):
@@ -542,17 +512,7 @@ class MqttStateSource:
                     continue
                 if (scale := _parse_num(rule.get("scale"))) is not None:
                     num *= scale
-                if (low := _parse_num(rule.get("min"))) is not None:
-                    num = max(low, num)
-                if (high := _parse_num(rule.get("max"))) is not None:
-                    num = min(high, num)
-                round_opt = rule.get("round")
-                if round_opt is True:
-                    attrs[name] = int(round(num))
-                elif isinstance(round_opt, int) and not isinstance(round_opt, bool):
-                    attrs[name] = int(round(num)) if round_opt <= 0 else round(num, round_opt)
-                else:
-                    attrs[name] = int(num) if num.is_integer() else num
+                attrs[name] = _clamp_round(num, rule)
             else:
                 attrs[name] = val
         return attrs

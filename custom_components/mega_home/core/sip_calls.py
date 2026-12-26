@@ -18,6 +18,7 @@ from typing import Any
 import aiohttp
 
 from .const import LOGGER
+from .host import spawn
 
 ARI_APP = ARI_USER = "mega_home"
 RECONNECT_S, HISTORY, CALL_COOLDOWN_S, MAX_CALLS, MAX_RING_S = 2.0, 20, 5.0, 4, 180.0
@@ -74,8 +75,9 @@ class DoorCalls:
     def __init__(
         self, session: aiohttp.ClientSession, port: int, password: str,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        env: Any = None,
     ) -> None:
-        self._session = session
+        self._session, self._env = session, env
         self._base = f"http://127.0.0.1:{port}/ari"
         self._auth = {"Authorization": "Basic " + base64.b64encode(f"{ARI_USER}:{password}".encode()).decode()}
         self._on_event = on_event
@@ -95,9 +97,9 @@ class DoorCalls:
 
     def start(self) -> None:
         if self._task is None or self._task.done():
-            self._task = asyncio.ensure_future(self._listen())
+            self._task = spawn(self._env, self._listen(), "mega_home sip ari")
         if self._prune_task is None or self._prune_task.done():
-            self._prune_task = asyncio.ensure_future(self._prune_loop())
+            self._prune_task = spawn(self._env, self._prune_loop(), "mega_home sip prune")
 
     async def stop(self) -> None:
         for attr in ("_prune_task", "_task"):

@@ -16,11 +16,12 @@ from typing import Any
 
 from .api import ManagerError
 from .const import LOGGER
-from .host import Host
+from .host import Host, migrate_cache_dir
 from .manifest_fetch import (
     DEFAULT_CONCURRENCY,
     DEFAULT_RETRIES,
     DEFAULT_RETRY_DELAY,
+    StreamFetchFn,
     download_manifest_files,
     existing_dirs,
     resolve_inside,
@@ -45,15 +46,21 @@ class PackageStore:
         max_files: int,
         max_total_bytes: int,
         keep_versions: int = 2,
+        legacy_dir: Path | None = None,
+        retry_delay: float = DEFAULT_RETRY_DELAY,
+        stream_file: StreamFetchFn | None = None,
     ) -> None:
         self._env = env
         self._fetch_manifest = fetch_manifest
         self._fetch_file = fetch_file
+        self._stream_file = stream_file
         self._dirname = dirname
         self._marker = marker
         self._max_files = max_files
         self._max_total_bytes = max_total_bytes
         self._keep_versions = max(1, keep_versions)
+        self._legacy = legacy_dir
+        self._retry_delay = retry_delay
         self._root = env.cache_path(dirname)
         self._active: Path | None = None
         self.version: str | None = None
@@ -140,18 +147,12 @@ class PackageStore:
                 entries.append((path, digest, resolve_inside(staging, path, "path escapes the package directory")))
             sources = await self._env.run(existing_dirs, (self._active, target))
             await download_manifest_files(
-                self._env.run,
-                self._fetch_file,
-                entries,
-                staging,
-                max_total_bytes=self._max_total_bytes,
-                sources=sources,
-                concurrency=DEFAULT_CONCURRENCY,
-                retries=DEFAULT_RETRIES,
-                retry_delay=DEFAULT_RETRY_DELAY,
-                algo=_DIGEST_ALGO,
-                mismatch_msg="checksum mismatch for",
-                size_msg="package exceeds",
+                self._env.run, self._fetch_file, entries, staging,
+                max_total_bytes=self._max_total_bytes, sources=sources,
+                concurrency=DEFAULT_CONCURRENCY, retries=DEFAULT_RETRIES,
+                retry_delay=self._retry_delay, algo=_DIGEST_ALGO,
+                mismatch_msg="checksum mismatch for", size_msg="package exceeds",
+                stream_fetch=self._stream_file,
             )
         except (ManagerError, OSError, ValueError) as err:
             self.last_error = f"download failed: {err}"
@@ -218,6 +219,8 @@ class PackageStore:
         ]
 
     def _prune(self) -> None:
+        if self._legacy is not None:
+            migrate_cache_dir(self._legacy, self._root)
         for stale in self._stored_versions()[:-self._keep_versions]:
             shutil.rmtree(stale, ignore_errors=True)
         cutoff = time() - PARTIAL_STALE_S

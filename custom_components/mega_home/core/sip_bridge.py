@@ -313,7 +313,7 @@ class SipBridge:
             await self.calls.stop()
             self.calls = None
         if self.calls is None:
-            self.calls, self._calls_secret = DoorCalls(self._env.session(), HTTP_PORT, secret, self._on_event), secret
+            self.calls, self._calls_secret = DoorCalls(self._env.session(), HTTP_PORT, secret, self._on_event, env=self._env), secret
         self.calls.configure(self._intercom_cfg)
         self.calls.start()
 

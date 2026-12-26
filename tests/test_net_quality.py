@@ -105,19 +105,22 @@ def test_dns_разбор_ответа_и_кода_ошибки(monkeypatch: pyt
     assert net_quality._dns_probe("ya.ru", "1.1.1.1") is None  # noqa: SLF001
 
 
-def test_net_quality_переиспользует_один_пул_потоков(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(net_quality, "_gateway_ip", lambda: "192.168.1.1")
+def test_net_quality_опрашивает_цели_без_пула_потоков(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(net_quality, "_gateway_ip", lambda: None)
     monkeypatch.setattr(net_quality, "_resolver_ip", lambda: "1.1.1.1")
-    monkeypatch.setattr(net_quality, "probe_target", lambda t, _gw, _res: {"kind": t["kind"], "host": "1.1.1.1", "method": "icmp", "ms": 2.0})
-    nq = net_quality.NetQuality(FakeHost())
-    nq._probe_batch([{"id": "gw", "kind": "gateway"}])  # noqa: SLF001
-    first_pool = nq._pool  # noqa: SLF001
-    assert first_pool is not None
-    nq._probe_batch([{"id": "gw", "kind": "gateway"}])  # noqa: SLF001
-    assert nq._pool is first_pool  # noqa: SLF001
-    import asyncio
-    asyncio.run(nq.async_stop())
-    assert nq._pool is None  # noqa: SLF001
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+        nq = net_quality.NetQuality(FakeHost())
+        assert not hasattr(nq, "_pool")
+        gw, results = nq._probe_batch([  # noqa: SLF001
+            {"id": "t1", "kind": "tcp", "host": "127.0.0.1", "port": port},
+            {"id": "t2", "kind": "tcp", "host": "127.0.0.1", "port": port},
+        ])
+    assert gw is None
+    assert set(results) == {"t1", "t2"}
+    assert all(r["method"] == "tcp" and r["ms"] is not None for r in results.values())
 
 
 def test_маршрут_post_net_обновляет_цели_и_закрыт_от_бандла() -> None:

@@ -18,6 +18,7 @@ import aiohttp
 
 from . import ops
 from .const import INTEGRATION_VERSION, LOGGER
+from .host import spawn
 from .ops_base import dumps
 from .relink import Relink
 
@@ -25,6 +26,8 @@ WS_PATH = "/inbound/home"
 HEARTBEAT = 30
 CONNECT_TIMEOUT = 15.0
 EVENT_QUEUE_MAX = 500
+MAX_CONCURRENT_REQS = 16
+_FAST_OPS = frozenset({"states", "config"})
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -41,6 +44,7 @@ class BaseLink:
         self._watch: Any = None
         self._socket: Any = None
         self._event_pump: asyncio.Task[None] | None = None
+        self._req_sem: asyncio.Semaphore | None = None
 
     def _connection_params(self) -> tuple[str, str, bool]:
         raise NotImplementedError
@@ -150,6 +154,7 @@ class BaseLink:
                 for pending in list(self._answers):
                     pending.cancel()
                 self._answers.clear()
+                self._req_sem = None
                 managed = getattr(self._coordinator, "managed", None)
                 if managed is not None:
                     managed.offline()
@@ -166,34 +171,27 @@ class BaseLink:
         request_id = frame.get("id")
         if socket is None or not isinstance(request_id, str):
             return
+        op_name = frame.get("op") or ""
+        sem: asyncio.Semaphore | None = None
+        if op_name not in _FAST_OPS:
+            sem = getattr(self, "_req_sem", None)
+            if sem is None:
+                sem = self._req_sem = asyncio.Semaphore(MAX_CONCURRENT_REQS)
+            await sem.acquire()
         try:
-            payload = await ops.run(self._coordinator, frame.get("op") or "", frame.get("payload"))
+            payload = await ops.run(self._coordinator, op_name, frame.get("payload"))
             reply: dict[str, Any] = {"t": "res", "id": request_id, "ok": True, "payload": payload}
         except ops.OpError as err:
-            reply = {
-                "t": "res",
-                "id": request_id,
-                "ok": False,
-                "error": err.message,
-                "status": err.status,
-                **({"cause": err.cause} if err.cause else {}),
-            }
+            reply = {"t": "res", "id": request_id, "ok": False, "error": err.message, "status": err.status, **({"cause": err.cause} if err.cause else {})}
         except Exception as err:  # noqa: BLE001 - an answer must always come back
             LOGGER.exception("Request from the manager failed: %s", err)
-            reply = {
-                "t": "res",
-                "id": request_id,
-                "ok": False,
-                "error": "Дом не смог выполнить запрос",
-                "status": 500,
-            }
+            reply = {"t": "res", "id": request_id, "ok": False, "error": "Дом не смог выполнить запрос", "status": 500}
+        finally:
+            if sem is not None:
+                sem.release()
         try:
             await socket.send_json(reply, dumps=dumps)
-            op_name = frame.get("op")
-            if reply["ok"] and (
-                op_name == "host-unit"
-                or (op_name == "self-update" and not (reply.get("payload") or {}).get("restarting"))
-            ):
+            if reply["ok"] and (op_name == "host-unit" or (op_name == "self-update" and not (reply.get("payload") or {}).get("restarting"))):
                 await socket.send_json(await self._hello())
         except Exception as err:  # noqa: BLE001 - the link reconnects on its own
             LOGGER.debug("Could not send the answer: %s", err)
@@ -224,7 +222,7 @@ class BaseLink:
                     LOGGER.debug("Event frame not sent: %s", err)
                     return
 
-        self._event_pump = asyncio.ensure_future(pump())
+        self._event_pump = spawn(getattr(self._coordinator, "env", None), pump(), "mega_home_link_events")
 
     def _detach_events(self) -> None:
         for name in ("events", "dev_log"):
@@ -277,6 +275,11 @@ class BaseLink:
         except Exception as err:  # noqa: BLE001 - канал переподключится сам
             LOGGER.debug("Could not answer the managed state: %s", err)
 
+    def _track(self, coro: Any, name: str) -> None:
+        task = spawn(getattr(self._coordinator, "env", None), coro, name)
+        self._answers.add(task)
+        task.add_done_callback(self._answers.discard)
+
     def notify_hello(self) -> None:
         """Асинхронно переотправить `_hello` менеджеру, если канал сейчас поднят."""
         socket = getattr(self, "_socket", None)
@@ -289,9 +292,7 @@ class BaseLink:
             except Exception as err:  # noqa: BLE001 - канал переподключится сам
                 LOGGER.debug("Could not refresh hello frame: %s", err)
 
-        task = asyncio.ensure_future(_send())
-        self._answers.add(task)
-        task.add_done_callback(self._answers.discard)
+        self._track(_send(), "mega_home_link_hello")
 
     async def _sync_bundle(self, version: Any, socket: Any) -> None:
         bundle = self._coordinator.bundle
@@ -326,11 +327,7 @@ class BaseLink:
         video_store = getattr(self._coordinator, "video_store", None)
         models_store = getattr(self._coordinator, "models_store", None)
         pkg_dir = getattr(self, "_package_dir", None)
-        disk_ver = (
-            await self._coordinator.env.run(_disk_version)
-            if pkg_dir is None
-            else await self._coordinator.env.run(_disk_version, pkg_dir)
-        )
+        disk_ver = await self._coordinator.env.run(_disk_version, *(() if pkg_dir is None else (pkg_dir,)))
         frame: dict[str, Any] = {
             "t": "hello",
             "version": _integration_version(),
@@ -396,26 +393,16 @@ class BaseLink:
             await self._managed_state(socket, payload)
             return
         if kind == "req":
-            task = asyncio.ensure_future(self._answer(socket, payload))
-            self._answers.add(task)
-            task.add_done_callback(self._answers.discard)
+            self._track(self._answer(socket, payload), "mega_home_link_req")
             return
         if kind == "app_changed":
             if self._coordinator.bundle:
-                task = asyncio.ensure_future(
-                    self._sync_bundle(payload.get("version"), socket)
-                )
-                self._answers.add(task)
-                task.add_done_callback(self._answers.discard)
+                self._track(self._sync_bundle(payload.get("version"), socket), "mega_home_link_bundle")
             return
         if kind in ("video_changed", "models_changed"):
             store_name = "video_store" if kind == "video_changed" else "models_store"
             if getattr(self._coordinator, store_name, None) is not None:
-                task = asyncio.ensure_future(
-                    self._sync_package(store_name, payload.get("version"), socket)
-                )
-                self._answers.add(task)
-                task.add_done_callback(self._answers.discard)
+                self._track(self._sync_package(store_name, payload.get("version"), socket), f"mega_home_link_{store_name}")
             return
         if kind != "config_changed":
             return

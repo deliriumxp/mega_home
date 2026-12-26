@@ -8,7 +8,7 @@ import time
 from collections import deque
 from typing import Any, Callable, NamedTuple
 
-from . import host_load, latest_frame, person
+from . import host_load, inference_pool, latest_frame, person
 from .const import LOGGER
 from .motion_detector import (  # noqa: F401
     BOX_HISTORY,
@@ -52,6 +52,8 @@ class MotionLoop:
         live_watch: Callable[[], bool] | None = None,
         detect_sem: asyncio.Semaphore | None = None,
         live_detect_sem: asyncio.Semaphore | None = None,
+        inference_budget: inference_pool.InferenceBudget | None = None,
+        io_run: Callable[..., Any] | None = None,
         fresh_frame: Callable[[], Any | None] | None = None,
         rate_scale: Callable[[str], float] | None = None,
         load_key: str = "",
@@ -61,7 +63,9 @@ class MotionLoop:
         self.np, self.emit, self.on_motion, self.on_share, self.on_person_shot, self.on_person_score, self.on_person_boxes, self.on_motion_boxes, self.on_object_best, self.live_watch, self.detect_sem, self.load_key = (
             np, emit, on_motion, on_share, on_person_shot, on_person_score, on_person_boxes, on_motion_boxes, on_object_best, live_watch, detect_sem, load_key,
         )
-        self.live_detect_sem, self.fresh_frame, self._rate_scale = live_detect_sem, fresh_frame, rate_scale
+        self.live_detect_sem, self.inference_budget, self._io_run, self.fresh_frame, self._rate_scale = (
+            live_detect_sem, inference_budget, io_run, fresh_frame, rate_scale,
+        )
         self.last_person_captured_at = 0.0
         self._last_used_frame: Any = None
         self.person_load_key = person_load_key or load_key
@@ -172,7 +176,11 @@ class MotionLoop:
                 if self._mask:
                     kw["mask"] = self._mask
             if kw:
+                if self.inference_budget is not None:
+                    return self.inference_budget.exec(lambda: _detect_objects(*args[1:], **kw))
                 return loop.run_in_executor(None, lambda: _detect_objects(*args[1:], **kw))
+            if self.inference_budget is not None:
+                return self.inference_budget.exec(*args)
             return loop.run_in_executor(None, *args)
 
         def _pick() -> Any:
@@ -183,6 +191,13 @@ class MotionLoop:
                     return fresh
             return frame
 
+        if self.inference_budget is not None:
+            prio = inference_pool.PRIO_LIVE if people_all else inference_pool.PRIO_BG
+            async with self.inference_budget.slot(prio):
+                used = _pick()
+                self._last_used_frame = used
+                self.last_person_captured_at = float(getattr(used, "captured_at", 0.0) or time.monotonic())
+                return await _exec(used)
         sem = self.live_detect_sem if (people_all and self.live_detect_sem is not None) else self.detect_sem
         if sem is not None:
             async with sem:
@@ -292,11 +307,11 @@ class MotionLoop:
                     self.on_person_boxes(people if (watching or w.present or people) else [])
                 if started and best_box is not None:
                     shot_src = decoded if decoded is not None else (self._last_used_frame or frame)
-                    picture = await loop.run_in_executor(None, _person_shot, shot_src, best_box, self.tune)
+                    picture = await (self._io_run(_person_shot, shot_src, best_box, self.tune) if self._io_run is not None else loop.run_in_executor(None, _person_shot, shot_src, best_box, self.tune))
                     self.emit(label, {label: "start", "score": round(value, 3)}, ("image/jpeg", picture) if picture else None)
                 elif best_box is not None and w.better_shot(value, now):
                     shot_src = decoded if decoded is not None else (self._last_used_frame or frame)
-                    picture = await loop.run_in_executor(None, _person_shot, shot_src, best_box, self.tune)
+                    picture = await (self._io_run(_person_shot, shot_src, best_box, self.tune) if self._io_run is not None else loop.run_in_executor(None, _person_shot, shot_src, best_box, self.tune))
                     if self.on_object_best is not None:
                         self.on_object_best(label, value, picture)
                     elif label == "person":

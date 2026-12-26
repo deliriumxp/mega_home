@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,6 +33,9 @@ FRAMES = "events"
 # Сколько закрытых меток без записи держать в памяти: запись по движению решает судьбу куска за `post_s`, но
 # хранилище может не отвечать — память не копит метки, которые уже не лягут.
 MAX_PENDING = 64
+_FRAME_CACHE_MAX = 512
+_FRAME_CACHE_LOCK = threading.Lock()
+_SAVED_FRAMES: OrderedDict[Path, None] = OrderedDict()
 
 
 @dataclass
@@ -361,6 +366,25 @@ class EventMarks:
         return self.marks[-1] if self.marks and self.marks[-1].stop is None else None
 
 
+def _remember_frame(frame: Path) -> None:
+    with _FRAME_CACHE_LOCK:
+        _SAVED_FRAMES[frame] = None
+        _SAVED_FRAMES.move_to_end(frame)
+        while len(_SAVED_FRAMES) > _FRAME_CACHE_MAX:
+            _SAVED_FRAMES.popitem(last=False)
+
+
+def _has_saved_frame(frame: Path) -> bool:
+    with _FRAME_CACHE_LOCK:
+        if frame in _SAVED_FRAMES:
+            _SAVED_FRAMES.move_to_end(frame)
+            return True
+    if frame.is_file():
+        _remember_frame(frame)
+        return True
+    return False
+
+
 def write(items: list[tuple[Path, dict[str, Any], bytes | None]]) -> None:
     """Дописать строки меток и их кадры (исполнитель). Строка — с признаком кадра на диске."""
     for day, row, picture in items:
@@ -371,9 +395,13 @@ def write(items: list[tuple[Path, dict[str, Any], bytes | None]]) -> None:
             tmp = frame.with_suffix(".jpg.tmp")
             tmp.write_bytes(picture)
             os.replace(tmp, frame)
-        day.mkdir(parents=True, exist_ok=True)
+            _remember_frame(frame)
+            has_frame = True
+        else:
+            has_frame = _has_saved_frame(frame)
+            day.mkdir(parents=True, exist_ok=True)
         with (day / FILE).open("a", encoding="utf-8") as out:
-            out.write(json.dumps({**row, "frame": frame.is_file()}) + "\n")
+            out.write(json.dumps({**row, "frame": has_frame}) + "\n")
 
 
 def _matches(

@@ -97,6 +97,7 @@ class EventHub:
         до 0.4.0, история устройства видна без менеджера, а его тело наружу не
         уходило и не уходит.
         """
+        bounded, data_size = _bounded(data)
         frame = {
             "t": "event",
             "id": uuid4().hex,
@@ -104,13 +105,13 @@ class EventHub:
             "access": access,
             "source": source,
             "event": event,
-            "data": _bounded(data),
+            "data": bounded,
         }
         self.recent.append({k: frame[k] for k in ("at", "access", "source", "event")})
         if local:
             _notify(self._listeners, frame)
             if self._store is not None:
-                self._store.add(frame)
+                self._store.add(frame, data_size)
         if ttl != BUFFER_TTL_S:
             self._ttl[frame["id"]] = ttl
         self._born[frame["id"]] = monotonic()
@@ -223,14 +224,14 @@ def _notify(listeners: list[Listener], frame: dict[str, Any]) -> None:
             LOGGER.warning("Событие устройства: подписчик упал", exc_info=True)
 
 
-def _bounded(data: Any) -> Any:
-    """Данные события не больше потолка: дверь событий не превращается в выкачивание."""
+def _bounded(data: Any) -> tuple[Any, int]:
+    """Данные события не больше потолка и их JSON-размер."""
     import json
 
     try:
         size = len(json.dumps(data, default=str))
     except (TypeError, ValueError):
-        return None
+        return None, 0
     if size > MAX_DATA_BYTES:
-        return {"truncated": True, "size": size}
-    return data
+        return {"truncated": True, "size": size}, 0
+    return data, size

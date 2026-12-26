@@ -20,6 +20,7 @@ _ARCH_FILES = {
     "aarch64": ("aarch64", "_megann_aarch64.so"), "arm64": ("aarch64", "_megann_aarch64.so"),
 }
 _MAX_POOLED_ARENAS, _MAX_POOLED_FLOATS = 4, 2_621_440
+_PREP_TLS = threading.local()
 _SGEMM_SYMS = (("scipy_cblas_sgemm64_", 2), ("cblas_sgemm64_", 2), ("scipy_cblas_sgemm32_", 1), ("scipy_cblas_sgemm", 1), ("cblas_sgemm", 1))
 _vp, _i32, _i64, _f32 = ctypes.c_void_p, ctypes.c_int32, ctypes.c_int64, ctypes.c_float
 _pi32, _pi64 = ctypes.POINTER(_i32), ctypes.POINTER(_i64)
@@ -135,13 +136,22 @@ class _Engine:
                 return
             self._arenas.sort(key=lambda a: int(a.size))
 
+    @staticmethod
+    def _prep_bufs(np: Any, need: int) -> tuple[Any, Any]:
+        bufs = getattr(_PREP_TLS, "bufs", None)
+        if bufs is None or int(bufs[0].size) < need:
+            cap = max(need, 2560)
+            bufs = (np.empty(cap, dtype=np.int32), np.empty(cap, dtype=np.float32))
+            _PREP_TLS.bufs = bufs
+        return bufs
+
     def prepare_letterbox(self, np: Any, rgb_hwc: Any, mw: int, mh: int, nw: int | None = None, nh: int | None = None) -> Any:
         rgb = np.ascontiguousarray(rgb_hwc, dtype=np.uint8)
         h_px, w_px = rgb.shape[:2]
         if nw is None or nh is None:
             sc = min(mw / max(w_px, 1), mh / max(h_px, 1))
             nw, nh = max(1, min(mw, int(round(w_px * sc)))), max(1, min(mh, int(round(h_px * sc))))
-        si, sf = np.empty(mw * 2, dtype=np.int32), np.empty(mw * 2, dtype=np.float32)
+        si, sf = self._prep_bufs(np, mw * 2)
         out = np.empty((3, mh, mw), dtype=np.float32)
         self.lib.megann_prepare_letterbox_bgr(rgb.ctypes.data, w_px, h_px, mw, mh, nw, nh, 114.0, si.ctypes.data, sf.ctypes.data, out.ctypes.data)
         return out
@@ -152,7 +162,7 @@ class _Engine:
         if nw is None or nh is None:
             sc = min(mw / max(w_px, 1), mh / max(h_px, 1))
             nw, nh = max(1, min(mw, int(round(w_px * sc)))), max(1, min(mh, int(round(h_px * sc))))
-        si, sf = np.empty(mw * 2, dtype=np.int32), np.empty(mw * 2, dtype=np.float32)
+        si, sf = self._prep_bufs(np, mw * 2)
         out = np.empty((3, mh, mw), dtype=np.float32)
         self.lib.megann_prepare_letterbox_rgb_norm(rgb.ctypes.data, w_px, h_px, mw, mh, nw, nh, float(pad_val), si.ctypes.data, sf.ctypes.data, out.ctypes.data)
         return out
@@ -171,7 +181,7 @@ class _Engine:
         """Масштабировать uint8 RGB → (3, ph, pw) BGR float32 с выравниванием в верхний левый угол (для YuNet)."""
         rgb = np.ascontiguousarray(rgb_hwc, dtype=np.uint8)
         h_px, w_px = rgb.shape[:2]
-        si, sf = np.empty(pw * 2, dtype=np.int32), np.empty(pw * 2, dtype=np.float32)
+        si, sf = self._prep_bufs(np, pw * 2)
         out = np.empty((3, ph, pw), dtype=np.float32)
         self.lib.megann_prepare_pad_bgr(rgb.ctypes.data, w_px, h_px, pw, ph, nw, nh, float(pad_val), si.ctypes.data, sf.ctypes.data, out.ctypes.data)
         return out

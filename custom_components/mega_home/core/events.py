@@ -93,10 +93,7 @@ class StateStream:
         for unsubscribe in (self._unsubscribe, self._unsubscribe_config, self._unsubscribe_device, self._unsubscribe_topics):
             if unsubscribe:
                 unsubscribe()
-        self._unsubscribe = None
-        self._unsubscribe_config = None
-        self._unsubscribe_device = None
-        self._unsubscribe_topics = None
+        self._unsubscribe = self._unsubscribe_config = self._unsubscribe_device = self._unsubscribe_topics = None
 
     def _tiles(self) -> list[dict[str, Any]]:
         return list(self.coordinator.data.get("tiles", []) or [])
@@ -126,18 +123,24 @@ class StateStream:
     # --- источники событий ---
 
     def _on_state(self, entity_id: str, state: EntityState | None) -> None:
-        # Несколько плиток на одну сущность — законный случай: тот же прибор
-        # может стоять в двух комнатах приложения.
-        for tile in self._by_entity.get(entity_id, []):
-            self._put(
-                "entity",
-                ops.entity_view(
-                    tile, state, self.coordinator.source.cameras, getattr(self.coordinator, "changes", None),
-                    ops.groups_of(self.coordinator),
-                ),
-            )
+        if not (tiles := self._by_entity.get(entity_id)):
+            return
+        coord, groups = self.coordinator, ops.groups_of(self.coordinator)
+        views = getattr(coord, "_sse_views", None)
+        if views is None:
+            views = coord._sse_views = {}
+        entry = views.get(entity_id)
+        if entry is None or entry[0] is not state or entry[1] != groups:
+            entry = views[entity_id] = (state, groups, {})
+        for tile in tiles:
+            tid = tile["id"]
+            if (view := entry[2].get(tid)) is None:
+                view = entry[2][tid] = ops.entity_view(tile, state, coord.source.cameras, getattr(coord, "changes", None), groups)
+            self._put("entity", view)
 
     def _on_config(self) -> None:
+        if (views := getattr(self.coordinator, "_sse_views", None)) is not None:
+            views.clear()
         self._subscribe_entities()
         self._put("config", {"configVersion": self.coordinator.version})
 
@@ -177,16 +180,10 @@ class StateStream:
     # --- выдача клиенту ---
 
     async def run(self, request: web.Request) -> web.StreamResponse:
-        response = web.StreamResponse(
-            headers={
-                "Content-Type": "text/event-stream",
-                "Cache-Control": "no-cache, no-transform",
-                "Connection": "keep-alive",
-                # Реверс-прокси иначе буферизует поток и «мгновенно» перестаёт
-                # быть мгновенным.
-                "X-Accel-Buffering": "no",
-            }
-        )
+        response = web.StreamResponse(headers={
+            "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive", "X-Accel-Buffering": "no",
+        })
         await response.prepare(request)
         self.start()
         # Открытые потоки знает координатор — чтобы закончить их на выгрузке

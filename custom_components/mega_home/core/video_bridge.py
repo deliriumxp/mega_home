@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import secrets
@@ -36,6 +37,7 @@ BACKOFF_MAX_S = 10.0
 MAX_FRAMES = 200
 MAX_OUTBOX = 200
 MAX_WS_MSG_BYTES = 16 * 1024 * 1024
+RECONNECT_WINDOW_S = 12.0
 FAST_CRASH_LIMIT = 2
 WAIT_WHY = "ждёт загрузки видеодвижка с менеджера"
 ROLLBACK_WHY = "видеодвижок упал при запуске — откат на прежнюю версию"
@@ -99,6 +101,9 @@ class VideoBridge:
         self._frames: OrderedDict[str, Any] = OrderedDict()
         self._child_keys: set[str] = set()
         self._outbox: deque[dict[str, Any]] = deque(maxlen=MAX_OUTBOX)
+        self._pending_cfg: tuple[str, dict[str, Any] | None] | None = None
+        self._sent_cfg_sig: str | None = None
+        self._stop_requested = False
         self._out_event: asyncio.Event | None = None
         self._wakeup: asyncio.Event | None = None
         self._task: asyncio.Task[None] | None = None
@@ -126,9 +131,9 @@ class VideoBridge:
         if self._stopping:
             return
         self._ensure_started()
-        self._enqueue({"t": "config", "config": config})
-        if self._wakeup is not None:
-            self._wakeup.set()
+        sig = _config_sig(config)
+        self._pending_cfg = None if sig == self._sent_cfg_sig else (sig, config)
+        self._notify()
 
     def reload_engine(self) -> None:
         """Перезапустить только процесс видеодвижка после обновления пакета или моделей."""
@@ -136,23 +141,17 @@ class VideoBridge:
             return
         self._fast_crashes = 0
         self._crash_pair = None
-        self._reload_requested = True
+        self._reload_requested = self._stop_requested = True
         self._ensure_started()
-        if self._wakeup is not None:
-            self._wakeup.set()
+        self._notify()
 
     async def async_stop(self) -> None:
         """Корректно остановить процесс, снять службу `recorder` и подписку на события."""
-        self._stopping = True
+        self._stopping = self._stop_requested = True
         self._detach_events()
-        if self._wakeup is not None:
-            self._wakeup.set()
-        if self._out_event is not None:
-            self._out_event.set()
-        task = self._task
-        self._task = None
+        self._notify()
+        task, self._task = self._task, None
         if task is not None:
-            self._enqueue({"t": "stop"})
             try:
                 await asyncio.wait_for(asyncio.shield(task), timeout=STOP_TIMEOUT_S + 2.0)
             except (asyncio.TimeoutError, TimeoutError):  # noqa: UP041
@@ -162,24 +161,22 @@ class VideoBridge:
         self._proc = None
         self._cleanup_runtime()
 
+    def _notify(self) -> None:
+        if self._out_event is not None:
+            self._out_event.set()
+        if self._wakeup is not None:
+            self._wakeup.set()
+
     def state(self) -> dict[str, Any]:
         """Последнее состояние от воркера либо резервный словарь до запуска."""
         if self._state is not None:
             return self._state
-        video_cfg = (self._config or {}).get("video") if isinstance(self._config, dict) else None
-        enabled = bool(video_cfg.get("enabled")) if isinstance(video_cfg, dict) else False
+        vcfg = (self._config or {}).get("video") if isinstance(self._config, dict) else None
         return {
-            "enabled": enabled,
-            "storage": None,
-            "mount": None,
-            "limit": 0,
-            "limitGb": 0,
-            "local": None,
-            "disk": None,
-            "cleanup": None,
-            "cache": None,
-            "why": self._why,
-            "cameras": {},
+            "enabled": bool(vcfg.get("enabled")) if isinstance(vcfg, dict) else False,
+            "storage": None, "mount": None, "limit": 0, "limitGb": 0,
+            "local": None, "disk": None, "cleanup": None, "cache": None,
+            "why": self._why, "cameras": {},
         }
 
     def live_signals(self) -> dict[str, dict[str, Any]]:
@@ -284,16 +281,17 @@ class VideoBridge:
             if self._running is not None:
                 self._running(str(msg.get("access", "")), str(msg.get("source", "")), bool(msg.get("on")))
 
-    async def _drain_stream(self, stream: asyncio.StreamReader | None) -> None:
+    async def _drain_stream(self, stream: asyncio.StreamReader | None, *, is_stderr: bool = False) -> None:
         if stream is None:
             return
+        log_fn = LOGGER.warning if is_stderr else LOGGER.debug
         while True:
             line = await stream.readline()
             if not line:
                 return
             text = line.decode("utf-8", errors="replace").rstrip()
             if text:
-                LOGGER.warning("video_engine: %s", text)
+                log_fn("video_engine: %s", text)
 
     async def _read_ready(self, proc: asyncio.subprocess.Process) -> int | None:
         assert proc.stdout is not None
@@ -329,7 +327,7 @@ class VideoBridge:
                         return port
                     self._why = "видеодвижок не открыл служебный порт"
                     return None
-            LOGGER.warning("video_engine: %s", text)
+            LOGGER.debug("video_engine: %s", text)
 
     async def _terminate_proc(self, proc: asyncio.subprocess.Process | None) -> None:
         if proc is None:
@@ -455,129 +453,146 @@ class VideoBridge:
         proc_env["PYTHONPATH"] = f"{video_dir}{os.pathsep}{prev_pp}" if prev_pp else str(video_dir)
         proc_env["MEGA_VIDEO_TOKEN"] = token
         proc_env["PYTHONUNBUFFERED"] = "1"
-        args = [
-            self._python_exe,
-            "-m",
-            "video_engine.worker",
-            "--storage",
-            str(self._env.path()),
-            "--watch-stdin",
-        ]
+        args = [self._python_exe, "-m", "video_engine.worker", "--storage", str(self._env.path()), "--watch-stdin"]
         if models_dir is not None:
             args.extend(["--models", str(models_dir)])
 
         self._why = "видеодвижок запускается"
-        run_video_ver = self._video_store.version
-        run_models_ver = self._models_store.version
+        run_video_ver, run_models_ver = self._video_store.version, self._models_store.version
         proc = await asyncio.create_subprocess_exec(
-            *args,
-            cwd=str(video_dir),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=proc_env,
+            *args, cwd=str(video_dir), env=proc_env,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             start_new_session=(os.name == "posix"),
         )
         self._proc = proc
-        stderr_task: asyncio.Task[None] | None = None
-        stdout_task: asyncio.Task[None] | None = None
-        sender_task: asyncio.Task[None] | None = None
-        watcher_task: asyncio.Task[None] | None = None
-        healthy_task: asyncio.Task[None] | None = None
+        stderr_task = stdout_task = sender_task = healthy_task = None
         ws: aiohttp.ClientWebSocketResponse | None = None
         try:
             if self._stopping:
                 return True
             host_load.track(WORKER_LOAD_KEY, proc.pid)
-            stderr_task = asyncio.create_task(self._drain_stream(proc.stderr))
+            stderr_task = asyncio.create_task(self._drain_stream(proc.stderr, is_stderr=True))
             port = await self._read_ready(proc)
             if port is None:
                 return False
             stdout_task = asyncio.create_task(self._drain_stream(proc.stdout))
-
-            session = self._env.session(True)
-            ws = await asyncio.wait_for(
-                session.ws_connect(
-                    f"ws://127.0.0.1:{port}/_bridge",
-                    headers={"Authorization": f"Bearer {token}"},
-                    heartbeat=30.0,
-                    max_msg_size=MAX_WS_MSG_BYTES,
-                ),
-                timeout=BRIDGE_TIMEOUT_S,
-            )
-            if self._stopping or self._reload_requested:
-                return True
-            services.register(SERVICE, port, bundle_guard=_installer_only, own_cache=True)
-            self._why = ""
+            self._stop_requested = self._stopping or self._reload_requested
             self._outbox.clear()
-            await ws.send_json({"t": "config", "config": self._config})
-            self._attach_events()
+            session = self._env.session(True)
+            connected, deadline, delay = False, 0.0, 0.2
 
             async def mark_healthy() -> None:
                 await asyncio.sleep(self._crash_window_s)
                 if not self._stopping and not self._reload_requested:
-                    self._healthy_video_ver = run_video_ver
-                    self._healthy_models_ver = run_models_ver
+                    self._healthy_video_ver, self._healthy_models_ver = run_video_ver, run_models_ver
 
-            async def sender() -> None:
-                assert self._out_event is not None and ws is not None
-                while not ws.closed:
-                    while not ws.closed and self._outbox:
-                        msg = self._outbox.popleft()
-                        try:
-                            await ws.send_json(msg)
-                        except (TypeError, ValueError) as err:
-                            LOGGER.warning("video_bridge: сообщение не сериализуется в JSON: %s", err)
-                            continue
-                        except (aiohttp.ClientError, ConnectionError, OSError, RuntimeError):
-                            return
-                        if msg.get("t") == "stop":
-                            return
-                    self._out_event.clear()
-                    if self._outbox:
-                        continue
-                    await self._out_event.wait()
-
-            async def watch_signals() -> None:
-                assert self._wakeup is not None and ws is not None
-                while not ws.closed:
-                    await self._wakeup.wait()
-                    self._wakeup.clear()
-                    if self._stopping or self._reload_requested:
-                        self._enqueue({"t": "stop"})
-                        return
-
-            sender_task = asyncio.create_task(sender())
-            watcher_task = asyncio.create_task(watch_signals())
-            healthy_task = asyncio.create_task(mark_healthy())
-
-            async for msg in ws:
-                if msg.type is aiohttp.WSMsgType.TEXT:
-                    try:
-                        payload = json.loads(msg.data)
-                    except ValueError:
-                        continue
-                    if isinstance(payload, dict):
-                        self._handle_worker_msg(payload)
-                elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
-                    break
+            while not (self._stopping or self._reload_requested):
+                try:
+                    ws = await asyncio.wait_for(
+                        session.ws_connect(
+                            f"ws://127.0.0.1:{port}/_bridge",
+                            headers={"Authorization": f"Bearer {token}"},
+                            heartbeat=30.0,
+                            max_msg_size=MAX_WS_MSG_BYTES,
+                        ),
+                        timeout=BRIDGE_TIMEOUT_S,
+                    )
+                except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, OSError):  # noqa: UP041
+                    if not connected or proc.returncode is not None or time.monotonic() >= deadline:
+                        return False
+                    await asyncio.sleep(min(delay, max(0.05, deadline - time.monotonic())))
+                    delay = min(delay * 2, 1.0)
+                    continue
+                if self._stopping or self._reload_requested:
+                    return True
+                if not connected:
+                    connected = True
+                    services.register(SERVICE, port, bundle_guard=_installer_only, own_cache=True)
+                    self._why = ""
+                    self._attach_events()
+                    healthy_task = asyncio.create_task(mark_healthy())
+                delay = 0.2
+                self._sent_cfg_sig = None
+                self._pending_cfg = (_config_sig(self._config), self._config)
+                self._out_event.set()
+                sender_task = asyncio.create_task(self._ws_sender(ws))
+                try:
+                    async for msg in ws:
+                        if msg.type is aiohttp.WSMsgType.TEXT:
+                            try:
+                                payload = json.loads(msg.data)
+                            except ValueError:
+                                continue
+                            if isinstance(payload, dict):
+                                self._handle_worker_msg(payload)
+                        elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
+                            break
+                finally:
+                    sender_task.cancel()
+                    await asyncio.gather(sender_task, return_exceptions=True)
+                    sender_task = None
+                    if not ws.closed:
+                        await ws.close()
+                    ws = None
+                if self._stopping or self._reload_requested or proc.returncode is not None:
+                    return self._stopping or self._reload_requested
+                deadline = time.monotonic() + RECONNECT_WINDOW_S
             return self._stopping or self._reload_requested
         finally:
             self._detach_events()
-            bg_tasks = [t for t in (sender_task, watcher_task, healthy_task) if t is not None]
-            for task in bg_tasks:
+            bg = [t for t in (sender_task, healthy_task) if t is not None]
+            for task in bg:
                 task.cancel()
-            if bg_tasks:
-                await asyncio.gather(*bg_tasks, return_exceptions=True)
+            if bg:
+                await asyncio.gather(*bg, return_exceptions=True)
             if ws is not None and not ws.closed:
                 await ws.close()
             await self._terminate_proc(proc)
             self._proc = None
-            drain_tasks = [t for t in (stdout_task, stderr_task) if t is not None]
-            for task in drain_tasks:
+            drains = [t for t in (stdout_task, stderr_task) if t is not None]
+            for task in drains:
                 task.cancel()
-            if drain_tasks:
-                await asyncio.gather(*drain_tasks, return_exceptions=True)
+            if drains:
+                await asyncio.gather(*drains, return_exceptions=True)
+
+    async def _ws_sender(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        assert self._out_event is not None
+        while not ws.closed:
+            if self._stop_requested:
+                try:
+                    await ws.send_json({"t": "stop"})
+                except (aiohttp.ClientError, ConnectionError, OSError, RuntimeError):
+                    pass
+                return
+            is_cfg = self._pending_cfg is not None
+            if is_cfg:
+                sig, cfg = self._pending_cfg  # type: ignore[misc]
+                self._pending_cfg = None
+                msg: dict[str, Any] = {"t": "config", "config": cfg}
+            elif self._outbox:
+                msg = self._outbox.popleft()
+            else:
+                self._out_event.clear()
+                if not (self._stop_requested or self._pending_cfg is not None or self._outbox):
+                    await self._out_event.wait()
+                continue
+            try:
+                await ws.send_json(msg)
+                if is_cfg:
+                    self._sent_cfg_sig = sig
+            except (TypeError, ValueError) as err:
+                LOGGER.warning("video_bridge: сообщение не сериализуется в JSON: %s", err)
+            except (aiohttp.ClientError, ConnectionError, OSError, RuntimeError):
+                if is_cfg and self._pending_cfg is None:
+                    self._pending_cfg = (sig, msg["config"])
+                elif not is_cfg:
+                    self._outbox.appendleft(msg)
+                return
+
+
+def _config_sig(config: dict[str, Any] | None) -> str:
+    raw = json.dumps(config, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _signal_proc(proc: asyncio.subprocess.Process, sig: int) -> bool:

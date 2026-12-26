@@ -37,17 +37,18 @@ from .const import LOGGER
 
 T = TypeVar("T")
 STATE_INTERVAL_S = 2.0
+BRIDGE_GRACE_S = 15.0
 OUTBOX_LIMIT = 500
 MAX_EVENT_FILE_BYTES = 512 * 1024
 MAX_WS_MSG_BYTES = 16 * 1024 * 1024
 
 
 class WorkerHost:
-    """Среда выполнения для `Recorder` внутри выделенного процесса."""
+    """Среда выполнения I/O и кодирования для `Recorder` внутри выделенного процесса."""
 
     def __init__(self, storage_dir: Path) -> None:
         self._root = storage_dir
-        self._executor = ThreadPoolExecutor(thread_name_prefix="video_worker")
+        self._executor = ThreadPoolExecutor(thread_name_prefix="video_io")
         self._sessions: dict[bool, aiohttp.ClientSession] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
 
@@ -93,6 +94,7 @@ class VideoWorker:
         *,
         allow_no_token: bool = False,
         watch_stdin: bool = False,
+        bridge_grace_s: float = BRIDGE_GRACE_S,
     ) -> None:
         # Ленивый импорт: к моменту создания воркера `MEGA_MODELS_DIR` из `--models` уже выставлен.
         from . import recorder_api as recorder_api_mod  # noqa: PLC0415
@@ -104,6 +106,7 @@ class VideoWorker:
         self.token = token
         self._allow_no_token = allow_no_token
         self._watch_stdin = watch_stdin
+        self._bridge_grace_s = max(0.0, float(bridge_grace_s))
         self._subscribers: list[Callable[[dict[str, Any]], None]] = []
         self._ws: web.WebSocketResponse | None = None
         self._outbox: deque[dict[str, Any]] = deque(maxlen=OUTBOX_LIMIT)
@@ -111,6 +114,7 @@ class VideoWorker:
         self._stop_event: asyncio.Event | None = None
         self._state_task: asyncio.Task[None] | None = None
         self._sender_task: asyncio.Task[None] | None = None
+        self._grace_task: asyncio.Task[None] | None = None
         self._stopping = False
         self.recorder = Recorder(
             self.env,
@@ -259,11 +263,25 @@ class VideoWorker:
         elif kind == "stop":
             self.request_stop()
 
+    def _cancel_grace(self) -> None:
+        task, self._grace_task = self._grace_task, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _grace_stop(self) -> None:
+        try:
+            await asyncio.sleep(self._bridge_grace_s)
+        except asyncio.CancelledError:
+            return
+        if self._ws is None and not self._stopping:
+            self.request_stop()
+
     async def _bridge(self, request: web.Request) -> web.StreamResponse:
         if not self._authorized(request):
             return web.Response(status=403, text="forbidden")
         ws = web.WebSocketResponse(heartbeat=30.0, max_msg_size=MAX_WS_MSG_BYTES)
         await ws.prepare(request)
+        self._cancel_grace()
         prev = self._ws
         if prev is not None and not prev.closed:
             await prev.close(code=1000, message=b"replaced")
@@ -284,8 +302,13 @@ class VideoWorker:
         finally:
             if self._ws is ws:
                 self._ws = None
-            if self._ws is None and not self._stopping:
-                self.request_stop()
+            if self._ws is None and not self._stopping and (self._stop_event is None or not self._stop_event.is_set()):
+                # При живом stdin даём мосту окно на переподключение; без watch_stdin останавливаемся сразу.
+                if self._watch_stdin and self._bridge_grace_s > 0.0:
+                    self._cancel_grace()
+                    self._grace_task = asyncio.create_task(self._grace_stop(), name="video_worker:grace")
+                else:
+                    self.request_stop()
         return ws
 
     def _start_stdin_watchdog(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -327,6 +350,7 @@ class VideoWorker:
         sys.stdout.flush()
         await self._stop_event.wait()
         self._stopping = True
+        self._cancel_grace()
         if self._out_event is not None:
             self._out_event.set()
         for task in (self._state_task, self._sender_task):

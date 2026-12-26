@@ -135,6 +135,7 @@ class HomeRuntimeMixin:
         self.app_checked_at: datetime | None = None
         self.last_error: str | None = None
         self.last_success_at: datetime | None = None
+        self._applied_version: str | None = None
         self._wake_task: Any = None
 
     def _init_bundle(self, client: ManagerClient) -> None:
@@ -150,6 +151,7 @@ class HomeRuntimeMixin:
             marker="video_engine/worker.py",
             max_files=200,
             max_total_bytes=16 * 1024 * 1024,
+            stream_file=getattr(client, "async_video_file_stream", None),
         )
         self.models_store = PackageStore(
             self.env,
@@ -159,6 +161,7 @@ class HomeRuntimeMixin:
             marker="models.json",
             max_files=40,
             max_total_bytes=64 * 1024 * 1024,
+            stream_file=getattr(client, "async_models_file_stream", None),
         )
 
     @property
@@ -348,6 +351,8 @@ class HomeRuntimeMixin:
                 self.sip_bridge.apply(config)
             except Exception as err:  # noqa: BLE001 - мост не роняет синхронизацию
                 LOGGER.warning("SIP-мост: конфиг не применился: %s", err)
+        ver = config.get("version")
+        self._applied_version = ver if isinstance(ver, str) else None
 
     async def async_load_packages(self) -> None:
         """Загрузить с диска сохранённые версии видеодвижка и моделей."""

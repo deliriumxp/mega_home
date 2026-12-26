@@ -60,22 +60,28 @@ class DeviceEventStore:
         # Кэш прежних выпусков мог держать 2000 кадров с крупными телами — режем сразу.
         self._snapshot()
 
-    def add(self, frame: dict[str, Any]) -> None:
+    def add(self, frame: dict[str, Any], data_size: int | None = None) -> None:
         """Одно опубликованное ЛОКАЛЬНОЕ событие (`EventHub.publish`) — в ленту его устройства."""
         access = str(frame.get("access") or "")
         if not access:
             return
         events = self._by_access.setdefault(access, [])
         entry = {
-            "id": frame.get("id"),
-            "at": frame.get("at"),
-            "source": frame.get("source"),
-            "event": frame.get("event"),
-            "data": _small(frame.get("data")),
+            "id": frame.get("id"), "at": frame.get("at"), "source": frame.get("source"),
+            "event": frame.get("event"), "data": _small(frame.get("data"), data_size),
         }
         if not (events and _coalesce_json_array(events[-1], entry)):
+            at = entry.get("at") or 0
+            in_order = not events or at >= (events[-1].get("at") or 0)
             events.append(entry)
-        self._by_access[access] = _trimmed(events)
+            if not in_order:
+                events.sort(key=lambda event: event.get("at") or 0)
+        cutoff = time() - RETENTION_S
+        if events and ((events[0].get("at") or 0) < cutoff or len(events) > CAP_PER_DEVICE):
+            start = max(0, len(events) - CAP_PER_DEVICE)
+            while start < len(events) and (events[start].get("at") or 0) < cutoff:
+                start += 1
+            del events[:start]
         self._saver.touch()
 
     def mark(self, access: Any, event_id: str, file: dict[str, Any]) -> None:
@@ -129,10 +135,10 @@ def _fit(fresh: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return fresh[len(fresh) - keep :]
 
 
-def _small(data: Any) -> Any:
+def _small(data: Any, size: int | None = None) -> Any:
     """Тело события не больше `MAX_EVENT_DATA_BYTES`; крупнее — метка с размером."""
-    size = len(json.dumps(data, default=str))
-    return {"truncated": True, "bytes": size} if size > MAX_EVENT_DATA_BYTES else data
+    total = len(json.dumps(data, default=str)) if size is None else size
+    return {"truncated": True, "bytes": total} if total > MAX_EVENT_DATA_BYTES else data
 
 
 def _coalesce_json_array(prev: dict[str, Any], entry: dict[str, Any]) -> bool:

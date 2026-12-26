@@ -18,6 +18,7 @@ from typing import Any
 
 from . import native_nn, nn
 from .const import LOGGER
+from .geom_util import point_in_poly as _point_in_poly
 
 Box = tuple[float, float, float, float]
 MODEL = nn.model_path("object_model.npz")
@@ -297,24 +298,6 @@ def motion_roi(motion_boxes: list[Any] | None, *, margin: float = 0.40, min_frac
     if (x1 - x0) * (y1 - y0) > max_area:
         return None
     return (x0, y0, x1, y1)
-
-
-def _point_in_poly(x: float, y: float, poly: list[Any]) -> bool:
-    inside = False
-    n = len(poly)
-    if n < 3:
-        return False
-    j = n - 1
-    for i in range(n):
-        try:
-            xi, yi = float(poly[i][0]), float(poly[i][1])
-            xj, yj = float(poly[j][0]), float(poly[j][1])
-        except (TypeError, ValueError, IndexError):
-            return False
-        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-9) + xi):
-            inside = not inside
-        j = i
-    return inside
 
 
 def _foot_masked_px(x0: float, y0: float, x1: float, y1: float, w_px: int, h_px: int, mask: Any) -> bool:
