@@ -298,7 +298,7 @@ def build_plan(np: Any, graph: dict[str, Any], *, arm_sdot: bool = False) -> dic
         is_simcc_tail_1x1 = sidx >= simcc_fp32_from and op_name == "conv" and "w1" in item
         _pack_op(
             np, cop, op_name, item, keep_refs,
-            allow_i8=(in_tids[0] != 0 and out_tid not in outputs and "cct" not in graph and not is_simcc_tail_1x1),
+            allow_i8=(in_tids[0] != 0 and out_tid not in outputs and ("cct" not in graph or bool(graph["cct"].get("i8"))) and not is_simcc_tail_1x1),
             arm_sdot=arm_sdot,
         )
 

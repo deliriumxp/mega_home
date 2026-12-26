@@ -58,17 +58,24 @@ def test_plate_det_model_loads_native_and_runs():
 
 
 def test_plate_ocr_model_loads_native_and_runs():
+    from mega_home.core import native_nn
+
     assert plate.OCR_MODEL.is_file()
     graph = nn.load_graph(np, plate.OCR_MODEL)
     assert "_native" in graph
     assert "cct" in graph
-    x = np.zeros((3, 64, 128), dtype=np.float32)
+    cct = graph["cct"]
+    h, w = int(cct["h"]), int(cct["w"])
+    x = np.random.default_rng(7).uniform(0.0, 1.0, size=(3, h, w)).astype(np.float32)
     out = nn.run_graph(np, graph, x)[0]
-    assert out.shape == (64, 5, 13)
+    assert out.shape[0] == 64 and out.shape[1] * out.shape[2] == int(cct["pos"].shape[0])
     np_graph = {k: v for k, v in graph.items() if k != "_native"}
     out_np = nn.run_graph(np, np_graph, x)[0]
-    assert float(np.abs(out - out_np).max()) < 1e-3
-    probs = plate._run_cct(np, graph["cct"], out)
+    out_fp = native_nn.run_graph(np, graph["_native"], x, cpu_flags=0)[0]
+    assert float(np.abs(out_fp - out_np).max()) < 1e-3
+    cos = float(np.dot(out.reshape(-1), out_np.reshape(-1)) / (np.linalg.norm(out) * np.linalg.norm(out_np) + 1e-12))
+    assert cos > 0.999
+    probs = plate._run_cct(np, cct, out)
     assert probs.shape == (9, 37)
 
 

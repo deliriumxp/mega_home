@@ -376,16 +376,21 @@ class MotionLoop:
             self.on_motion(on, time.time())
 
 
-def _parse_classes(raw: Any) -> tuple[tuple[str, tuple[int, ...]], ...]:
+def _parse_classes(raw: Any) -> tuple[tuple[str, tuple[int | str, ...]], ...]:
     if not isinstance(raw, dict):
         return tuple(DEFAULT_CLASSES.items())
-    out: list[tuple[str, tuple[int, ...]]] = []
+    out: list[tuple[str, tuple[int | str, ...]]] = []
     for key, vals in raw.items():
         if not isinstance(key, str) or not key.isascii() or not key.isidentifier() or len(key) > 24 or key in ("motion", "face"):
             continue
         if not isinstance(vals, list):
             continue
-        cids = tuple(int(v) for v in vals if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 80)
+        cids = tuple(
+            int(v) if isinstance(v, int) and not isinstance(v, bool) else v
+            for v in vals
+            if (isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 80)
+            or (isinstance(v, str) and v.isascii() and v.isidentifier() and len(v) <= 24)
+        )
         if cids:
             out.append((key, cids))
     return tuple(out) if out else tuple(DEFAULT_CLASSES.items())

@@ -560,15 +560,15 @@ def test_detect_objects_не_отсекает_по_маске_объект_об�
     assert "person" in found
 
 
-def test_сопоставление_классов_coco80_в_9_классовую_модель_без_коллизий(monkeypatch) -> None:
-    """Менеджер шлёт индексы COCO-80 (`animal=[15..19]`, `vehicle=[1,2,3,5,7]`). В 9-классовой модели
-    индексы 5 и 7 — это кошка и птица, а не автобус/грузовик: маппинг по `class_names` обязан развести их чисто."""
+def test_сопоставление_классов_coco80_в_11_классовую_модель_без_коллизий(monkeypatch) -> None:
+    """Менеджер шлёт индексы COCO-80 (`animal=[15..19]`, `vehicle=[1,2,3,5,7]`) или строковые имена (`fire`/`smoke`).
+    В 11-классовой модели индексы 5 и 7 — это кошка и птица, а не автобус/грузовик: маппинг по `class_names` обязан развести их чисто."""
     real = person.load(np, variant="fast")
     class_names = real["graph"].get("class_names")
-    assert class_names == ("person", "bicycle", "motorcycle", "car", "truck_bus", "cat", "dog", "bird", "bag_package")
+    assert class_names == ("person", "bicycle", "motorcycle", "car", "truck_bus", "cat", "dog", "bird", "bag_package", "fire", "smoke")
 
-    # Голова 9 классов: сработала только кошка (idx=5) и птица (idx=7).
-    head = np.zeros((5 + 9, 6, 10), dtype=np.float32)
+    # Голова 11 классов: сработала только кошка (idx=5) и птица (idx=7).
+    head = np.zeros((5 + 11, 6, 10), dtype=np.float32)
     head[0, 2, 2], head[1, 2, 2], head[2, 2, 2], head[3, 2, 2] = 0.5, 0.5, np.log(1.5), np.log(1.5)
     head[4, 2, 2], head[5 + 5, 2, 2] = 0.9, 0.9  # cat
     head[0, 3, 7], head[1, 3, 7], head[2, 3, 7], head[3, 3, 7] = 0.5, 0.5, np.log(1.5), np.log(1.5)
@@ -581,12 +581,16 @@ def test_сопоставление_классов_coco80_в_9_классову�
     found, _ = person.detect_objects(np, model, frame, classes, threshold=0.5)
     assert "animal" in found and "vehicle" not in found and "person" not in found
 
-    # Проверяем сумку (COCO 24/26/28 → idx 8) и грузовик (COCO 5/7 → idx 4).
-    head2 = np.zeros((5 + 9, 6, 10), dtype=np.float32)
+    # Проверяем сумку (COCO 24/26/28 → idx 8), грузовик (COCO 5/7 → idx 4) и строковые классы огня/дыма (idx 9/10).
+    parsed = dict(mo._parse_classes({"vehicle": [1, 2, 3, 5, 7], "bag": [24, 26, 28], "fire": ["fire"], "smoke": ["smoke"]}))
+    assert parsed["fire"] == ("fire",) and parsed["smoke"] == ("smoke",)
+    head2 = np.zeros((5 + 11, 6, 10), dtype=np.float32)
     head2[0, 2, 2], head2[1, 2, 2], head2[2, 2, 2], head2[3, 2, 2] = 0.5, 0.5, np.log(1.5), np.log(1.5)
     head2[4, 2, 2], head2[5 + 4, 2, 2] = 0.9, 0.9  # truck_bus
     head2[0, 3, 7], head2[1, 3, 7], head2[2, 3, 7], head2[3, 3, 7] = 0.5, 0.5, np.log(1.5), np.log(1.5)
     head2[4, 3, 7], head2[5 + 8, 3, 7] = 0.9, 0.85  # bag_package
+    head2[0, 1, 5], head2[1, 1, 5], head2[2, 1, 5], head2[3, 1, 5] = 0.5, 0.5, np.log(1.5), np.log(1.5)
+    head2[4, 1, 5], head2[5 + 9, 1, 5], head2[5 + 10, 1, 5] = 0.9, 0.88, 0.82  # fire + smoke
     monkeypatch.setattr(person.nn, "run_graph", lambda *_a: [head2])
-    found2, _ = person.detect_objects(np, model, frame, {"vehicle": (1, 2, 3, 5, 7), "bag": (24, 26, 28)}, threshold=0.5)
-    assert "vehicle" in found2 and "bag" in found2
+    found2, _ = person.detect_objects(np, model, frame, parsed, threshold=0.5)
+    assert "vehicle" in found2 and "bag" in found2 and "fire" in found2 and "smoke" in found2
