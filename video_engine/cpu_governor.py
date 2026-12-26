@@ -79,6 +79,8 @@ class CpuGovernor:
         elif cpu < low:
             step = min(0.30, ((low - cpu) / max(low, 20.0)) * 0.25)
             self._pressure = max(0.0, self._pressure - step)
+        elif self._pressure > 0.0:
+            self._pressure = max(0.0, self._pressure - 0.04)
 
     def _tier_scale(self, tier: str) -> float:
         p = self._pressure
