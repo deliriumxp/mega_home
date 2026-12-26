@@ -165,6 +165,8 @@ class MotionLoop:
                 if self._prev_boxes:
                     kw["prev_boxes"] = dict(self._prev_boxes)
             if getattr(_detect_objects, "_supports_roi_mask", False):
+                if keep_labels and self._prev_boxes and "prev_boxes" not in kw:
+                    kw["prev_boxes"] = dict(self._prev_boxes)
                 if roi is not None:
                     kw["roi"] = roi
                 if self._mask:

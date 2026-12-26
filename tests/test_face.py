@@ -856,3 +856,61 @@ def test_face_watch_не_блокируется_на_медленном_hi_res_�
         fw._cancel_hi_res()  # noqa: SLF001
 
     asyncio.run(run())
+
+
+def test_лицо_не_отлетает_на_дальний_keepBox_не_удерживает_фон_и_пишет_сырой_трек_в_архив(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from mega_home.core import live_boxes, video_pipeline
+
+    # 1) Масштабируемый BoxTracker и keep_named_boxes не перекидывают мелкую рамку лица в центр кадра.
+    tr = live_boxes.BoxTracker()
+    tr.update([[0.08, 0.20, 0.05, 0.09]], 10.0, hold_s=0.7, ttl_s=4.0)
+    tr.update([[0.32, 0.30, 0.05, 0.09]], 10.3, hold_s=0.7, ttl_s=4.0)
+    assert len(tr.current(10.3)) == 2  # Не склеились как один трек
+    kept = live_boxes.keep_named_boxes({"p1": [0.08, 0.20, 0.05, 0.09]}, {}, {"p1": "Иван"}, [[0.22, 0.25, 0.05, 0.09]])
+    assert kept == {}
+
+    # 2) FaceWatch с включённым person отсекает нераспознанное лицо на статичном фоне, не переносит keepBox и пишет сырой трек.
+    t_mono = [100.0]
+    monkeypatch.setattr(video_pipeline.time, "monotonic", lambda: t_mono[0])
+    analytics_log: list[tuple[list[list[float]], list[dict]]] = []
+    plan = SimpleNamespace(
+        id="onvif-living", streams={}, record=None,
+        detect=SimpleNamespace(stream="sub", params={
+            "person": {"classes": {"person": [0]}, "threshold": 0.5},
+            "face": {"threshold": 0.45, "boxHoldSec": 1.0, "tailSec": 6.0},
+        }),
+    )
+    rec_ns = SimpleNamespace(sightings=face.FaceSightings(), publish=lambda *_a, **_kw: None)
+    pipe = video_pipeline.CameraPipeline(rec_ns, plan, Path("/tmp"))
+    monkeypatch.setattr(pipe, "note_face_analytics", lambda boxes, faces, _at: analytics_log.append((list(boxes), list(faces))))
+
+    # Комната пустая (ни людей, ни движения) — нераспознанное лицо на ёлке отсекается полностью.
+    pipe.faces._observe(np, {
+        "detMs": 8, "recMs": 10,
+        "faces": [{"match": None, "bestScore": 0.1, "face": {"w": 40, "h": 48, "box": [0.45, 0.35, 0.05, 0.09]}, "vector": [1.0, 0.0], "crop": b"x"}],
+        "boxOnly": [[0.46, 0.36, 0.04, 0.07]],
+    }, 10.0, 10.0)
+    assert pipe.faces.live_boxes() == [] and pipe.faces.unknown == []
+
+    # Входит человек слева: рамка человека [0.04, 0.15, 0.14, 0.55], опознанное лицо [0.08, 0.20, 0.05, 0.09].
+    pipe.person_boxes([(7.0, 14.0, 32.0, 67.0)])
+    pipe.faces._observe(np, {
+        "detMs": 8, "recMs": 12,
+        "faces": [{"match": {"id": "p1", "name": "Иван", "score": 0.8}, "face": {"w": 40, "h": 48, "box": [0.08, 0.20, 0.05, 0.09]}, "vector": [0.0, 1.0], "crop": b"a"}],
+    }, 10.2, 10.2)
+    assert len(pipe.faces.live_boxes()) == 1 and analytics_log[-1][0] == [[0.08, 0.20, 0.05, 0.09]]
+
+    # Через 0.2 с человек вышел: дальний keepBox на ёлке (0.24, 0.25) НЕ подхватывается, а в архив сразу пишется пусто (без hold).
+    t_mono[0] = 100.4
+    pipe.person_boxes([])
+    pipe.faces._observe(np, {"detMs": 8, "recMs": 0, "faces": [], "keepBoxes": [[0.24, 0.25, 0.05, 0.09]]}, 10.4, 10.4)
+    assert analytics_log[-1][0] == [] and analytics_log[-1][1] == []
+    # В живом просмотре удержана только старая рамка слева, но не центр кадра.
+    assert pipe.faces.live_boxes() == [[0.08, 0.20, 0.05, 0.09]]
+
+    # Даже близкий keepBox не самоподдерживается дольше 1.2 с после последнего сильного кадра.
+    pipe.person_boxes([(7.0, 14.0, 32.0, 67.0)])
+    t_mono[0] = 101.6
+    pipe.faces._observe(np, {"detMs": 8, "recMs": 0, "faces": [], "keepBoxes": [[0.085, 0.205, 0.05, 0.09]]}, 11.6, 11.6)
+    assert analytics_log[-1][0] == []

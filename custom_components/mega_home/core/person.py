@@ -444,7 +444,12 @@ def detect_objects(
                     continue
                 if collect and people_all:
                     candidates.append((sc, box))
-                if motion_px is not None and label not in keep_labels and not _overlaps_motion((x0, y0, x1, y1), motion_px):
+                kept_match = bool(prev_lbl) and any(_box_iou(box, pb) >= 0.25 for pb in prev_lbl)
+                if motion_px is not None:
+                    allow_static = label in keep_labels and (kept_match or not prev_lbl)
+                    if not allow_static and not _overlaps_motion((x0, y0, x1, y1), motion_px):
+                        continue
+                elif not people_all and label in keep_labels and prev_lbl and not kept_match:
                     continue
                 if sc > cur_best:
                     best[label] = (sc, box)

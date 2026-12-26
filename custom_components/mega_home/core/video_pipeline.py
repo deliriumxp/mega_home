@@ -173,7 +173,7 @@ class CameraPipeline:
             self.record.motion(on, at)
 
     def motion_boxes(self, boxes: list[tuple[int, int, int, int]]) -> None:
-        if not boxes or (not self.plates.enabled and not self.poses.available):
+        if not boxes or (not self.plates.enabled and not self.poses.available and self.faces.threshold is None):
             return
         norm = [
             [round(float(x) / motion.WIDTH, 4), round(float(y) / motion.HEIGHT, 4),
@@ -185,6 +185,8 @@ class CameraPipeline:
                 self.plates.pulse(norm)
             if self.poses.available:
                 self.poses.pulse(norm)
+            if self.faces.threshold is not None:
+                self.faces.pulse(norm)
 
     def share(self, at: float, value: float) -> None:
         self.activity.note(at, value)
@@ -317,9 +319,8 @@ class CameraPipeline:
         if norm and self.poses.bg_enabled:
             self.poses.pulse(None, now)
         changed = self._person_tracker.update(norm, now, self._box_hold_s, self._box_ttl_s)
-        cur_boxes = self._person_tracker.current(now)
         if self._people_enabled:
-            self.analytics.note_person(self._wall_from_mono(self._person_captured_at if cur_boxes else 0.0), cur_boxes)
+            self.analytics.note_person(self._wall_from_mono(self._person_captured_at if norm else 0.0), norm)
         if changed:
             self.note_live_change()
 
@@ -515,7 +516,7 @@ class CameraPipeline:
         run = motion.MotionLoop(
             np, params, emit=self.emit, on_motion=self.motion_changed if drives_marks else None, on_share=self.share,
             on_person_shot=self.person_shot, on_person_score=self.person_score, on_person_boxes=self.person_boxes,
-            on_motion_boxes=self.motion_boxes if (self.plates.enabled or self.poses.available) else None,
+            on_motion_boxes=self.motion_boxes if (self.plates.enabled or self.poses.available or self.faces.threshold is not None) else None,
             on_object_best=self.object_best, live_watch=lambda: time.monotonic() < self._live_until,
             detect_sem=getattr(self.rec, "detect_sem", None),
             live_detect_sem=getattr(self.rec, "live_detect_sem", None),
