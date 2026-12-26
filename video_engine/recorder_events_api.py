@@ -109,19 +109,21 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
             after, wait = None, 0.0
         watch_on = request.query.get("watch") not in ("0", "false")
         pose_on = watch_on and request.query.get("pose") in ("1", "true")
+        hand_on = watch_on and request.query.get("hand") in ("1", "true")
         raw_pm = request.query.get("poseModel", "")
         pose_model = raw_pm if raw_pm in pose.VARIANTS else None
+        hand_kw = {"hand": True} if hand_on else {}
         if after is not None and wait > 0.0 and after == pipeline.live_seq:
             if watch_on:
                 if pose_model is not None:
-                    pipeline.touch_live_watch(pose=pose_on, pose_model=pose_model)
+                    pipeline.touch_live_watch(pose=pose_on, pose_model=pose_model, **hand_kw)
                 else:
-                    pipeline.touch_live_watch(pose=pose_on)
+                    pipeline.touch_live_watch(pose=pose_on, **hand_kw)
             await pipeline.wait_live(after, wait)
         data = (
-            pipeline.live_detect(watch=watch_on, pose=pose_on, pose_model=pose_model)
+            pipeline.live_detect(watch=watch_on, pose=pose_on, pose_model=pose_model, **hand_kw)
             if pose_model is not None
-            else pipeline.live_detect(watch=watch_on, pose=pose_on)
+            else pipeline.live_detect(watch=watch_on, pose=pose_on, **hand_kw)
         )
         return web.json_response(data, headers={"Cache-Control": "no-store"})
 

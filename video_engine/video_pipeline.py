@@ -30,6 +30,7 @@ from .activity import ActivityBuckets
 from .const import LOGGER
 from .custom_obj_watch import CustomObjWatch
 from .face_watch import FaceWatch
+from .hand_watch import HandWatch
 from .plate_watch import PlateWatch
 from .pose_watch import PoseWatch
 from .go2rtc_embed import API_PORT
@@ -93,6 +94,7 @@ class CameraPipeline(PipelineLiveMixin):
         self.faces = FaceWatch(self)
         self.plates = PlateWatch(self)
         self.poses = PoseWatch(self)
+        self.hands = HandWatch(self)
         self.custom_objs = CustomObjWatch(self)
         options = plan.detect.params.get("person") if plan.detect else None
         opts = options if isinstance(options, dict) else {}
@@ -199,6 +201,7 @@ class CameraPipeline(PipelineLiveMixin):
             self.faces.close()
             self.plates.close()
             self.poses.close()
+            self.hands.close()
             self.custom_objs.close()
             for key in list(self._loops) + list(self._consumers):
                 self._retire(key)
@@ -491,6 +494,7 @@ class CameraPipeline(PipelineLiveMixin):
             self.faces.close()
             self.plates.close()
             self.poses.close()
+            self.hands.close()
             self.custom_objs.close()
             run.close()
             self._active_frames.clear()
