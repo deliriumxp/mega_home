@@ -131,6 +131,7 @@ async def wait_active(
     limit = min(max(float(timeout_s), 0.5), WAIT_MAX_S)
     deadline = time.monotonic() + limit
     url = f"{api}/api/streams?src={quote(name, safe='')}"
+    delay = step_s
     while True:
         try:
             async with session.get(url) as answer:
@@ -142,4 +143,5 @@ async def wait_active(
             pass
         if time.monotonic() >= deadline:
             return False
-        await asyncio.sleep(min(step_s, max(0.0, deadline - time.monotonic())))
+        await asyncio.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+        delay = min(0.5, 0.25 if delay < 0.25 else 0.5) if step_s >= WAIT_STEP_S else min(delay * 2.5, 0.5)

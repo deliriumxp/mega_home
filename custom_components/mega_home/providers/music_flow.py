@@ -26,7 +26,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ..core.const import LOGGER
-from .music_fade import _Fader
+from .music_fade import _Fader, join_pcm
 from .music_flow_feed import (
     PREFETCH_S, PREFETCH_WAIT_S, SILENCE_MS, Prefetch, buffer_radio_pcm, fade_out, read_head, silence, stop_process,
 )
@@ -467,6 +467,18 @@ class FlowSession:
                 await sink.write(out)
             samples_in += len(out) // _PCM_FRAME
 
+        async def _fade_out_async(pcm: bytes) -> bytes:
+            if not pcm:
+                return b""
+            return await asyncio.to_thread(fade_out, pcm) if len(pcm) >= 1024 else fade_out(pcm)
+
+        async def _join_async(held: bytes, head: bytes) -> bytes:
+            if not held:
+                return head
+            if not head:
+                return held
+            return await asyncio.to_thread(join_pcm, held, head) if min(len(held), len(head)) >= 1024 else join_pcm(held, head)
+
         async def open_item(item: MediaItem, start: float) -> tuple[FlowProcess, bytes] | None:
             """Открыть элемент: ссылка, декодер и головка окна фейда; `None` — у элемента нет звука."""
             generated = self.generated(item) if self.generated is not None else None
@@ -475,7 +487,12 @@ class FlowSession:
                 if source is None:
                     return None
                 generated = await decoder(source, start)
-            return generated, await read_head(generated, self.fade_bytes)
+            try:
+                return generated, await read_head(generated, self.fade_bytes)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await generated.stop()
+                raise
 
         prefetch = Prefetch(open_item)
         fader = _Fader(self.fade_bytes)
@@ -484,6 +501,7 @@ class FlowSession:
         switched = False
         # Звук уже шёл: на смене тишина держит поток, а до первого элемента колонка и так ждёт.
         played = False
+        opening: asyncio.Task[tuple[FlowProcess, bytes] | None] | None = None
         try:
             if encoder is not None:
                 sink = await encoder(broadcast)
@@ -501,11 +519,27 @@ class FlowSession:
                 if switched or not opening.done():
                     # Ручная смена или следующий не готов: старое гаснет сразу, пока новое открывается —
                     # тишина. Поток не прерывается: колонка не опустошает буфер и не набирает его заново.
-                    await push(fade_out(fader.flush()))
+                    await push(await _fade_out_async(fader.flush()))
                     while played and not opening.done() and encoder is not None and self._readers:
                         await push(silence(SILENCE_MS))
                 switched = False
-                opened = await opening
+                if not self._readers and encoder is not None and item.source:
+                    if without_readers_since is None:
+                        without_readers_since = clock()
+                    left = RADIO_RECONNECT_S - (clock() - without_readers_since)
+                    if left <= 0:
+                        return
+                    done, _ = await asyncio.wait({opening}, timeout=left)
+                    if opening in done:
+                        opened = opening.result()
+                    elif self._readers:
+                        without_readers_since = None
+                        opened = await opening
+                    else:
+                        return
+                else:
+                    opened = await opening
+                opening = None
                 if opened is None:
                     # Трек без ссылки (снят у правообладателя, регион) — пропуск, а не конец музыки:
                     # раньше один такой трек гасил весь поток и группу.
@@ -529,14 +563,31 @@ class FlowSession:
                         mark_at(lambda at, item=item: started(item, at))
                     # С головкой микшуется придержанный хвост доигранного (кроссфейд); после ручной
                     # смены хвоста нет — новое звучит сразу.
-                    out = fader.join(head)
+                    out = await _join_async(fader.flush(), head)
                     await push(out)
                     item_samples += len(out) // _PCM_FRAME
                     if item.source and encoder is not None:
                         pcm_buffer = asyncio.Queue(RADIO_PCM_CHUNKS)
                         producer = asyncio.create_task(buffer_radio_pcm(process, pcm_buffer))
                     while True:
-                        chunk = await (process.read(FLOW_CHUNK) if pcm_buffer is None else pcm_buffer.get())
+                        if not self._readers and encoder is not None and item.source:
+                            if without_readers_since is None:
+                                without_readers_since = clock()
+                            left = RADIO_RECONNECT_S - (clock() - without_readers_since)
+                            if left <= 0:
+                                return
+                            try:
+                                chunk = await asyncio.wait_for(
+                                    process.read(FLOW_CHUNK) if pcm_buffer is None else pcm_buffer.get(),
+                                    timeout=left,
+                                )
+                            except (TimeoutError, asyncio.TimeoutError):  # noqa: UP041 — 3.10
+                                if self._readers:
+                                    without_readers_since = None
+                                    continue
+                                return
+                        else:
+                            chunk = await (process.read(FLOW_CHUNK) if pcm_buffer is None else pcm_buffer.get())
                         if not chunk:
                             if producer is not None:
                                 await producer
@@ -580,11 +631,19 @@ class FlowSession:
                 if self.on_end is not None:
                     await self.on_end()
                 if self.current is item:  # очередь кончилась: дописываем придержанное и закрываем
-                    await push(fade_out(fader.flush()))
+                    await push(await _fade_out_async(fader.flush()))
                     return
         except Exception:  # noqa: BLE001 — упавший поток не должен вешать читателей молча
             LOGGER.exception("Поток сессии %s упал", self.token)
         finally:
+            if opening is not None:
+                if not opening.done():
+                    opening.cancel()
+                    with contextlib.suppress(BaseException):
+                        await opening
+                elif not opening.cancelled() and opening.exception() is None:
+                    if (res := opening.result()) is not None:
+                        await stop_process(res[0])
             prefetch.drop()
             if sink is not None:
                 await sink.stop()

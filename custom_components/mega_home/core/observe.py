@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import time
 from datetime import timedelta
@@ -135,14 +136,18 @@ class Observer:
         pings = [t for t in due if t["request"].get("kind") == "ping"]
         found = await presence.check(self._env, [t["request"]["host"] for t in pings]) if pings else {}
         results = [(t, bool(found.get(t["request"]["host"], {}).get("ok")), found.get(t["request"]["host"], {})) for t in pings]
-        for target in due:
-            if target["request"].get("kind") == "ping":
-                continue
-            try:
-                answer = await connect_mod.perform(target["request"])
-                results.append((target, True, {"method": target["request"].get("kind")}))
-            except Exception as err:  # noqa: BLE001
-                results.append((target, False, {"method": target["request"].get("kind"), "reason": str(err)[:200]}))
+        other = [t for t in due if t["request"].get("kind") != "ping"]
+        if other:
+            sem = asyncio.Semaphore(8)
+            async def _probe(target: dict[str, Any]) -> tuple[dict[str, Any], bool, dict[str, Any]]:
+                kind = target["request"].get("kind")
+                async with sem:
+                    try:
+                        await connect_mod.perform(target["request"])
+                        return (target, True, {"method": kind})
+                    except Exception as err:  # noqa: BLE001
+                        return (target, False, {"method": kind, "reason": str(err)[:200]})
+            results.extend(await asyncio.gather(*(_probe(t) for t in other)))
         return results
 
     def _apply(self, target: dict[str, Any], ok: bool, answer: dict[str, Any], now: int) -> None:

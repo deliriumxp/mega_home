@@ -44,9 +44,12 @@ class FrameTape:
         self.head = 0
         self.active = False
         self.eof = False
+        self._active_readers = 0
         self._wakeup: asyncio.Future[None] | None = None
 
     def activate(self) -> None:
+        if len(self._ring) != TAPE_CAPACITY:
+            self._ring = [None] * TAPE_CAPACITY
         self.active = True
         self.eof = False
 
@@ -59,10 +62,12 @@ class FrameTape:
 
     def finish(self) -> None:
         self.eof = True
+        if self._active_readers == 0:
+            self._ring = []
         self._notify()
 
     def abort(self) -> None:
-        self._ring = [None] * TAPE_CAPACITY
+        self._ring = []
         self.head = 0
         self.active = False
         self.eof = True
@@ -103,6 +108,8 @@ class FrameTape:
         for reader, player in tape_readers:
             if 0 <= reader.cursor <= limit:
                 on_overflow(reader, player)
+        if len(self._ring) != TAPE_CAPACITY:
+            self._ring = [None] * TAPE_CAPACITY
         self._ring[self.head % TAPE_CAPACITY] = frame
         self.head += 1
         self._notify()
@@ -122,54 +129,62 @@ class FrameTape:
             preroll = min(self.head, PREROLL_FRAMES)
             reader.cursor = (self.head - applied) - preroll
         paced_head = self.head
-        while not reader.closed:
-            await playing.wait()
-            if reader.closed:
-                break
-            current_delay = want_frames()
-            if current_delay < applied:
-                # Задержку уменьшили на ходу: перешагиваем кадры на серверной ленте без сброса пачки в сокет.
-                reader.cursor += applied - current_delay
-            applied = current_delay
-            head = self.head
-            target = head - applied
-            oldest = max(0, head - TAPE_CAPACITY)
-            if 0 <= reader.cursor < oldest:
-                break
-            if reader.cursor < target:
-                seq = reader.cursor
-                reader.cursor += 1
-                paced_head = head
-                chunk = silent_frame() if seq < 0 else self._ring[seq % TAPE_CAPACITY]
-                if chunk is not None:
-                    await write(chunk)
-                    on_write()
-                continue
-            # Задержку увеличили на ходу (`reader.cursor > target`): отдаём по 1 кадру тишины на каждый
-            # новый кадр насоса, сохраняя темп 1x, глубину буфера колонки и не повторяя уже сыгранное.
-            if reader.cursor > target and head > paced_head:
-                paced_head = head
-                silent = silent_frame()
-                if silent is not None:
-                    await write(silent)
-                    on_write()
-                continue
-            if self.eof:
-                if reader.cursor < 0 and silent_frame() is None:
-                    reader.cursor = 0
-                if reader.cursor >= head:
-                    break
-                await asyncio.sleep(MP3_FRAME_MS / 1000)
+        self._active_readers += 1
+        try:
+            while not reader.closed:
+                await playing.wait()
                 if reader.closed:
                     break
-                seq = reader.cursor
-                reader.cursor += 1
-                chunk = silent_frame() if seq < 0 else self._ring[seq % TAPE_CAPACITY]
-                if chunk is not None:
-                    await write(chunk)
-                    on_write()
-                continue
-            await self.wait_change(head, reader)
+                current_delay = want_frames()
+                if current_delay < applied:
+                    # Задержку уменьшили на ходу: перешагиваем кадры на серверной ленте без сброса пачки в сокет.
+                    reader.cursor += applied - current_delay
+                applied = current_delay
+                head = self.head
+                target = head - applied
+                oldest = max(0, head - TAPE_CAPACITY)
+                if 0 <= reader.cursor < oldest:
+                    break
+                if reader.cursor < target:
+                    if not self._ring:
+                        break
+                    seq = reader.cursor
+                    reader.cursor += 1
+                    paced_head = head
+                    chunk = silent_frame() if seq < 0 else self._ring[seq % TAPE_CAPACITY]
+                    if chunk is not None:
+                        await write(chunk)
+                        on_write()
+                    continue
+                # Задержку увеличили на ходу (`reader.cursor > target`): отдаём по 1 кадру тишины на каждый
+                # новый кадр насоса, сохраняя темп 1x, глубину буфера колонки и не повторяя уже сыгранное.
+                if reader.cursor > target and head > paced_head:
+                    paced_head = head
+                    silent = silent_frame()
+                    if silent is not None:
+                        await write(silent)
+                        on_write()
+                    continue
+                if self.eof:
+                    if reader.cursor < 0 and silent_frame() is None:
+                        reader.cursor = 0
+                    if reader.cursor >= head or not self._ring:
+                        break
+                    await asyncio.sleep(MP3_FRAME_MS / 1000)
+                    if reader.closed or not self._ring:
+                        break
+                    seq = reader.cursor
+                    reader.cursor += 1
+                    chunk = silent_frame() if seq < 0 else self._ring[seq % TAPE_CAPACITY]
+                    if chunk is not None:
+                        await write(chunk)
+                        on_write()
+                    continue
+                await self.wait_change(head, reader)
+        finally:
+            self._active_readers -= 1
+            if self.eof and self._active_readers == 0:
+                self._ring = []
 
 
 async def serve_pcm_queue(

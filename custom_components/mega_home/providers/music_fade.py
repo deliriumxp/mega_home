@@ -37,17 +37,24 @@ class _Fader:
     def join(self, head: bytes) -> bytes:
         """Смешать придержанный хвост с головкой нового элемента: микс и остатки обоих кусков."""
         held, self._held = self._held, b""
-        if not held:
-            return head
-        # По границе кадра (все каналы отсчёта): иначе стерео поменяло бы каналы местами.
-        border = min(len(held), len(head)) // FRAME_BYTES * FRAME_BYTES
-        rest = held[border:] if len(held) > len(head) else head[border:]
-        return mix_pcm(held[:border], head[:border]) + rest
+        return join_pcm(held, head)
 
     def flush(self) -> bytes:
         """Поток кончился: придержанное дописываем как есть."""
         held, self._held = self._held, b""
         return held
+
+
+def join_pcm(held: bytes, head: bytes) -> bytes:
+    """Смешать хвост прежнего элемента с головкой нового по границе кадра."""
+    if not held:
+        return head
+    if not head:
+        return held
+    # По границе кадра (все каналы отсчёта): иначе стерео поменяло бы каналы местами.
+    border = min(len(held), len(head)) // FRAME_BYTES * FRAME_BYTES
+    rest = held[border:] if len(held) > len(head) else head[border:]
+    return mix_pcm(held[:border], head[:border]) + rest
 
 
 def mix_pcm(tail: bytes, head: bytes) -> bytes:
