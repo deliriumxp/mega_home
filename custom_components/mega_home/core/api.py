@@ -19,8 +19,12 @@ from .const import (
     API_INTEGRATION_FILE,
     API_INTEGRATION_MANIFEST,
     API_MANAGED_COMMAND,
+    API_MODELS_FILE,
+    API_MODELS_MANIFEST,
     API_RELAY,
     API_VERSION,
+    API_VIDEO_FILE,
+    API_VIDEO_MANIFEST,
     ICON_SIZE,
     MANAGED_COMMAND_TIMEOUT,
     RELAY_TIMEOUT,
@@ -140,6 +144,22 @@ class ManagerClient:
     async def async_integration_file(self, path: str) -> bytes:
         """One file of the integration code, as bytes."""
         return await self._get_bytes(f"{API_INTEGRATION_FILE}?path={quote(path)}")
+
+    async def async_video_manifest(self) -> dict[str, Any]:
+        """Манифест пакета видеодвижка."""
+        return await self._get_json(API_VIDEO_MANIFEST)
+
+    async def async_video_file(self, path: str) -> bytes:
+        """Один файл пакета видеодвижка."""
+        return await self._get_bytes(f"{API_VIDEO_FILE}?path={quote(path)}")
+
+    async def async_models_manifest(self) -> dict[str, Any]:
+        """Манифест пакета моделей аналитики."""
+        return await self._get_json(API_MODELS_MANIFEST)
+
+    async def async_models_file(self, path: str) -> bytes:
+        """Один файл пакета моделей аналитики."""
+        return await self._get_bytes(f"{API_MODELS_FILE}?path={quote(path)}")
 
     async def _get_json(self, path: str) -> dict[str, Any]:
         _, payload = await self._request("GET", path)

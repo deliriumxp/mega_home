@@ -444,7 +444,8 @@ def test_совместимость_с_python_3_9_и_debian_bullseye() -> None:
 def test_работа_без_appkey_и_resampling_как_на_bullseye(monkeypatch: Any, tmp_path: Path) -> None:
     """Эмуляция Debian Bullseye: отсутствие `web.AppKey` (aiohttp 3.7) и `Image.Resampling`/`Transform` (Pillow 8.1)."""
     from PIL import Image
-    from mega_home.core import imaging, recorder_api, recorder_probe
+    from mega_home.core import imaging
+    from video_engine import recorder_api, recorder_probe
 
     monkeypatch.delattr(web, "AppKey", raising=False)
     monkeypatch.delattr(Image, "Resampling", raising=False)

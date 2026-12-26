@@ -15,9 +15,9 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from fake_host import FakeHost
-from mega_home.core import recorder as rec
-from mega_home.core import storage, video_spec
-from mega_home.core.video_pipeline import CameraPipeline
+from video_engine import recorder as rec
+from video_engine import storage, video_spec
+from video_engine.video_pipeline import CameraPipeline
 
 CAMERA = {
     "id": "onvif-aa",
@@ -102,8 +102,8 @@ def test_конвейер_заводит_пропавшие_и_сменивши�
 def test_запуск_записи_сначала_разбирает_куски_прежнего_ffmpeg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Ревью 2026-10-27: последний кусок перед перезапуском читателя (камера отвалилась — момент происшествия) не попадал
     в архив — новый ffmpeg переписывал список, кусок оставался сиротой в кэше."""
-    from mega_home.core import video_pipeline
-    from mega_home.core.video_reader import reader_plan
+    from video_engine import video_pipeline
+    from video_engine.video_reader import reader_plan
 
     import tempfile
 
@@ -132,8 +132,8 @@ def test_сбой_после_запуска_ffmpeg_не_оставляет_си�
     потребителя go2rtc, а с ним подключение к камере, до перезапуска HA."""
     import sys
 
-    from mega_home.core import video_pipeline
-    from mega_home.core.video_reader import reader_plan
+    from video_engine import video_pipeline
+    from video_engine.video_reader import reader_plan
 
     recorder, _published = _recorder(tmp_path, _Session())
     pipeline = CameraPipeline(recorder, _plan(DETECT_ONLY), tmp_path / ".cache")
@@ -189,8 +189,8 @@ def test_запуск_читателя_заводит_только_пропав�
     """Пропал поток из go2rtc — запуск читателя заводит его снова. ⚠ Живой поток повторным PUT НЕ трогается: go2rtc
     подменяет объект потока, новый потребитель открывает к камере ещё одно подключение, и панель Akuvox с малым
     числом RTSP-сессий перестала отдавать основной поток (.90.250 2026-10-27, читатель падал каждые ~15 с)."""
-    from mega_home.core import video_pipeline
-    from mega_home.core.video_reader import reader_plan
+    from video_engine import video_pipeline
+    from video_engine.video_reader import reader_plan
 
     session = _Session(live={"onvif_aa": {"producers": [{"url": "rtsp://u:p@10.0.0.5/main"}]}})
     recorder, _published = _recorder(tmp_path, session)
@@ -322,8 +322,8 @@ def test_служба_отвечает_по_камере_конвейера(tmp_
     """Дни, участки и сила движения — у записи конвейера тем же путём, что у прежней камеры."""
     from aiohttp.test_utils import TestClient, TestServer
 
-    from mega_home.core import services
-    from mega_home.core.recorder_api import start_api
+    from video_engine import services
+    from video_engine.recorder_api import start_api
 
     recorder, _published = _recorder(tmp_path)
     asyncio.run(recorder.reconfigure({"video": {"storage": str(tmp_path), "cameras": [CAMERA]}}))
@@ -349,7 +349,7 @@ def test_служба_отвечает_по_камере_конвейера(tmp_
 
 def test_блокировку_камеры_узнаём_запросом_без_учётки() -> None:
     """`OPTIONS` без учётки: «Server is locked» — блокировка; обычный ответ, не RTSP, нет ответа — нет."""
-    from mega_home.core.video_pipeline import rtsp_locked
+    from video_engine.video_pipeline import rtsp_locked
 
     seen: list[bytes] = []
 

@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from mega_home.core.recorder_api import _installer_only
-from mega_home.core.recorder_probe import input_args, tracks_of
+from video_engine.recorder_api import _installer_only
+from video_engine.recorder_probe import input_args, tracks_of
 
 
 def _facts(path: Path) -> list[dict]:
@@ -87,7 +87,7 @@ def test_кадр_отрывок_и_уровень_звука(tmp_path: Path, mo
     """Инсталлятор слушает звук пробы и видит его уровень: тишину видно и без наушников."""
     import asyncio
 
-    from mega_home.core import recorder_probe
+    from video_engine import recorder_probe
 
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or not shutil.which("ffprobe"):

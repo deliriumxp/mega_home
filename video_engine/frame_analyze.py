@@ -10,7 +10,7 @@ import dataclasses
 import time
 from typing import Any
 
-from . import face, person, plate, pose
+from . import face, nn, person, plate, pose
 
 MAX_FRAME_BYTES = 128 * 1024
 ALL_KINDS = ("person", "face", "plate", "pose")
@@ -85,11 +85,11 @@ def _scale_plate_tune(tune: Any, img_w: int) -> Any:
 
 def available_kinds() -> list[str]:
     out: list[str] = []
-    if person.MODEL.is_file():
+    if nn.resolve_model(person.MODEL, "object_model.npz").is_file():
         out.append("person")
-    if face.DET_MODEL.is_file() and face.REC_MODEL.is_file():
+    if nn.resolve_model(face.DET_MODEL, "face_det.npz").is_file() and nn.resolve_model(face.REC_MODEL, "face_rec.npz").is_file():
         out.append("face")
-    if plate.DET_MODEL.is_file() and plate.OCR_MODEL.is_file():
+    if nn.resolve_model(plate.DET_MODEL, "plate_det.npz").is_file() and nn.resolve_model(plate.OCR_MODEL, "plate_ocr.npz").is_file():
         out.append("plate")
     if pose.available():
         out.append("pose")
@@ -132,7 +132,7 @@ def analyze_jpeg(
     # Один общий декод JPEG для всех слоёв кадра (и сразу валидирует битые байты → OSError/ValueError).
     img_rgb, img_w, img_h, _ = person.open_frame(raw)
 
-    want_person = "person" in kinds and person.MODEL.is_file()
+    want_person = "person" in kinds and nn.resolve_model(person.MODEL, "object_model.npz").is_file()
     want_pose = "pose" in kinds and pose.available()
     pose_people: list[tuple[float, float, float, float]] | None = None
     tracked_poses: list[dict[str, Any]] | None = None
@@ -165,7 +165,7 @@ def analyze_jpeg(
                 if want_person:
                     out["personBoxes"] = pboxes_norm
 
-    if tracked_poses is None and (want_person or want_pose) and person.MODEL.is_file():
+    if tracked_poses is None and (want_person or want_pose) and nn.resolve_model(person.MODEL, "object_model.npz").is_file():
         variant = person_variant or (pose._PERSON_VARIANT if want_pose else ("fast" if pose._IS_ARM else "accurate"))
         pmodel = person.load(np, variant=variant)
         found_people: list[tuple[float, float, float, float]] = []
@@ -197,7 +197,7 @@ def analyze_jpeg(
         if want_person:
             out["personBoxes"] = pboxes_norm
 
-    if "face" in kinds and face.DET_MODEL.is_file() and face.REC_MODEL.is_file():
+    if "face" in kinds and nn.resolve_model(face.DET_MODEL, "face_det.npz").is_file() and nn.resolve_model(face.REC_MODEL, "face_rec.npz").is_file():
         res = face.recognize_jpeg(np, img_rgb, face_profiles, tune=_scale_face_tune(face_tune, img_w))
         fboxes: list[list[float]] = []
         fnames: list[dict[str, Any]] = []
@@ -216,7 +216,7 @@ def analyze_jpeg(
         out["faceBoxes"] = fboxes
         out["faces"] = fnames
 
-    if "plate" in kinds and plate.DET_MODEL.is_file() and plate.OCR_MODEL.is_file():
+    if "plate" in kinds and nn.resolve_model(plate.DET_MODEL, "plate_det.npz").is_file() and nn.resolve_model(plate.OCR_MODEL, "plate_ocr.npz").is_file():
         res = plate.recognize_jpeg(np, img_rgb, known_plates or {}, tune=_scale_plate_tune(plate_tune, img_w))
         pboxes: list[list[float]] = []
         pitems: list[dict[str, Any]] = []

@@ -14,9 +14,9 @@ from typing import Any
 
 import pytest
 
-from mega_home.core import recorder_overview as ov
-from mega_home.core.recorder_index import epoch_of
-from mega_home.core.recorder_preview import PREVIEW_DIR, PreviewIndex, piece_name
+from video_engine import recorder_overview as ov
+from video_engine.recorder_index import epoch_of
+from video_engine.recorder_preview import PREVIEW_DIR, PreviewIndex, piece_name
 
 pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="нет ffmpeg")
 

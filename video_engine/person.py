@@ -19,7 +19,7 @@ from typing import Any
 from . import native_nn, nn
 
 Box = tuple[float, float, float, float]
-MODEL = Path(__file__).with_name("object_model.npz")
+MODEL = nn.model_path("object_model.npz")
 # Один файл весов — два разрешения 16:9 под производительность контроллера.
 VARIANTS: dict[str, tuple[int, int]] = {
     "accurate": (320, 192),
@@ -75,10 +75,11 @@ def has_pillow() -> bool:
     return importlib.util.find_spec("PIL") is not None
 
 
-def load(np: Any, path: Path = MODEL, *, variant: str | None = None) -> dict[str, Any]:
+def load(np: Any, path: Path | None = None, *, variant: str | None = None) -> dict[str, Any]:
     """Загрузить граф YOLOX-nano один раз на процесс; `variant` выбирает разрешение входа."""
+    resolved = nn.resolve_model(MODEL, "object_model.npz") if path is None else path
     w, h = VARIANTS.get(variant or "accurate", VARIANTS["accurate"])
-    return {"graph": nn.load_graph(np, path), "width": w, "height": h}
+    return {"graph": nn.load_graph(np, resolved), "width": w, "height": h}
 
 
 def square(box: tuple[float, float, float, float], width: int, height: int, margin: float = MARGIN) -> tuple[int, int, int, int]:

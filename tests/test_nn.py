@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from mega_home.core import nn
+from video_engine import nn
 
 
 def _reset_blas(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -92,16 +92,16 @@ def test_limit_blas_threads_повторяет_после_загрузки_numpy
 @pytest.mark.parametrize("mode", ["pre_imported_numpy", "via_import_numpy"])
 def test_нейросети_не_жгут_скрытое_время_фоновых_потоков_blas(mode: str) -> None:
     """Замок против утечки нагрузки нейросетей в строку HA: время процесса должно совпадать со временем потока."""
-    core_parent = Path(__file__).resolve().parents[1] / "custom_components" / "mega_home"
+    repo_root = Path(__file__).resolve().parents[1]
     script = f"""
 import json, sys, time
-sys.path.insert(0, {str(core_parent)!r})
+sys.path.insert(0, {str(repo_root)!r})
 if {mode!r} == "pre_imported_numpy":
     import numpy as np
-    from core import nn, person, face
+    from video_engine import nn, person, face
     limited = nn.limit_blas_threads()
 else:
-    from core import nn, person, face
+    from video_engine import nn, person, face
     np = nn.import_numpy()
     limited = nn.limit_blas_threads()
 

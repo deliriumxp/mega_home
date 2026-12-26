@@ -11,8 +11,8 @@ from typing import Any
 import numpy as np
 import pytest
 
-from mega_home.core import latest_frame, motion, native_nn, person, recorder_preview, video_av
-from mega_home.core.video_reader import ReaderSpec
+from video_engine import latest_frame, motion, native_nn, person, recorder_preview, video_av
+from video_engine.video_reader import ReaderSpec
 
 
 def test_tune_of_bounds_and_disable() -> None:
@@ -533,7 +533,7 @@ def test_adaptive_gate_одиночный_шумный_кадр_держит_т�
 
 def test_живая_камера_идёт_в_своей_очереди_берёт_свежий_кадр_после_семафора_и_отдаёт_возраст(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from unittest.mock import Mock
-    from mega_home.core.video_pipeline import CameraPipeline
+    from video_engine.video_pipeline import CameraPipeline
 
     async def _run() -> None:
         bg_sem = asyncio.Semaphore(1)

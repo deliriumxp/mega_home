@@ -13,8 +13,8 @@ from pathlib import Path
 
 from fake_host import FakeHost
 
-from mega_home.core import host_load
-from mega_home.core.proc_runner import ProcessRunner
+from video_engine import host_load
+from video_engine.proc_runner import ProcessRunner
 
 
 def _spawn(code: str, started: list[asyncio.subprocess.Process]):
@@ -81,7 +81,7 @@ def test_отказ_подряд_растягивает_паузу_и_журна
 def test_пауза_сбрасывается_по_прогрессу_а_не_по_времени_жизни(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
     """Ревью 2026-10-27: «здоров» считался по времени жизни, а процесс, снятый по «встал», всегда живёт дольше порога —
     пауза сбрасывалась, и камера без данных получала новое подключение каждую минуту. Здоров — только с прогрессом."""
-    from mega_home.core import proc_runner
+    from video_engine import proc_runner
 
     monkeypatch.setattr(proc_runner, "HEALTHY_S", 0.1)
 
@@ -154,7 +154,7 @@ def test_отмена_снимает_процесс_и_учёт_нагрузки
 def test_источник_отказал_до_срока_пауза_его_а_не_удвоение(monkeypatch) -> None:
     """`Refused` — камера сама сказала «не сейчас»: повтор через её срок, а не через 10–120 с (каждая попытка
     входа продлевала бы блокировку)."""
-    from mega_home.core.proc_runner import Refused
+    from video_engine.proc_runner import Refused
 
     sleeps: list[float] = []
 

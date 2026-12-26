@@ -12,9 +12,9 @@ from typing import Any
 import numpy as np
 import pytest
 
-from mega_home.core import motion as mo
-from mega_home.core import person
-from mega_home.core.recorder_events import EventMarks
+from video_engine import motion as mo
+from video_engine import person
+from video_engine.recorder_events import EventMarks
 
 from test_motion import _Ctx, _frame
 
@@ -388,7 +388,7 @@ def test_event_frame_отдаёт_свежий_ram_и_no_store_пока_метк
     """Обновлённый кадр из RAM приоритетнее файла на диске, а открытая метка не кэшируется immutable."""
     from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer
-    from mega_home.core import recorder_events, recorder_events_api
+    from video_engine import recorder_events, recorder_events_api
 
     class _Env:
         async def run(self, fn, *args):

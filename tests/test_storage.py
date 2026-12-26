@@ -16,9 +16,9 @@ from pathlib import Path
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from mega_home.core import recorder as rec
-from mega_home.core import storage
-from mega_home.core.recorder_api import start_api
+from video_engine import recorder as rec
+from video_engine import storage
+from video_engine.recorder_api import start_api
 from mega_home.core import services
 
 from fake_host import FakeHost
@@ -249,7 +249,8 @@ def test_служба_отдаёт_папки_и_подключает_для_в�
 def test_хранилище_настраивает_только_менеджер() -> None:
     """Ревью 2026-10-23: служба записи доступна и бандлу по ключу устройства — диски, папки и
     подключение ему закрыты (вызов и сессия), архив — открыт; менеджеру — всё."""
-    from mega_home.core import connect, recorder_api
+    from mega_home.core import connect
+    from video_engine import recorder_api
     from mega_home.core.ops_base import OpError
 
     services.register(rec.SERVICE, 1, bundle_guard=recorder_api._installer_only)  # noqa: SLF001

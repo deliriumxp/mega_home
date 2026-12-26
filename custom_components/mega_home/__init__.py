@@ -24,8 +24,8 @@ from .core.const import (
     LOGGER,
     SERVICE_SYNC,
 )
-from .core.recorder import Recorder
 from .core.sip_bridge import SipBridge
+from .core.video_bridge import VideoBridge
 from .ha_api import NAME as HA_SERVICE, HaApi
 from .ha_token import issue as issue_ha_token
 from .ha_update import async_self_update, async_watch_update_entity
@@ -70,6 +70,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MegaHomeConfigEntry) -> 
 
     assert coordinator.bundle is not None
     await coordinator.bundle.async_load()
+    await coordinator.async_load_packages()
 
     cached = await coordinator.async_load_cache()
     if cached:
@@ -149,14 +150,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: MegaHomeConfigEntry) -> 
         coordinator.assets,
         lambda kind, data: coordinator.events.publish("intercom", "sip-bridge", kind, data, local=True),
     )
-    coordinator.recorder = Recorder(
+    assert coordinator.video_store is not None and coordinator.models_store is not None
+    coordinator.recorder = VideoBridge(
         coordinator.env,
+        coordinator.video_store,
+        coordinator.models_store,
         coordinator.events.subscribe,
         coordinator.events.publish,
         coordinator.events.running,
         coordinator.event_files.on_event,
+        on_status_change=lambda: coordinator.link.notify_hello() if coordinator.link is not None else None,
     )
     coordinator.apply_devices_and_processes(coordinator.data)
+    coordinator.env.spawn(coordinator.async_sync_packages(), "mega_home_packages")
 
     assert coordinator.host_load is not None
     try:

@@ -15,9 +15,10 @@ from dataclasses import make_dataclass
 from pathlib import Path
 from typing import Any
 
+from . import nn
 from .nn import load_graph, run_graph
 
-MODEL = Path(__file__).with_name("custom_obj_model.npz")
+MODEL = nn.model_path("custom_obj_model.npz")
 _DEFAULT_MEAN = (123.675, 116.28, 103.53)
 _DEFAULT_STD = (58.395, 57.12, 57.375)
 
@@ -40,7 +41,7 @@ _CACHED: dict[str, Any] | None = None
 
 
 def available() -> bool:
-    return MODEL.is_file()
+    return nn.resolve_model(MODEL, "custom_obj_model.npz").is_file()
 
 
 def _bound(raw: Any, default: float, lo: float, hi: float, as_int: bool = False) -> Any:
@@ -64,7 +65,7 @@ def load(np: Any) -> dict[str, Any]:
         return _CACHED
     with _LOCK:
         if _CACHED is None:
-            _CACHED = load_graph(np, MODEL)
+            _CACHED = load_graph(np, nn.resolve_model(MODEL, "custom_obj_model.npz"))
     return _CACHED
 
 

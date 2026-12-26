@@ -68,6 +68,18 @@ class FakeClient:
             raise ManagerError("HTTP 404")
         return b"asset:" + key.encode()
 
+    async def async_video_manifest(self) -> dict[str, Any]:
+        raise ManagerError("HTTP 404")
+
+    async def async_video_file(self, _path: str) -> bytes:
+        raise ManagerError("HTTP 404")
+
+    async def async_models_manifest(self) -> dict[str, Any]:
+        raise ManagerError("HTTP 404")
+
+    async def async_models_file(self, _path: str) -> bytes:
+        raise ManagerError("HTTP 404")
+
 
 class FakeBundle:
     """Хранилище бандла: считает проверки и умеет «не смогло»."""

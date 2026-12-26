@@ -21,6 +21,8 @@ import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 
 def _module(name: str, **attributes: object) -> types.ModuleType:
@@ -283,7 +285,7 @@ def _segments_readable(request: pytest.FixtureRequest, monkeypatch: pytest.Monke
     выбросила бы. Спеки, которые проверяют сам отброс, помечены `real_readable`."""
     if request.node.get_closest_marker("real_readable"):
         return
-    from mega_home.core.recorder_sink import RecordSink
+    from video_engine.recorder_sink import RecordSink
 
     async def readable(_self: object, _path: object) -> bool:
         return True

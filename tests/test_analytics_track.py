@@ -11,7 +11,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from mega_home.core import analytics_track, pose_watch, recorder_events_api
+from video_engine import analytics_track, pose_watch, recorder_events_api
 
 
 def test_analytics_track_запись_чтение_дедупликация_и_метаданные(tmp_path: Path) -> None:
@@ -216,7 +216,7 @@ def test_pose_watch_фоновый_режим_удерживает_позу_по
 
 
 def test_video_pipeline_пишет_в_трек_время_захвата_кадра_и_обновляет_сидящего(tmp_path: Path) -> None:
-    from mega_home.core import video_pipeline
+    from video_engine import video_pipeline
 
     plan = SimpleNamespace(id="cam-cap", streams={}, record=None, detect=SimpleNamespace(params={"person": {"classes": {"person": [0]}}}))
     pipe = video_pipeline.CameraPipeline(SimpleNamespace(publish=lambda *_a, **_kw: None), plan, tmp_path)
@@ -244,7 +244,7 @@ def test_video_pipeline_пишет_в_трек_время_захвата_кад�
 
 
 def test_video_pipeline_каналы_пишутся_независимо_без_дублей_и_устаревших_поз(tmp_path: Path) -> None:
-    from mega_home.core import video_pipeline
+    from video_engine import video_pipeline
 
     plan = SimpleNamespace(
         id="cam-kor",
@@ -298,7 +298,7 @@ def test_analytics_read_двоичный_поиск_в_крупном_суточ
 
 
 def test_video_pipeline_пишет_позу_с_её_временем_захвата_даже_если_рамки_людей_ушли_вперёд(tmp_path: Path) -> None:
-    from mega_home.core import video_pipeline
+    from video_engine import video_pipeline
 
     plan = SimpleNamespace(
         id="cam-pose-ts",
@@ -336,7 +336,7 @@ def test_video_pipeline_пишет_позу_с_её_временем_захва�
 
 
 def test_recorder_сбрасывает_трек_аналитики_внешней_камеры_без_хранилища(tmp_path: Path) -> None:
-    from mega_home.core import recorder as rec_mod
+    from video_engine import recorder as rec_mod
 
     async def run() -> None:
         class _Env:

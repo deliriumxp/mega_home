@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from mega_home.core import face, motion_detector, native_nn, nn, person
+from video_engine import face, motion_detector, native_nn, nn, person
 
 CORE_DIR = Path(native_nn.__file__).resolve().parent
 
@@ -551,7 +551,7 @@ def test_int8_свёртка_3x3_p1_разные_ширины_и_шаги_сов
 
 
 def test_simcc_отключает_int8_на_финальных_1x1_слоях_стадии_4() -> None:
-    from mega_home.core import pose
+    from video_engine import pose
 
     g = nn._read_graph(np, pose.MODEL)
     plan = g.get("_native")
