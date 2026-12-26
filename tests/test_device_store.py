@@ -153,3 +153,17 @@ def test_склейка_соседних_json_массивов_в_минутно
     quiet.add(frame(now - 20, []))
     quiet.add(frame(now - 10, []))
     assert len(quiet.list("dev1", 10, None)) == 1
+
+
+def test_событие_не_по_порядку_сохраняет_сортировку_и_data_size() -> None:
+    from mega_home.core import device_store as ds
+
+    store = DeviceEventStore(FakeHost())
+    now = time.time()
+    store.add(_frame("dev1", now))
+    store.add(_frame("dev1", now - 5))
+    store.add(_frame("dev1", now - 2))
+    assert [e["at"] for e in store.list("dev1", 10, None)] == [now, now - 2, now - 5]
+
+    store.add({**_frame("dev1", now + 1), "data": "ok"}, data_size=ds.MAX_EVENT_DATA_BYTES + 10)
+    assert store.list("dev1", 1, None)[0]["data"] == {"truncated": True, "bytes": ds.MAX_EVENT_DATA_BYTES + 10}

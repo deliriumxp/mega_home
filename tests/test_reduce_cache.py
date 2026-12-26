@@ -341,6 +341,7 @@ def test_connect_применяет_кэш_и_проверяет_запрет_с
                 await connect.perform(bad_req, cache=cache)
             assert err.value.status == 403
         finally:
+            await connect.async_close_pool()
             services.unregister("guarded")
             await runner.cleanup()
             await host.close()

@@ -79,6 +79,7 @@ class PolledDevices:
                 lambda access=spec.access: request_of(self._coordinator.accesses.descriptor(access)) if self._coordinator.accesses else None,
                 connect.perform,
                 lambda device_id=device_id: self._changed(device_id),
+                env=getattr(self._coordinator, "env", None),
             )
             self.devices[device_id] = device
             device.start()

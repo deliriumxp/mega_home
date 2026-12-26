@@ -164,3 +164,27 @@ def test_поток_шлёт_пульс_при_asyncio_timeout_error_как_в_p
     stream = StateStream(_Coordinator())
     asyncio.run(stream.run(_Request()))
     assert b"event: ping\ndata: {}\n\n" in written
+
+
+def test_entity_view_собирается_один_раз_для_нескольких_sse_клиентов(monkeypatch: Any) -> None:
+    from mega_home.core import ops
+
+    calls = 0
+    real_view = ops.entity_view
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_view(*args, **kwargs)
+
+    monkeypatch.setattr(ops, "entity_view", counted)
+    coord = _Coordinator()
+    s1, s2 = StateStream(coord), StateStream(coord)
+    s1.start()
+    s2.start()
+    state = State("on", {"brightness": 100})
+    s1._on_state("light.kitchen", state)
+    s2._on_state("light.kitchen", state)
+    # 2 плитки (t1, t2) × 1 событие, а не × 2 открытых клиента.
+    assert calls == 2
+    assert len(_drain(s1)) == 2 and len(_drain(s2)) == 2

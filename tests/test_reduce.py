@@ -201,6 +201,7 @@ def _call(body: bytes, req: dict, status: int = 200) -> dict:
         try:
             return await connect.perform(req)
         finally:
+            await connect.async_close_pool()
             services.unregister("source")
             await runner.cleanup()
 

@@ -74,6 +74,7 @@ def test_соединение_идёт_на_проверенный_адрес_с
                 {"kind": "http", "host": "www.radiorecord.ru", "port": port, "path": "/api/stations/"}
             )
         finally:
+            await connect_mod.async_close_pool()
             await runner.cleanup()
         return answer, seen
 

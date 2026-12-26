@@ -22,7 +22,7 @@ import aiohttp
 
 from . import go2rtc_streams, host_load, services
 from .const import LOGGER
-from .host import Host
+from .host import Host, spawn
 
 WEBRTC_PORT = 8555
 API_PORT = 1985
@@ -345,7 +345,7 @@ async def _watch(env: Host) -> None:
 
 
 def _start_drain() -> None:
-    _manager.drain = asyncio.ensure_future(_manager._read_output())
+    _manager.drain = spawn(_manager.env, _manager._read_output(), "mega_home go2rtc: чтение лога")
 
 
 async def _await_api(env: Host) -> bool:

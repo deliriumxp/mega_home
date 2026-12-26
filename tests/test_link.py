@@ -294,3 +294,47 @@ def test_неожиданная_ошибка_канала_пишется_в_warn
         asyncio.run(run())
     warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING and "AttributeError: broken client" in r.message]
     assert len(warnings) == 1
+
+
+def test_семафор_ограничивает_медленные_req_но_не_блокирует_states_и_config(monkeypatch):
+    from mega_home.core import link as link_mod
+
+    monkeypatch.setattr(link_mod, "MAX_CONCURRENT_REQS", 2)
+    gate = asyncio.Event()
+    active = peak = 0
+    fast_done: list[str] = []
+
+    async def fake_run(_coord, op, _payload):
+        nonlocal active, peak
+        if op in ("states", "config"):
+            fast_done.append(op)
+            return {"fast": op}
+        active += 1
+        peak = max(peak, active)
+        await gate.wait()
+        active -= 1
+        return {"ok": True}
+
+    monkeypatch.setattr(ops, "run", fake_run)
+    instance = ManagerLink.__new__(ManagerLink)
+    instance._coordinator = object()
+    instance._answers = set()
+    instance._req_sem = None
+    socket = _Socket()
+
+    async def run() -> None:
+        for i in range(4):
+            await instance._handle({"t": "req", "id": f"s{i}", "op": "connect"}, socket)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert peak == 2 and active == 2
+        await instance._handle({"t": "req", "id": "f1", "op": "states"}, socket)
+        await instance._handle({"t": "req", "id": "f2", "op": "config"}, socket)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert sorted(fast_done) == ["config", "states"]
+        gate.set()
+        await asyncio.gather(*list(instance._answers))
+
+    asyncio.run(run())
+    assert len(socket.sent) == 6

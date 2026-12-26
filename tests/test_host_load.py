@@ -310,3 +310,18 @@ def test_spent_с_владельцем_вычитается_из_владель�
     assert rows["motion:cam1"]["cpu"] == 3.0
     assert rows["person:cam1"]["cpu"] == 5.0
     assert rows["video_worker"]["cpu"] == 0.0
+
+
+def test_сбой_measure_не_теряет_накопленные_inside_и_owned() -> None:
+    load = host_load.HostLoad(FakeHost(), "ha")
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("proc glitch")
+
+    load.measure = boom  # type: ignore[method-assign]
+    host_load.spent("motion:cam1", 1.5)
+    host_load.spent("person:cam1", 2.0, owner="video_worker")
+    with pytest.raises(RuntimeError, match="proc glitch"):
+        asyncio.run(load.tick(None))
+    assert host_load._inside == {"motion:cam1": 1.5}  # noqa: SLF001
+    assert host_load._owned_inside == {("video_worker", "person:cam1"): 2.0}  # noqa: SLF001
