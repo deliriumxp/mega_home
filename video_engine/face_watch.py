@@ -216,16 +216,20 @@ class FaceWatch(AnalyticsWatch):
                 if not watching and not had_face and not self.names and checked_after_motion and began > self._motion_at + tune.step_s:
                     break
                 # На камерах с длинным GOP (1,5–2 с на ключевой кадр) не блокируем цикл — между кадрами main проверяем sub.
-                shot = await self._next_shot(loop)
-                if shot and shot[1] != last_stamp and time.time() - shot[1] < max(tune.tail_s, 5.0):
-                    raw, last_stamp = shot
-                    async with inference_pool.acquire_slot(rec, inference_pool.PRIO_BG, getattr(rec, "face_sem", None)):
+                fallback_shot = await self._next_shot(loop) if self.hi_res else None
+                prio = inference_pool.PRIO_LIVE if watching else inference_pool.PRIO_HIGH
+                result: dict[str, Any] | None = None
+                async with inference_pool.acquire_slot(rec, prio, getattr(rec, "face_sem", None)):
+                    shot = fallback_shot if self.hi_res else self._local_frame()
+                    if shot and shot[1] != last_stamp and time.time() - shot[1] < max(tune.tail_s, 5.0):
+                        raw, last_stamp = shot
                         began = loop.time()
                         if getattr(face.recognize_jpeg, "_supports_tracked", False):
                             tracked = self._tracked_state(began, tune)
                             result = await inference_pool.run_nn(rec, face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune, tracked)
                         else:
                             result = await inference_pool.run_nn(rec, face.recognize_jpeg, np, raw, rec.faces, tune.threshold, self.mask, tune)
+                if result is not None:
                     self._spent("face", result.get("spent"))
                     had_face = self._observe(np, result, last_stamp, began)
                     checked_after_motion = began >= self._motion_at

@@ -160,22 +160,25 @@ class PlateWatch(AnalyticsWatch):
                 if not watching and not had_moving and not self.active and not self._pending and checked_after_motion and began >= self._motion_at + tune.step_s:
                     break
                 # Сетевой запрос к go2rtc — вне слота CPU, чтобы холодный поток одной камеры не блокировал остальные.
-                shot = await self.pipe.hi_res_jpeg() if self.hi_res else self._local_frame()
-                if shot and shot[1] != last_stamp and time.time() - shot[1] < max(tune.tail_s, 5.0):
-                    raw, last_stamp = shot
-                    mboxes = None if (watching or self._pending) else self._recent_motion(began, tune)
-                    stationary_active = not watching and self._all_active_stationary(began, tune)
-                    # Пока стоящий номер в кадре и нового движения вне него нет, проверяем его быстрым OCR без YOLOv9-t.
-                    hold_ocr = bool(self.active) and (
-                        (began - last_full_scan < 4.0)
-                        or (stationary_active and not self._has_external_motion(mboxes, tune))
-                    )
-                    prev_plates = [(num, item["box"]) for num, item in self.active.items() if item.get("box")] if hold_ocr else None
-                    active_scores = {num: float(item.get("score") or 0.0) for num, item in self.active.items()} if self.active else None
-                    self._parked = [(b, until) for b, until in self._parked if until > began]
-                    skip_ocr = [b for b, _ in self._parked] or None
-                    async with inference_pool.acquire_slot(rec, inference_pool.PRIO_BG, getattr(rec, "plate_sem", None)):
+                fallback_shot = await self.pipe.hi_res_jpeg() if self.hi_res else None
+                prio = inference_pool.PRIO_LIVE if watching else inference_pool.PRIO_HIGH
+                result: dict[str, Any] | None = None
+                async with inference_pool.acquire_slot(rec, prio, getattr(rec, "plate_sem", None)):
+                    shot = fallback_shot if self.hi_res else self._local_frame()
+                    if shot and shot[1] != last_stamp and time.time() - shot[1] < max(tune.tail_s, 5.0):
+                        raw, last_stamp = shot
                         began = loop.time()
+                        mboxes = None if (watching or self._pending) else self._recent_motion(began, tune)
+                        stationary_active = not watching and self._all_active_stationary(began, tune)
+                        # Пока стоящий номер в кадре и нового движения вне него нет, проверяем его быстрым OCR без YOLOv9-t.
+                        hold_ocr = bool(self.active) and (
+                            (began - last_full_scan < 4.0)
+                            or (stationary_active and not self._has_external_motion(mboxes, tune))
+                        )
+                        prev_plates = [(num, item["box"]) for num, item in self.active.items() if item.get("box")] if hold_ocr else None
+                        active_scores = {num: float(item.get("score") or 0.0) for num, item in self.active.items()} if self.active else None
+                        self._parked = [(b, until) for b, until in self._parked if until > began]
+                        skip_ocr = [b for b, _ in self._parked] or None
                         if getattr(plate.recognize_jpeg, "_supports_motion_filter", False):
                             result = await inference_pool.run_nn(
                                 rec, plate.recognize_jpeg, np, raw, rec.plates, self.mask, tune, prev_plates, active_scores, mboxes, skip_ocr,
@@ -184,6 +187,7 @@ class PlateWatch(AnalyticsWatch):
                             result = await inference_pool.run_nn(rec, plate.recognize_jpeg, np, raw, rec.plates, self.mask, tune, prev_plates, active_scores)
                         else:
                             result = await inference_pool.run_nn(rec, plate.recognize_jpeg, np, raw, rec.plates, self.mask, tune, prev_plates)
+                if result is not None:
                     if float(result.get("detMs") or 0.0) > 0.0:
                         last_full_scan = began
                     self._spent("plate", result.get("spent"))

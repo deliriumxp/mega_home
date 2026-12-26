@@ -572,3 +572,82 @@ def test_simcc_отключает_int8_на_финальных_1x1_слоях_с
     got = native_nn.run_graph(np, plan, x)[0]
     assert _cos_sim(got_fp, ref) > 0.99999
     assert _cos_sim(got, ref) > 0.985
+
+
+def test_загруженный_граф_сбрасывает_ops_и_безопасен_на_крошечном_входе() -> None:
+    g = nn.load_graph(np, person.MODEL)
+    plan = g["_native"]
+    assert g["ops"] == []
+    assert plan.get("has_dropped_w") is True
+    assert plan.get("min_hw") == (160, 256)
+    # Крошечный вход меньше min_hw не должен падать с SIGSEGV.
+    small = np.zeros((3, 32, 32), dtype=np.float32)
+    outs = native_nn.run_graph(np, plan, small)
+    assert len(outs) == plan["n_outs"]
+    # Синтетический граф без source_path и со сброшенным w явно отказывает вместо SIGSEGV.
+    rng = np.random.default_rng(7)
+    synth = {
+        "ops": [
+            {"op": "conv", "in": [0], "out": 1, "s": 1, "p": [0, 0, 0, 0], "w1": rng.normal(0.0, 0.2, (64, 3)).astype(np.float32)},
+            {"op": "conv", "in": [1], "out": 2, "s": 1, "p": [0, 0, 0, 0], "w1": rng.normal(0.0, 0.1, (64, 64)).astype(np.float32)},
+            {"op": "conv", "in": [2], "out": 3, "s": 1, "p": [0, 0, 0, 0], "w1": rng.normal(0.0, 0.2, (4, 64)).astype(np.float32)},
+        ],
+        "outputs": [3],
+    }
+    eng = native_nn.get_engine()
+    assert eng is not None
+    splan = native_nn.build_plan(np, synth, arm_sdot=bool(eng.cpu_flags & 4), cpu_flags=eng.cpu_flags, min_hw=(16, 16), max_hw=(16, 16))
+    assert splan is not None and splan["has_dropped_w"] is True
+    with pytest.raises(RuntimeError):
+        native_nn.run_graph(np, splan, np.zeros((3, 4, 4), dtype=np.float32))
+    # А на нормальном входе совпадает с эталоном numpy.
+    x_ok = rng.normal(size=(3, 16, 16)).astype(np.float32)
+    assert _cos_sim(native_nn.run_graph(np, splan, x_ok)[0], nn.run_graph(np, synth, x_ok)[0]) > 0.995
+
+
+def test_arm80_пропускает_мёртвые_wq_и_отключает_winograd_pad1_но_оставляет_pad0(monkeypatch: pytest.MonkeyPatch) -> None:
+    from video_engine import native_graph
+
+    monkeypatch.setattr(native_graph, "_IS_ARM64", True)
+    rng = np.random.default_rng(19)
+    # 1) K=32 < 64: на ARMv8.0-A (cpu_flags=2) wq не упаковывается.
+    g_small_k = {
+        "ops": [
+            {"op": "conv", "in": [0], "out": 1, "s": 1, "p": [0, 0, 0, 0], "w1": rng.normal(0.0, 0.2, (32, 3)).astype(np.float32)},
+            {"op": "conv", "in": [1], "out": 2, "s": 1, "p": [0, 0, 0, 0], "w1": rng.normal(0.0, 0.1, (32, 32)).astype(np.float32)},
+            {"op": "conv", "in": [2], "out": 3, "s": 1, "p": [0, 0, 0, 0], "w1": rng.normal(0.0, 0.2, (4, 32)).astype(np.float32)},
+        ],
+        "outputs": [3],
+    }
+    p_sk = native_graph.build_plan(np, g_small_k, arm_sdot=False, cpu_flags=2, min_hw=(16, 16), max_hw=(16, 16))
+    assert p_sk is not None and not p_sk["c_ops"][1].wq and not p_sk["has_dropped_w"]
+
+    # 2) N=16 < 32 при K=64 >= 64: на ARMv8.0-A wq тоже мёртв.
+    g_small_n = {
+        "ops": [
+            {"op": "conv", "in": [0], "out": 1, "s": 1, "p": [0, 0, 0, 0], "w1": rng.normal(0.0, 0.2, (64, 3)).astype(np.float32)},
+            {"op": "conv", "in": [1], "out": 2, "s": 1, "p": [0, 0, 0, 0], "w1": rng.normal(0.0, 0.1, (64, 64)).astype(np.float32)},
+            {"op": "conv", "in": [2], "out": 3, "s": 1, "p": [0, 0, 0, 0], "w1": rng.normal(0.0, 0.2, (4, 64)).astype(np.float32)},
+        ],
+        "outputs": [3],
+    }
+    p_sn = native_graph.build_plan(np, g_small_n, arm_sdot=False, cpu_flags=2, min_hw=(4, 4), max_hw=(4, 4))
+    assert p_sn is not None and not p_sn["c_ops"][1].wq and not p_sn["has_dropped_w"]
+
+    # 3) Winograd pad=1 → int8 (op=1, wq!=0, w сброшен), Winograd pad=0 → остаётся op=12.
+    w3 = rng.normal(0.0, 0.1, (48, 48 * 9)).astype(np.float32)
+    for pad, expect_op in (([1, 1, 1, 1], 1), ([0, 0, 0, 0], 12)):
+        g_w = {
+            "ops": [
+                {"op": "conv", "in": [0], "out": 1, "s": 1, "p": [0, 0, 0, 0], "w1": rng.normal(0.0, 0.2, (48, 3)).astype(np.float32)},
+                {"op": "conv", "in": [1], "out": 2, "s": 1, "p": pad, "g": 1, "w2": w3, "k": (3, 3)},
+                {"op": "conv", "in": [2], "out": 3, "s": 1, "p": [0, 0, 0, 0], "w1": rng.normal(0.0, 0.2, (4, 48)).astype(np.float32)},
+            ],
+            "outputs": [3],
+        }
+        pw = native_graph.build_plan(np, g_w, arm_sdot=False, cpu_flags=2, min_hw=(16, 16), max_hw=(16, 16))
+        assert pw is not None and pw["c_ops"][1].op == expect_op
+        if expect_op == 1:
+            assert bool(pw["c_ops"][1].wq) and pw["has_dropped_w"] is True
+        else:
+            assert not pw["c_ops"][1].wq and pw["has_dropped_w"] is False

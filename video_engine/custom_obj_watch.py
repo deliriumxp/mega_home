@@ -148,24 +148,42 @@ class CustomObjWatch(AnalyticsWatch):
         try:
             np = await rec.env.run(nn.import_numpy)
             last_stamp = 0.0
+            checked_after_motion = False
             while True:
                 objects = self._objects()
                 if not objects or not custom_obj.available():
                     break
                 tune = self._tune()
                 began = loop.time()
-                shot = self._local_frame()
-                if shot is not None and shot[1] != last_stamp and time.time() - shot[1] < max(tune.idle_step_s * 2.0, 30.0):
-                    raw, last_stamp = shot
-                    async with inference_pool.acquire_slot(rec, inference_pool.PRIO_BG, getattr(rec, "custom_obj_sem", None)):
-                        res = await inference_pool.run_nn(
-                            rec, custom_obj.evaluate_jpeg, np, raw, objects, tune.threshold, tune.margin,
-                        )
+                in_motion = began < self._motion_until
+                if not in_motion and not self._active and not any(self._hits.values()) and checked_after_motion:
+                    break
+                res: dict[str, Any] | None = None
+                async with inference_pool.acquire_slot(
+                    rec,
+                    inference_pool.PRIO_BG,
+                    getattr(rec, "custom_obj_sem", None),
+                    key=(self.pipe.plan.id, "custom_obj"),
+                ) as acquired:
+                    if acquired:
+                        shot = self._local_frame()
+                        if shot is not None and shot[1] != last_stamp and time.time() - shot[1] < max(tune.idle_step_s * 2.0, 30.0):
+                            raw, last_stamp = shot
+                            res = await inference_pool.run_nn(
+                                rec, custom_obj.evaluate_jpeg, np, raw, objects, tune.threshold, tune.margin,
+                            )
+                if res is not None:
                     self._spent("custom_obj", res.get("spent"))
                     self._observe(res.get("results") or [], loop.time(), tune)
-                in_motion = loop.time() < self._motion_until
+                    checked_after_motion = loop.time() >= self._motion_until
+                elif not in_motion and acquired:
+                    checked_after_motion = True
+                now = loop.time()
+                in_motion = now < self._motion_until
+                if not in_motion and not self._active and not any(self._hits.values()) and checked_after_motion:
+                    break
                 step = (tune.step_s if in_motion else tune.idle_step_s) * self._rate_scale("bg")
-                await asyncio.sleep(max(0.2, step - (loop.time() - began)))
+                await asyncio.sleep(max(0.2, step - (now - began)))
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001

@@ -75,17 +75,40 @@ class MusicLatency:
     def __init__(self, playback: MusicPlayback) -> None:
         self._playback = playback
         self._measures: dict[str, _Measure] = {}
+        self._config_rev = 0
+        self._delay_cache: dict[str, tuple[tuple[Any, ...], list[str], dict[str, str], dict[str, int]]] = {}
+
+    def invalidate(self) -> None:
+        self._config_rev += 1
+        self._delay_cache.clear()
 
     def delay(self, entity: str, max_ms: int) -> int:
         """Сдвиг читателя: самая поздняя система группы минус эта; вендорских участников не считаем."""
         multiroom = self._playback.multiroom
-        owner = multiroom.owner(entity) or entity
-        members = [owner, *(m for m in multiroom.groups.get(owner, []) if m not in multiroom._vendor)]
-        if entity not in members or len(members) < 2:
+        groups = multiroom.groups
+        if not groups:
             return 0
-        latencies = [latency_of(self._playback._tile_of(member)) for member in members]
-        shift = max(latencies) - latency_of(self._playback._tile_of(entity))
-        return max(0, min(int(shift), max_ms))
+        owner = multiroom.owner(entity) or entity
+        raw = groups.get(owner)
+        if not raw:
+            return 0
+        tiles = self._playback._tiles()
+        vendor = multiroom._vendor
+        meta = (self._config_rev, id(tiles), len(tiles), max_ms)
+        cached = self._delay_cache.get(owner)
+        if cached is None or cached[0] != meta or cached[1] != raw or cached[2] != vendor:
+            if len(self._delay_cache) > len(groups):
+                self._delay_cache = {k: v for k, v in self._delay_cache.items() if k in groups}
+            members = [owner, *(m for m in raw if m not in vendor)]
+            if len(members) < 2:
+                shifts: dict[str, int] = {}
+            else:
+                latencies = {member: latency_of(self._playback._tile_of(member)) for member in members}
+                top = max(latencies.values())
+                shifts = {member: max(0, min(int(top - value), max_ms)) for member, value in latencies.items()}
+            cached = (meta, list(raw), dict(vendor), shifts)
+            self._delay_cache[owner] = cached
+        return cached[3].get(entity, 0)
 
     def audible(self, entity: str) -> int:
         """Через сколько мс после срока кадра его слышно: самая поздняя система группы; у одиночной
@@ -251,6 +274,7 @@ class MusicLatency:
                 del self._measures[token]
 
     def close(self) -> None:
+        self.invalidate()
         for measure in self._measures.values():
             if measure.watchdog is not None:
                 measure.watchdog.cancel()

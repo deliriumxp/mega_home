@@ -485,6 +485,7 @@ class MusicPlayback:
         # группы посреди операции — `KeyError` → 500 жильцу (ревью 2026-11-24).
         async with self._group_lock:
             self._tile_index = None
+            self._latency.invalidate()
             current = {(self._entity(tile), tile["id"]): tile for tile in self._tiles() if self._entity(tile)}
             self.multiroom.reconcile({entity for entity, _ in current})
             for entity, (tile_id, profile) in list(self._profiles.items()):

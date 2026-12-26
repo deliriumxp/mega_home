@@ -124,7 +124,7 @@ def load_graph(np: Any, path: Path) -> dict[str, Any]:
         return _cache[key]
 
 
-def _read_graph(np: Any, path: Path) -> dict[str, Any]:
+def _read_graph(np: Any, path: Path, *, keep_ops: bool = False, compile_native: bool = True) -> dict[str, Any]:
     limit_blas_threads()
     with np.load(path) as data:
         meta = json.loads(data["meta"].tobytes().decode("utf-8"))
@@ -132,18 +132,18 @@ def _read_graph(np: Any, path: Path) -> dict[str, Any]:
         for idx, spec in enumerate(meta["ops"]):
             item = dict(spec)
             if item["op"] == "se2":
-                item["se1_w"] = np.ascontiguousarray(data[f"se1_w{idx}"].astype(np.float32))
-                item["se1_b"] = np.ascontiguousarray(data[f"se1_b{idx}"].astype(np.float32))
-                item["se1_a"] = np.ascontiguousarray(data[f"se1_a{idx}"].astype(np.float32))
-                item["se2_w"] = np.ascontiguousarray(data[f"se2_w{idx}"].astype(np.float32))
-                item["se2_b"] = np.ascontiguousarray(data[f"se2_b{idx}"].astype(np.float32))
+                item["se1_w"] = np.ascontiguousarray(data[f"se1_w{idx}"].astype(np.float32, copy=False))
+                item["se1_b"] = np.ascontiguousarray(data[f"se1_b{idx}"].astype(np.float32, copy=False))
+                item["se1_a"] = np.ascontiguousarray(data[f"se1_a{idx}"].astype(np.float32, copy=False))
+                item["se2_w"] = np.ascontiguousarray(data[f"se2_w{idx}"].astype(np.float32, copy=False))
+                item["se2_b"] = np.ascontiguousarray(data[f"se2_b{idx}"].astype(np.float32, copy=False))
                 ops.append(item)
                 continue
             wk = f"w{idx}"
             if wk in data:
-                w = data[wk].astype(np.float32)
+                w = data[wk].astype(np.float32, copy=False)
                 if f"{wk}_s" in data:
-                    s = data[f"{wk}_s"].astype(np.float32)
+                    s = data[f"{wk}_s"].astype(np.float32, copy=False)
                     bc = [1] * w.ndim
                     bc[0] = len(s)
                     w = w * s.reshape(bc)
@@ -174,7 +174,7 @@ def _read_graph(np: Any, path: Path) -> dict[str, Any]:
                 else:
                     item["w"] = w
             if f"b{idx}" in data:
-                b = data[f"b{idx}"].astype(np.float32)
+                b = data[f"b{idx}"].astype(np.float32, copy=False)
                 item["bias"] = b.reshape(-1, 1, 1) if item["op"] == "conv" else b
             ops.append(item)
         outputs = set(meta["outputs"])
@@ -188,22 +188,22 @@ def _read_graph(np: Any, path: Path) -> dict[str, Any]:
             drop_at[step_idx].append(tid)
         for step_idx, op_item in enumerate(ops):
             op_item["drop"] = tuple(drop_at[step_idx])
-        graph = {"ops": ops, "outputs": meta["outputs"], "strides": tuple(meta.get("strides") or ())}
+        graph = {"ops": ops, "outputs": meta["outputs"], "strides": tuple(meta.get("strides") or ()), "_path": str(path)}
         if "priors" in data:
-            graph["priors"] = data["priors"].astype(np.float32)
+            graph["priors"] = data["priors"].astype(np.float32, copy=False)
         if "cct" in meta:
             cct: dict[str, Any] = dict(meta["cct"])
             for k in data.files:
                 if k.startswith("cct_") and not k.endswith("_s"):
-                    arr = data[k].astype(np.float32)
-                    cct[k[4:]] = arr * data[f"{k}_s"].astype(np.float32).reshape([-1] + [1] * (arr.ndim - 1)) if f"{k}_s" in data else arr
+                    arr = data[k].astype(np.float32, copy=False)
+                    cct[k[4:]] = arr * data[f"{k}_s"].astype(np.float32, copy=False).reshape([-1] + [1] * (arr.ndim - 1)) if f"{k}_s" in data else arr
             graph["cct"] = cct
         if "simcc" in meta:
             simcc: dict[str, Any] = dict(meta["simcc"])
             for k in data.files:
                 if k.startswith("simcc_") and not k.endswith("_s"):
-                    arr = data[k].astype(np.float32)
-                    simcc[k[6:]] = arr * data[f"{k}_s"].astype(np.float32).reshape([-1] + [1] * (arr.ndim - 1)) if f"{k}_s" in data else arr
+                    arr = data[k].astype(np.float32, copy=False)
+                    simcc[k[6:]] = arr * data[f"{k}_s"].astype(np.float32, copy=False).reshape([-1] + [1] * (arr.ndim - 1)) if f"{k}_s" in data else arr
             graph["simcc"] = simcc
         if "heatmap" in meta:
             graph["heatmap"] = dict(meta["heatmap"])
@@ -213,11 +213,14 @@ def _read_graph(np: Any, path: Path) -> dict[str, Any]:
             graph["model"] = str(meta["model"])
         if isinstance(meta.get("class_names"), list):
             graph["class_names"] = tuple(str(x) for x in meta["class_names"])
-        from . import native_nn  # noqa: PLC0415
+        if compile_native:
+            from . import native_nn  # noqa: PLC0415
 
-        native_plan = native_nn.compile_graph(np, graph)
-        if native_plan is not None:
-            graph["_native"] = native_plan
+            native_plan = native_nn.compile_graph(np, graph)
+            if native_plan is not None:
+                graph["_native"] = native_plan
+                if not keep_ops:
+                    graph["ops"] = []
     return graph
 
 
@@ -229,7 +232,10 @@ def run_graph(np: Any, graph: dict[str, Any], x: Any) -> list[Any]:
 
         return native_nn.run_graph(np, native_plan, x)
     reg: dict[int, Any] = {0: x}
-    for item in graph["ops"]:
+    ops = graph["ops"]
+    if not ops and graph.get("outputs") and graph.get("_path"):
+        ops = _read_graph(np, Path(graph["_path"]), keep_ops=True, compile_native=False)["ops"]
+    for item in ops:
         op = item["op"]
         in0 = item["in"][0]
         inp = reg[in0]

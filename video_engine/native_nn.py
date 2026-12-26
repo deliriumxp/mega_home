@@ -220,12 +220,55 @@ def get_engine() -> _Engine | None:
         return _engine
 
 
-def compile_graph(np: Any, graph: dict[str, Any]) -> dict[str, Any] | None:
+_MODEL_HW_BOUNDS: dict[str, tuple[tuple[int, int], tuple[int, int] | None]] = {
+    "object_model.npz": ((160, 256), None),
+    "plate_det.npz": ((160, 256), None),
+    "face_rec.npz": ((112, 112), (112, 112)),
+    "pose_model.npz": ((256, 192), (256, 192)),
+    "pose_fast_model.npz": ((128, 96), (128, 96)),
+}
+
+
+def _graph_hw_bounds(graph: dict[str, Any]) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+    for key in ("cct", "simcc", "heatmap", "norm"):
+        meta = graph.get(key)
+        if isinstance(meta, dict) and meta.get("h") and meta.get("w"):
+            hw = (int(meta["h"]), int(meta["w"]))
+            return hw, hw
+    src = graph.get("_path")
+    if src:
+        bounds = _MODEL_HW_BOUNDS.get(Path(src).name)
+        if bounds is not None:
+            return bounds
+    return None, None
+
+
+def compile_graph(np: Any, graph: dict[str, Any], *, drop_weights: bool = True) -> dict[str, Any] | None:
     eng = get_engine()
     if eng is None:
         return None
     eng.ensure_sgemm()
-    return build_plan(np, graph, arm_sdot=bool(eng.cpu_flags & 4))
+    min_hw, max_hw = _graph_hw_bounds(graph) if drop_weights else (None, None)
+    plan = build_plan(
+        np, graph,
+        arm_sdot=bool(eng.cpu_flags & 4),
+        cpu_flags=eng.cpu_flags if drop_weights else None,
+        min_hw=min_hw,
+        max_hw=max_hw,
+    )
+    if plan is not None and plan.get("has_dropped_w"):
+        plan["source_path"] = graph.get("_path")
+    return plan
+
+
+def _fallback_full_plan(np: Any, plan: dict[str, Any]) -> dict[str, Any] | None:
+    src = plan.get("source_path")
+    if not src:
+        return None
+    from . import nn  # noqa: PLC0415
+
+    full_graph = nn._read_graph(np, Path(src), keep_ops=True, compile_native=False)
+    return compile_graph(np, full_graph, drop_weights=False)
 
 
 def run_graph(np: Any, plan: dict[str, Any], x: Any, *, cpu_flags: int | None = None) -> list[Any]:
@@ -237,6 +280,12 @@ def run_graph(np: Any, plan: dict[str, Any], x: Any, *, cpu_flags: int | None = 
     n_outs, flags = plan["n_outs"], eng.cpu_flags if cpu_flags is None else cpu_flags
     if cpu_flags is not None and flags != 0 and bool(flags & 4) != bool(plan.get("arm_sdot")):
         raise ValueError("флаг arm_sdot в cpu_flags не совпадает с упаковкой весов графа")
+    min_hw = plan.get("min_hw")
+    if plan.get("has_dropped_w") and (flags != plan.get("cpu_flags") or (min_hw is not None and (h0 < min_hw[0] or w0 < min_hw[1]))):
+        fallback = _fallback_full_plan(np, plan)
+        if fallback is None:
+            raise RuntimeError("граф скомпилирован без FP32-весов и недоступен для данного входа")
+        return run_graph(np, fallback, x_arr, cpu_flags=cpu_flags)
     offs, shs, arena = (_i64 * n_outs)(), (_i32 * (3 * n_outs))(), eng._acquire_arena()
     try:
         args = (plan["c_ops"], plan["n_ops"], plan["c_out_tids"], plan["c_out_slots"], n_outs, x_arr.ctypes.data, c0, h0, w0, plan["n_slots"])

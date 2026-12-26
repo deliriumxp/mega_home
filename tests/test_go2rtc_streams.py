@@ -144,3 +144,26 @@ def test_active_и_wait_active_ждут_подключённого_продюс�
     poll = _PollSession()
     assert asyncio.run(go2rtc_streams.wait_active(poll, "http://go2rtc", "clip_1", timeout_s=2.0, step_s=0.01)) is True
     assert poll.calls == 3
+
+
+def test_wait_active_увеличивает_паузу_с_backoff(monkeypatch) -> None:
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(round(delay, 3))
+
+    class _NeverSession:
+        def get(self, _url: str, **_kwargs: object) -> _Answer:
+            return _Answer({"producers": [{"url": "rtsp://x"}], "consumers": []})
+
+    now = [0.0]
+
+    def fake_monotonic() -> float:
+        value = now[0]
+        now[0] += 0.3
+        return value
+
+    monkeypatch.setattr(go2rtc_streams.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(go2rtc_streams.time, "monotonic", fake_monotonic)
+    assert asyncio.run(go2rtc_streams.wait_active(_NeverSession(), "http://go2rtc", "clip_1", timeout_s=5.0)) is False
+    assert sleeps[:4] == [0.1, 0.25, 0.5, 0.5]

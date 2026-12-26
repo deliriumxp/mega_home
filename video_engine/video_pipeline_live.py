@@ -27,6 +27,7 @@ class PipelineLiveMixin:
     faces: Any
     plates: Any
     poses: Any
+    hands: Any
     custom_objs: Any
     _people_enabled: bool
     _person_active: bool
@@ -181,12 +182,14 @@ class PipelineLiveMixin:
             return
         self.analytics.note_plates(at_s, boxes, plates)
 
-    def touch_live_watch(self, *, pose: bool = False, pose_model: str | None = None) -> None:
+    def touch_live_watch(self, *, pose: bool = False, pose_model: str | None = None, hand: bool = False) -> None:
         self._live_until = time.monotonic() + self._live_watch_s
         self.faces.watch(self._live_until)
         self.plates.watch(self._live_until)
         if pose:
             self.poses.watch(self._live_until, model=pose_model)
+        if hand and getattr(self, "hands", None) is not None:
+            self.hands.watch(self._live_until)
 
     async def wait_live(self, after: int, timeout: float) -> None:
         if after != self._live_seq or timeout <= 0.0:
@@ -230,15 +233,27 @@ class PipelineLiveMixin:
             entry["objects"] = objects
         return entry
 
-    def live_detect(self, *, watch: bool = False, pose: bool = False, pose_model: str | None = None) -> dict[str, Any]:
+    def live_detect(
+        self,
+        *,
+        watch: bool = False,
+        pose: bool = False,
+        pose_model: str | None = None,
+        hand: bool = False,
+    ) -> dict[str, Any]:
         if watch:
-            self.touch_live_watch(pose=pose, pose_model=pose_model)
+            self.touch_live_watch(pose=pose, pose_model=pose_model, hand=hand)
         now = time.monotonic()
         boxes = self._person_tracker.current(now)
         pose_items = self.poses.live_items() if self.poses.available else []
         pose_cap = self.poses.captured_at if pose_items else 0.0
+        hands_watch = getattr(self, "hands", None)
+        hands_avail = bool(hands_watch is not None and hands_watch.available)
+        hand_items = hands_watch.live_items() if hands_avail else []
+        hand_cap = hands_watch.captured_at if hand_items else 0.0
         person_age = int(round(max(0.0, now - self._person_captured_at) * 1000)) if (boxes and self._person_captured_at > 0.0) else None
         pose_age = int(round(max(0.0, now - pose_cap) * 1000)) if pose_cap > 0.0 else None
+        hand_age = int(round(max(0.0, now - hand_cap) * 1000)) if hand_cap > 0.0 else None
         return {
             "seq": self._live_seq,
             "person": self._person_active,
@@ -249,6 +264,8 @@ class PipelineLiveMixin:
             **({"plateBoxes": self.plates.live_boxes()} if self.plates.enabled else {}),
             **({"poses": pose_items, "poseModel": self.poses.active_model(), "poseModels": self.poses.available_models()} if self.poses.available else {}),
             **({"poseAgeMs": pose_age} if pose_age is not None else {}),
+            **({"hands": hand_items} if hands_avail else {}),
+            **({"handAgeMs": hand_age} if hand_age is not None else {}),
             "faces": [
                 {"id": pid, "name": name, "box": self.faces.boxes.get(pid)}
                 for pid, name in self.faces.names.items()

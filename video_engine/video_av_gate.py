@@ -21,7 +21,7 @@ _TUNE_SPEC: TuneSpec = {
     "p_spike_min_gop_s": ("pSpikeMinGopSec", 2.0, 0.5, 30.0, False),
     "sustained_key_max_gop_s": ("sustainedKeyMaxGopSec", 2.5, 0.5, 10.0, False),
     "hold_key_max_gop_s": ("holdKeyMaxGopSec", 3.5, 0.5, 30.0, False),
-    "max_gop_bytes": ("maxGopBytes", 4_000_000, 512_000, 16_000_000, True),
+    "max_gop_bytes": ("maxGopBytes", 1_500_000, 512_000, 16_000_000, True),
     "cbr_gop_s": ("cbrGopSec", 3.0, 1.0, 15.0, False),
     "key_wake_cells": ("keyWakeCells", 2, 1, 20, True),
 }

@@ -350,14 +350,17 @@ class PoseWatch(AnalyticsWatch):
                 live_elsewhere = (not watching) and bool(getattr(rec, "has_live_pose", lambda: False)())
                 stationary = (not watching) and bool(self._items) and (began - self._motion_at >= self.tail_s)
                 # Живая открытая камера идёт вне очереди (`PRIO_LIVE`); в старых заглушках — через раздельные семафоры.
+                bg_key: tuple[str, str] | None = None
                 if watching:
                     prio = inference_pool.PRIO_LIVE
                     sem = getattr(rec, "live_pose_sem", None) or getattr(rec, "pose_sem", getattr(rec, "face_sem", None))
                 elif live_elsewhere:
                     prio = inference_pool.PRIO_BG
+                    bg_key = (self.pipe.plan.id, "pose")
                     sem = getattr(rec, "bg_pose_throttled_sem", None) or getattr(rec, "pose_sem", getattr(rec, "face_sem", None))
                 else:
                     prio = inference_pool.PRIO_BG
+                    bg_key = (self.pipe.plan.id, "pose")
                     sem = getattr(rec, "pose_sem", getattr(rec, "face_sem", None))
                 fallback_shot: tuple[Any, float, float] | None = None
                 if self._pick_local_frame() is None:
@@ -369,9 +372,9 @@ class PoseWatch(AnalyticsWatch):
                 used_raw: Any = None
                 frame_mono = 0.0
                 frame_ttl = max(self._effective_ttl(), 5.0)
-                async with inference_pool.acquire_slot(rec, prio, sem):
+                async with inference_pool.acquire_slot(rec, prio, sem, key=bg_key) as acquired:
                     # Берём самый свежий кадр и области движения уже ПОСЛЕ входа в очередь нейросети.
-                    picked = self._pick_local_frame() or fallback_shot
+                    picked = (self._pick_local_frame() or fallback_shot) if acquired else None
                     if picked and picked[1] != last_stamp and time.time() - picked[1] < frame_ttl:
                         raw, last_stamp, frame_mono = picked
                         used_raw = raw
@@ -383,7 +386,10 @@ class PoseWatch(AnalyticsWatch):
                             if recent_fn is not None:
                                 recent_pboxes = recent_fn(0.35) or None
                         variant = self.active_model()
-                        live_workers = 2 if (watching and (os.cpu_count() or 1) >= 4) else 1
+                        budget = getattr(rec, "inference_budget", None)
+                        budget_cap = getattr(budget, "capacity", None)
+                        allow_par = (not pose._IS_ARM) and (budget_cap is None or budget_cap > 2) and (os.cpu_count() or 1) >= 4
+                        live_workers = 2 if (watching and allow_par) else 1
                         infer_args: tuple[Any, ...] = (
                             np, raw, self.size, self.threshold, self.max_people,
                             recent_pboxes, variant, self._tracker, mboxes,

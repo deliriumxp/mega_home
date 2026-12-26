@@ -196,3 +196,104 @@ def test_пул_сессий_переиспользует_и_изолирует_
         assert s1.closed and s3.closed
 
     asyncio.run(scenario())
+
+
+def test_вытеснение_и_ttl_не_закрывают_активную_сессию(monkeypatch) -> None:
+    async def scenario() -> None:
+        in_flight = asyncio.Event()
+        release = asyncio.Event()
+        created: list[object] = []
+
+        class FakeResponse:
+            status = 200
+            headers = {"Content-Type": "text/plain"}
+
+            class _Content:
+                async def iter_chunked(self, _n: int):
+                    yield b"ok"
+
+            content = _Content()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return None
+
+        class FakeSession:
+            def __init__(self) -> None:
+                self.closed = False
+                created.append(self)
+
+            async def close(self) -> None:
+                self.closed = True
+
+        async def fake_client_for(_call):
+            return FakeSession()
+
+        async def fake_http_send(sess, call, _timeout):
+            if call["path"] == "/slow":
+                in_flight.set()
+                await release.wait()
+            assert not sess.closed
+            return FakeResponse()
+
+        monkeypatch.setattr(connect_mod, "client_for", fake_client_for)
+        monkeypatch.setattr(connect_mod, "http_send", fake_http_send)
+        monkeypatch.setattr(connect_mod, "POOL_MAX", 1)
+        monkeypatch.setattr(connect_mod, "POOL_TTL_S", 0.0)
+        try:
+            slow_task = asyncio.create_task(
+                connect_mod._http_raw({"kind": "http", "host": "192.168.1.10", "port": 80, "path": "/slow"})  # noqa: SLF001
+            )
+            await asyncio.wait_for(in_flight.wait(), timeout=1.0)
+            slow_sess = created[0]
+            # Второй запрос на другой хост вытесняет первую сессию из пула.
+            await connect_mod._http_raw({"kind": "http", "host": "192.168.1.11", "port": 80, "path": "/fast"})  # noqa: SLF001
+            assert not slow_sess.closed  # активный запрос не оборван
+            # Третий запрос на тот же хост (TTL=0) заменяет запись в пуле.
+            await connect_mod._http_raw({"kind": "http", "host": "192.168.1.10", "port": 80, "path": "/ttl"})  # noqa: SLF001
+            assert not slow_sess.closed
+            release.set()
+            status, _, raw = await slow_task
+            assert status == 200 and raw == b"ok"
+            assert slow_sess.closed  # закрылась сразу после выхода последнего пользователя
+        finally:
+            await connect_mod.async_close_pool()
+
+    asyncio.run(scenario())
+
+
+def test_конкурентное_создание_в_пуле_закрывает_лишнюю_сессию(monkeypatch) -> None:
+    async def scenario() -> None:
+        created: list[object] = []
+
+        class FakeSession:
+            def __init__(self) -> None:
+                self.closed = False
+                created.append(self)
+
+            async def close(self) -> None:
+                self.closed = True
+
+        async def slow_client_for(_call):
+            await asyncio.sleep(0.01)
+            return FakeSession()
+
+        monkeypatch.setattr(connect_mod, "client_for", slow_client_for)
+        call = connect_mod.prepare_http({"kind": "http", "host": "192.168.1.77", "port": 80, "path": "/a"})
+        try:
+            e1, e2 = await asyncio.gather(
+                connect_mod._get_pooled(call, 1),  # noqa: SLF001
+                connect_mod._get_pooled(call, 1),  # noqa: SLF001
+            )
+            assert e1 is e2
+            assert e1[2] == 2
+            assert sum(1 for s in created if not s.closed) == 1
+            assert sum(1 for s in created if s.closed) == 1
+            e1[2] = 0
+        finally:
+            await connect_mod.async_close_pool()
+        assert all(s.closed for s in created)
+
+    asyncio.run(scenario())

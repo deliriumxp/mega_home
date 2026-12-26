@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import io
+import math
 import threading
 import time
 from typing import Any, Awaitable, Callable
@@ -92,6 +93,53 @@ def reformat_frame(frame: Any, *, width: int, height: int, format: str) -> Any:
         return frame.reformat(width=width, height=height, format=format)
 
 
+_RGB_LOCK_INIT = threading.Lock()
+
+
+def _crop_yuv_frame(frame: Any, cx0: int, cy0: int, cx1: int, cy1: int) -> Any | None:
+    """Кроп `AVFrame` в YUV-плоскостях (чётные границы 4:2:0) без конвертации всего кадра в RGB."""
+    fmt_obj = getattr(frame, "format", None)
+    fmt = getattr(fmt_obj, "name", "")
+    if fmt not in ("yuv420p", "yuvj420p", "nv12"):
+        return None
+    fw, fh = int(frame.width), int(frame.height)
+    cw, ch = cx1 - cx0, cy1 - cy0
+    if cw <= 0 or ch <= 0:
+        return None
+    if cx0 == 0 and cy0 == 0 and cx1 == fw and cy1 == fh:
+        return frame
+    import av  # noqa: PLC0415
+    import numpy as np  # noqa: PLC0415
+
+    y_p = frame.planes[0]
+    if y_p.line_size < fw:
+        return None
+    y_buf = np.frombuffer(y_p, dtype=np.uint8)
+    if y_buf.size < fh * y_p.line_size:
+        return None
+    out = av.VideoFrame(cw, ch, format=fmt)
+    y_src = y_buf[: fh * y_p.line_size].reshape(fh, y_p.line_size)
+    y_dst = np.frombuffer(out.planes[0], dtype=np.uint8)[: ch * out.planes[0].line_size].reshape(ch, out.planes[0].line_size)
+    y_dst[:, :cw] = y_src[cy0:cy1, cx0:cx1]
+    if fmt == "nv12":
+        uv_p = frame.planes[1]
+        if uv_p.line_size < fw:
+            return None
+        uv_src = np.frombuffer(uv_p, dtype=np.uint8)[: (fh // 2) * uv_p.line_size].reshape(fh // 2, uv_p.line_size)
+        uv_dst = np.frombuffer(out.planes[1], dtype=np.uint8)[: (ch // 2) * out.planes[1].line_size].reshape(ch // 2, out.planes[1].line_size)
+        uv_dst[:, :cw] = uv_src[cy0 // 2 : cy1 // 2, cx0:cx1]
+    else:
+        hcw, hfw = cw // 2, fw // 2
+        for pi in (1, 2):
+            c_p = frame.planes[pi]
+            if c_p.line_size < hfw:
+                return None
+            c_src = np.frombuffer(c_p, dtype=np.uint8)[: (fh // 2) * c_p.line_size].reshape(fh // 2, c_p.line_size)
+            c_dst = np.frombuffer(out.planes[pi], dtype=np.uint8)[: (ch // 2) * out.planes[pi].line_size].reshape(ch // 2, out.planes[pi].line_size)
+            c_dst[:, :hcw] = c_src[cy0 // 2 : cy1 // 2, cx0 // 2 : cx1 // 2]
+    return out
+
+
 class AvFrameRef:
     """Ленивая ссылка на декодированный `AVFrame`: `YUV→RGB` считается не чаще раза на размер `(w, h)`."""
 
@@ -102,20 +150,56 @@ class AvFrameRef:
         self.captured_at = captured_at if captured_at > 0.0 else time.monotonic()
         self.display_aspect = display_aspect
         self._rgb_cache: dict[tuple[int, int], Any] = {}
-        self._rgb_lock = threading.Lock()
+        self._rgb_lock: threading.Lock | None = None
+
+    def _lock(self) -> threading.Lock:
+        lock = self._rgb_lock
+        if lock is None:
+            with _RGB_LOCK_INIT:
+                lock = self._rgb_lock
+                if lock is None:
+                    lock = threading.Lock()
+                    self._rgb_lock = lock
+        return lock
 
     def reformat_rgb(self, width: int, height: int) -> Any:
         key = (int(width), int(height))
         cached = self._rgb_cache.get(key)
         if cached is not None:
             return cached
-        with self._rgb_lock:
+        with self._lock():
             cached = self._rgb_cache.get(key)
             if cached is not None:
                 return cached
             arr = reformat_frame(self.frame, width=key[0], height=key[1], format="rgb24").to_ndarray()
             self._rgb_cache[key] = arr
             return arr
+
+    def reformat_crop_rgb(self, x0: int, y0: int, x1: int, y1: int, width: int, height: int) -> tuple[Any, float, float, float, float] | None:
+        """Кропнуть `AVFrame` в YUV-плоскостях по координатам `(self.width, self.height)` и пересчитать в RGB.
+
+        Возвращает `(rgb_ndarray, rx0, ry0, rx1, ry1)` с фактическими границами в координатах ссылки
+        либо `None`, если формат кадра или границы не подходят для YUV-кропа.
+        """
+        fw, fh = int(getattr(self.frame, "width", 0) or 0), int(getattr(self.frame, "height", 0) or 0)
+        ref_w, ref_h = int(self.width or 0), int(self.height or 0)
+        if fw <= 0 or fh <= 0 or ref_w <= 0 or ref_h <= 0 or width <= 0 or height <= 0 or (fw % 2) or (fh % 2):
+            return None
+        if not type(self.frame).__module__.startswith("av.") or x1 <= x0 or y1 <= y0 or x1 <= 0 or y1 <= 0 or x0 >= ref_w or y0 >= ref_h:
+            return None
+        sx, sy = fw / ref_w, fh / ref_h
+        nx0, ny0, nx1, ny1 = max(0.0, x0 * sx), max(0.0, y0 * sy), min(float(fw), x1 * sx), min(float(fh), y1 * sy)
+        if nx1 <= nx0 or ny1 <= ny0:
+            return None
+        cx0 = max(0, min(fw - 2, (int(math.floor(nx0)) // 2) * 2))
+        cy0 = max(0, min(fh - 2, (int(math.floor(ny0)) // 2) * 2))
+        cx1 = max(cx0 + 2, min(fw, ((int(math.ceil(nx1)) + 1) // 2) * 2))
+        cy1 = max(cy0 + 2, min(fh, ((int(math.ceil(ny1)) + 1) // 2) * 2))
+        cropped = _crop_yuv_frame(self.frame, cx0, cy0, cx1, cy1)
+        if cropped is None:
+            return None
+        arr = reformat_frame(cropped, width=int(width), height=int(height), format="rgb24").to_ndarray()
+        return arr, cx0 / sx, cy0 / sy, cx1 / sx, cy1 / sy
 
 
 def _to_rgb(src: Any, width: int, height: int) -> Any:
@@ -225,6 +309,7 @@ class AvReader:
             )
             gop_buf: list[Any] = []
             gop_bytes, det_count = 0, 0
+            gop_overflow = False
             prev_had_motion = False
             prev_idle_gray: Any = None
             det_step = (1.0 / self.spec.detect_fps) if self.spec.detect_fps else 0.0
@@ -264,7 +349,8 @@ class AvReader:
                     self.display_aspect, aspect_from_frame = (_stream_display_aspect(fr, cc, st) or self.display_aspect), True
                 prog = note_progress(now_m)
                 now_wall = time.time()
-                self._latest_ref = (AvFrameRef(fr, big_w, big_h, now_m, self.display_aspect), now_wall)
+                ref = AvFrameRef(fr, big_w, big_h, now_m, self.display_aspect)
+                self._latest_ref = (ref, now_wall)
                 if muxer is not None:
                     muxer.push(fr, now_wall)
                 watching = self._is_watching()
@@ -279,9 +365,9 @@ class AvReader:
                 if need_lf and self._on_latest is not None:
                     last_latest_at = now_m
                     lw, lh = self.spec.latest_width, lf_h
-                    lazy_fn = lambda s=fr, w=lw, h=lh: _encode_jpeg(s, w, h)
+                    lazy_fn = lambda s=ref, w=lw, h=lh: _encode_jpeg(s, w, h)
                     if self._on_raw is not None:
-                        raw_fn = lambda s=fr, w=lw, h=lh: _to_rgb(s, w, h)
+                        raw_fn = lambda s=ref, w=lw, h=lh: _to_rgb(s, w, h)
                 motion_res: tuple[float | None, list[Any], Any | None] | None = None
                 motion_raw: tuple[bytes, Any | None] | None = None
                 if need_det:
@@ -301,10 +387,10 @@ class AvReader:
                         if share or prev_had_motion or self._has_active_state():
                             prev_had_motion = bool(share)
                             boxes = [] if share is None else list(self._detector.boxes)
-                            big_ref = AvFrameRef(fr, big_w, big_h, now_m, self.display_aspect) if need_big else None
+                            big_ref = ref if need_big else None
                             motion_res = (share, boxes, big_ref)
                     elif self._on_motion is not None:
-                        big_ref = AvFrameRef(fr, big_w, big_h, now_m, self.display_aspect) if need_big else None
+                        big_ref = ref if need_big else None
                         motion_raw = (gray, big_ref)
                 # Одно межпоточное пробуждение цикла на кадр вместо 3–4 раздельных `call_soon_threadsafe`.
                 if prog or lazy_fn is not None or raw_fn is not None or motion_res is not None or motion_raw is not None:
@@ -328,23 +414,37 @@ class AvReader:
                 if is_key:
                     gop_buf.clear()
                     gop_bytes = 0
+                    gop_overflow = False
                 action = gate.on_packet(
                     is_key, psize, now_m,
                     motion_active=self._is_motion_active(), motion_probe=self._is_motion_probe(),
                     watching=self._is_watching(), present=self._is_present(), rising=self._is_rising(),
                 )
                 if action == "skip":
-                    if not self.spec.keyframes_only and gop_bytes + psize <= self.adaptive.max_gop_bytes:
-                        gop_buf.append(pkt)
-                        gop_bytes += psize
-                    elif not self.spec.keyframes_only and gop_buf:
-                        action, gate.active = "wake_gop", True
+                    if not self.spec.keyframes_only and not gop_overflow:
+                        if gop_bytes + psize <= self.adaptive.max_gop_bytes:
+                            gop_buf.append(pkt)
+                            gop_bytes += psize
+                        elif gop_buf and self._is_watching():
+                            action, gate.active = "wake_gop", True
+                        else:
+                            # Вне живого просмотра при переполнении буфера GOP не устраиваем залповый декод — ждём I-кадра.
+                            gop_buf.clear()
+                            gop_bytes = 0
+                            gop_overflow = True
                     if action == "skip":
                         if note_progress(now_m):
                             self._loop.call_soon_threadsafe(self._on_progress)
                         if muxer is not None:
                             muxer.push(None, time.time())
                         continue
+                elif gop_overflow and not is_key:
+                    # Пропущены ранние P-кадры GOP: ждём ближайшего I-кадра вместо декода с битым DPB.
+                    if note_progress(now_m):
+                        self._loop.call_soon_threadsafe(self._on_progress)
+                    if muxer is not None:
+                        muxer.push(None, time.time())
+                    continue
                 if action == "decode_key":
                     gop_buf.clear()
                     gop_bytes = 0

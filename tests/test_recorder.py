@@ -1132,6 +1132,7 @@ def test_кэш_закрытых_суток_и_очистка_временных
 def test_конкурентный_кэш_проб_потокобезопасен(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from video_engine import recorder_api
+    from video_engine import mkv_probe
     from video_engine.mkv_probe import SegmentProbe
 
     files = []
@@ -1141,7 +1142,7 @@ def test_конкурентный_кэш_проб_потокобезопасен
         files.append(f)
     sample = SegmentProbe(True, 0.0, False, (0.0,), True)
     recorder = rec.Recorder(FakeHost(tmp_path), lambda _l: (lambda: None))
-    monkeypatch.setattr(recorder_api, "parse_mkv", lambda *_a: sample)
+    monkeypatch.setattr(mkv_probe, "parse_mkv", lambda *_a: sample)
     errors: list[BaseException] = []
 
     def worker(idx: int) -> None:

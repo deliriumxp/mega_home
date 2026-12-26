@@ -108,3 +108,49 @@ def test_снятая_цель_уносит_свой_счёт() -> None:
     _pulse(observer, True, 1000)
     observer.read({"version": "v2", "targets": []})
     assert observer._spans == {}
+
+
+def test_не_пинг_цели_опрашиваются_параллельно(monkeypatch) -> None:
+    async def scenario() -> None:
+        active = 0
+        max_active = 0
+
+        async def fake_perform(req):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            try:
+                await asyncio.sleep(0.03)
+                if req["host"] == "192.168.1.99":
+                    raise RuntimeError("timeout")
+                return {"status": 200}
+            finally:
+                active -= 1
+
+        monkeypatch.setattr(observe.connect_mod, "perform", fake_perform)
+        observer = observe.Observer(FakeHost())
+        due = [
+            {"id": f"h{i}", "request": {"kind": "http", "host": f"192.168.1.{10 + i}", "port": 80}, "everySec": 30, "downAfterSec": 120}
+            for i in range(10)
+        ]
+        due.append({"id": "bad", "request": {"kind": "http", "host": "192.168.1.99", "port": 80}, "everySec": 30, "downAfterSec": 120})
+        results = await observer._async_check(due)  # noqa: SLF001
+        assert len(results) == 11
+        assert max_active > 1 and max_active <= 8
+        assert dict((t["id"], ok) for t, ok, _ in results)["bad"] is False
+
+    asyncio.run(scenario())
+
+
+def test_async_check_пробрасывает_cancelled_error(monkeypatch) -> None:
+    async def scenario() -> None:
+        async def cancelled_perform(_req):
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(observe.connect_mod, "perform", cancelled_perform)
+        observer = observe.Observer(FakeHost())
+        due = [{"id": "h1", "request": {"kind": "http", "host": "192.168.1.10", "port": 80}, "everySec": 30, "downAfterSec": 120}]
+        with pytest.raises(asyncio.CancelledError):
+            await observer._async_check(due)  # noqa: SLF001
+
+    asyncio.run(scenario())

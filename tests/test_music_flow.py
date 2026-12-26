@@ -1991,3 +1991,253 @@ def test_остановка_ведущей_колонки_голосом_пер�
 
     asyncio.run(run())
 
+
+def test_отмена_open_item_и_session_stop_не_текут_процессы_ffmpeg():
+    """Отмена при чтении головки фейда и `session.stop()` всегда зовут `decoder.stop()`."""
+
+    async def run():
+        session = FlowSession("leak")
+        session.fade_bytes = 16
+        session.set_items((SimpleNamespace(id="1", source="a"),), 0)
+        in_read = asyncio.Event()
+        stopped = asyncio.Event()
+
+        class HangingDecoder:
+            async def read(self, _size: int) -> bytes:
+                in_read.set()
+                await asyncio.sleep(60)
+                return b""
+
+            async def stop(self) -> None:
+                stopped.set()
+
+        async def source_of(item):
+            return item.source
+
+        async def decoder(_url, _start=0.0):
+            return HangingDecoder()
+
+        session.source_of = source_of
+        serve_task = asyncio.create_task(session.serve(lambda _c: asyncio.sleep(0), decoder))
+        await asyncio.wait_for(in_read.wait(), timeout=1.0)
+        session.stop()
+        await asyncio.wait_for(serve_task, timeout=1.0)
+        if session._pump is not None:
+            await asyncio.gather(session._pump, return_exceptions=True)
+        assert stopped.is_set()
+
+    asyncio.run(run())
+
+
+def test_prefetch_drop_во_время_read_head_останавливает_декодер():
+    """Отмена предзагрузки во время `read_head` гарантированно вызывает `stop()`."""
+
+    async def run():
+        from mega_home.providers import music_flow_feed
+
+        in_read = asyncio.Event()
+        stopped = asyncio.Event()
+
+        class SlowDecoder:
+            async def read(self, _size: int) -> bytes:
+                in_read.set()
+                await asyncio.sleep(60)
+                return b""
+
+            async def stop(self) -> None:
+                stopped.set()
+
+        async def opener(_item, _start):
+            proc = SlowDecoder()
+            try:
+                return proc, await music_flow_feed.read_head(proc, 16)
+            except BaseException:
+                await proc.stop()
+                raise
+
+        prefetch = music_flow_feed.Prefetch(opener)
+        prefetch.start(SimpleNamespace(id="next"))
+        await asyncio.wait_for(in_read.wait(), timeout=1.0)
+        prefetch.drop()
+        await asyncio.wait_for(stopped.wait(), timeout=1.0)
+        assert stopped.is_set()
+
+    asyncio.run(run())
+
+
+def test_warm_radio_без_читателей_завершается_по_таймауту(monkeypatch):
+    """Зависшее на чтении радио без подключённых колонок не держит пару ffmpeg вечно."""
+    from mega_home.providers import music_flow
+
+    monkeypatch.setattr(music_flow, "RADIO_RECONNECT_S", 0.05)
+
+    async def run():
+        session = FlowSession("warm-hang")
+        session.set_items((SimpleNamespace(id="r", source="http://radio.example/live"),), 0)
+        dec_stopped = asyncio.Event()
+        enc_stopped = asyncio.Event()
+
+        class HangingDecoder:
+            async def read(self, _size: int) -> bytes:
+                await asyncio.sleep(60)
+                return b""
+
+            async def stop(self) -> None:
+                dec_stopped.set()
+
+        class DummyEncoder:
+            async def write(self, _chunk: bytes) -> None:
+                pass
+
+            async def stop(self) -> None:
+                enc_stopped.set()
+
+        async def source_of(item):
+            return item.source
+
+        async def decode(_binary, _url, _start, *, radio=False):
+            return HangingDecoder()
+
+        async def encode(_binary, _write):
+            return DummyEncoder()
+
+        monkeypatch.setattr(music_flow, "ffmpeg_decoder", decode)
+        monkeypatch.setattr(music_flow, "ffmpeg_encoder", encode)
+        session.source_of = source_of
+        await session.warm_radio("ffmpeg")
+        assert session._pump is not None
+        await asyncio.wait_for(session._pump, timeout=1.0)
+        assert dec_stopped.is_set()
+        assert enc_stopped.is_set()
+
+    asyncio.run(run())
+
+
+def test_warm_radio_не_обрывается_если_читатель_пришёл_перед_таймаутом(monkeypatch):
+    from mega_home.providers import music_flow
+
+    monkeypatch.setattr(music_flow, "RADIO_RECONNECT_S", 0.08)
+
+    async def run():
+        session = FlowSession("warm-join")
+        session.fade_bytes = 0
+        session.set_items((SimpleNamespace(id="r", source="http://radio.example/live"),), 0)
+        in_open = asyncio.Event()
+        release_open = asyncio.Event()
+        dec_stopped = asyncio.Event()
+        read_calls = 0
+
+        class SlowRadioDecoder:
+            async def read(self, _size: int) -> bytes:
+                nonlocal read_calls
+                read_calls += 1
+                return b"pcm" if read_calls == 1 else b""
+
+            async def stop(self) -> None:
+                dec_stopped.set()
+
+        class DummyEncoder:
+            async def write(self, _chunk: bytes) -> None:
+                return None
+
+            async def stop(self) -> None:
+                return None
+
+        async def source_of(item):
+            return item.source
+
+        async def decode(_binary, _url, _start=0.0, **_kw):
+            in_open.set()
+            await release_open.wait()
+            return SlowRadioDecoder()
+
+        async def encode(_binary, _write):
+            return DummyEncoder()
+
+        monkeypatch.setattr(music_flow, "ffmpeg_decoder", decode)
+        monkeypatch.setattr(music_flow, "ffmpeg_encoder", encode)
+        session.source_of = source_of
+        warm_task = asyncio.create_task(session.warm_radio("ffmpeg"))
+        await asyncio.wait_for(in_open.wait(), timeout=1.0)
+        # Читатель подключается до истечения таймаута, когда открытие ещё идёт.
+        session._readers[asyncio.Queue()] = "media_player.echo"
+        await asyncio.sleep(0.12)
+        release_open.set()
+        await asyncio.wait_for(warm_task, timeout=1.0)
+        assert session._pump is not None
+        await asyncio.wait_for(session._pump, timeout=1.0)
+        assert read_calls >= 1
+        assert dec_stopped.is_set()
+
+    asyncio.run(run())
+
+
+def test_frame_tape_освобождает_кольцо_после_ухода_последнего_читателя():
+    from mega_home.providers.music_flow_tape import FrameTape, TapeReader
+
+    async def run():
+        tape = FrameTape()
+        tape.activate()
+        reader = TapeReader("p1")
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def write(_chunk: bytes) -> None:
+            started.set()
+            await release.wait()
+
+        playing = asyncio.Event()
+        playing.set()
+        await tape.append(b"abc", {reader: "p1"}, lambda *_: None, 1.0)
+        task = asyncio.create_task(tape.serve(reader, write, playing, lambda: 0.0, lambda: None))
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        tape.finish()
+        assert tape._ring != []  # читатель ещё активен
+        tape.close_reader(reader)
+        release.set()
+        await asyncio.wait_for(task, timeout=1.0)
+        assert tape._ring == []  # последний читатель вышел — кольцо освобождено
+
+        # Без читателей кольцо освобождается сразу в `finish()`.
+        tape.activate()
+        assert len(tape._ring) > 0
+        tape.finish()
+        assert tape._ring == []
+
+    asyncio.run(run())
+
+
+def test_задержка_группы_кэшируется_при_неизменном_составе(tmp_path):
+    service, home, _, _ = setup(tmp_path)
+    echo, sonos = "media_player.echo", "media_player.sonos"
+    home.data["tiles"][0]["stream"]["latencyMs"] = 100
+    slow = vendor_tile(sonos, "s1", "sync:sonos")
+    slow["stream"]["latencyMs"] = 340
+    home.data["tiles"].append(slow)
+    service.multiroom.groups[echo] = [sonos]
+
+    calls = 0
+    orig_tile_of = service._tile_of
+
+    def counting_tile_of(entity: str):
+        nonlocal calls
+        calls += 1
+        return orig_tile_of(entity)
+
+    service._tile_of = counting_tile_of
+    assert service._delay(echo) == 240
+    first_calls = calls
+    assert first_calls > 0
+    assert service._delay(echo) == 240
+    assert calls == first_calls  # взято из кэша без перебора плиток
+    assert service._delay(sonos) == 0
+    assert calls == first_calls
+
+    # После смены конфигурации кэш инвалидируется.
+    home.data["tiles"][0]["stream"] = {**home.data["tiles"][0]["stream"], "latencyMs": 140}
+    asyncio.run(service.config_changed())
+    assert service._delay(echo) == 200
+    assert calls > first_calls
+    service.close()
+
+
