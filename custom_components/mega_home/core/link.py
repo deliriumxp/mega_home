@@ -39,6 +39,7 @@ class BaseLink:
         self._answers: set[asyncio.Task[None]] = set()
         self._streams: Any = None
         self._watch: Any = None
+        self._socket: Any = None
         self._event_pump: asyncio.Task[None] | None = None
 
     def _connection_params(self) -> tuple[str, str, bool]:
@@ -94,6 +95,7 @@ class BaseLink:
                 )
                 try:
                     self._connected = True
+                    self._socket = socket
                     last_unexpected = None
                     relink.connected()
                     LOGGER.info("Manager link is up")
@@ -141,6 +143,7 @@ class BaseLink:
                 if self._connected:
                     LOGGER.info("Manager link closed")
                 self._connected = False
+                self._socket = None
                 self._detach_events()
                 self._on_disconnect()
                 # Отменяем незавершённые запросы прошлого соединения: их ответы уже некуда слать.
@@ -274,6 +277,22 @@ class BaseLink:
         except Exception as err:  # noqa: BLE001 - канал переподключится сам
             LOGGER.debug("Could not answer the managed state: %s", err)
 
+    def notify_hello(self) -> None:
+        """Асинхронно переотправить `_hello` менеджеру, если канал сейчас поднят."""
+        socket = getattr(self, "_socket", None)
+        if not self._connected or socket is None:
+            return
+
+        async def _send() -> None:
+            try:
+                await socket.send_json(await self._hello())
+            except Exception as err:  # noqa: BLE001 - канал переподключится сам
+                LOGGER.debug("Could not refresh hello frame: %s", err)
+
+        task = asyncio.ensure_future(_send())
+        self._answers.add(task)
+        task.add_done_callback(self._answers.discard)
+
     async def _sync_bundle(self, version: Any, socket: Any) -> None:
         bundle = self._coordinator.bundle
         if bundle is None:
@@ -286,8 +305,25 @@ class BaseLink:
         except Exception as err:  # noqa: BLE001 - канал переподключится сам
             LOGGER.debug("Could not report the bundle version: %s", err)
 
+    async def _sync_package(self, store_name: str, version: Any, socket: Any) -> None:
+        store = getattr(self._coordinator, store_name, None)
+        if store is None:
+            return
+        swapped = await store.async_sync(version)
+        recorder = getattr(self._coordinator, "recorder", None)
+        if swapped and recorder is not None:
+            recorder.reload_engine()
+        if socket is None:
+            return
+        try:
+            await socket.send_json(await self._hello())
+        except Exception as err:  # noqa: BLE001 - канал переподключится сам
+            LOGGER.debug("Could not report the %s version: %s", store_name, err)
+
     async def _hello(self) -> dict[str, Any]:
         bundle = self._coordinator.bundle
+        video_store = getattr(self._coordinator, "video_store", None)
+        models_store = getattr(self._coordinator, "models_store", None)
         pkg_dir = getattr(self, "_package_dir", None)
         disk_ver = (
             await self._coordinator.env.run(_disk_version)
@@ -300,6 +336,10 @@ class BaseLink:
             "disk_version": disk_ver,
             "app_version": bundle.version if bundle else None,
             "app_error": bundle.last_error if bundle else None,
+            "video_version": video_store.version if video_store else None,
+            "video_error": video_store.last_error if video_store else None,
+            "models_version": models_store.version if models_store else None,
+            "models_error": models_store.last_error if models_store else None,
             "host": await self._host(),
             "net": await self._net(),
             "ha": self._ha(),
@@ -361,6 +401,15 @@ class BaseLink:
             if self._coordinator.bundle:
                 task = asyncio.ensure_future(
                     self._sync_bundle(payload.get("version"), socket)
+                )
+                self._answers.add(task)
+                task.add_done_callback(self._answers.discard)
+            return
+        if kind in ("video_changed", "models_changed"):
+            store_name = "video_store" if kind == "video_changed" else "models_store"
+            if getattr(self._coordinator, store_name, None) is not None:
+                task = asyncio.ensure_future(
+                    self._sync_package(store_name, payload.get("version"), socket)
                 )
                 self._answers.add(task)
                 task.add_done_callback(self._answers.discard)

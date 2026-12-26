@@ -802,6 +802,7 @@ def test_размер_ядра_не_растёт_прикладной_логик
     ⚠ 24 319 → 24 405 (0.8.20: маппинг COCO-80 в 9-классовую модель в `core/person.py`/`nn.py`, приоритет живой камеры поз над фоном и переиспользование рамок людей в `recorder.py`/`pose_watch.py`, объединение головы в `pose_score` в `pose.py`, исправление дедупликации ошибок в `proc_runner.py`/`video_av.py`). Замер — 24 363; планка — +42.
     ⚠ 24 405 → 24 889 (0.8.22: пользовательские визуальные объекты — энкодер `core/custom_obj.py`, наблюдатель `core/custom_obj_watch.py`, секция `customObjects`/`customObjTune` в `video_spec.py`/`recorder.py`/`video_pipeline.py` и инсталляторские маршруты `/custom-obj-embed`, `/custom-obj-test` в `recorder_api.py`). Замер — 24 847; планка — +42.
     ⚠ 24 889 → 25 003 (0.8.24: аудит рамок и трекинга видеоаналитики — масштабируемый радиус сопоставления в `core/live_boxes.py`, отсев нераспознанных лиц вне людей/поз/движения и запрет самоподдержки `keepBoxes` в `core/face_watch.py`, точечное удержание `keep_labels` по `prev_boxes` в `core/person.py`/`core/motion.py`, запись сырых рамок без хвоста `BoxTracker` в архив в `core/video_pipeline.py`/`core/face_watch.py`/`core/plate_watch.py`). Замер — 24 961; планка — +42.
+    ⚠ 25 003 → 12 769 (0.8.25: вынос видеодвижка и моделей в отдельные пакеты `video_engine/` и `models/` + загрузчик `core/package_store.py` и мост подпроцесса `core/video_bridge.py`). Замер — 12 727; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 25003
+    assert total <= 12769

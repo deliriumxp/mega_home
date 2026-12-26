@@ -26,7 +26,7 @@ LOGGER = logging.getLogger((__package__ or "").removesuffix(".core"))
 #
 # ⚠ Держится в паре с `manifest.json`, их сверяет `tests/test_version.py`:
 # поднимать ОБА, одним релизом.
-INTEGRATION_VERSION = "0.8.24"
+INTEGRATION_VERSION = "0.8.25"
 
 CONF_MANAGER_URL = "manager_url"
 CONF_TOKEN = "token"
@@ -52,6 +52,10 @@ API_APP_FILE = "/inbound/home-config/app/file"
 # (`ha_update.py`). HACS остаётся вторым, ручным путём (решение 2026-09-20).
 API_INTEGRATION_MANIFEST = "/inbound/home-config/integration/manifest"
 API_INTEGRATION_FILE = "/inbound/home-config/integration/file"
+API_VIDEO_MANIFEST = "/inbound/home-config/video/manifest"
+API_VIDEO_FILE = "/inbound/home-config/video/file"
+API_MODELS_MANIFEST = "/inbound/home-config/models/manifest"
+API_MODELS_FILE = "/inbound/home-config/models/file"
 
 # Polling. The manager is asked for a cheap version hash; the body is only
 # fetched when that hash moved. An unreachable manager is a normal state on a

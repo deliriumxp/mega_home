@@ -47,6 +47,7 @@ from .managed_entities import ManagedEntities
 from .mqtt_export import MqttExporter
 from .observe import Observer
 from .ops_camera import camera_frame
+from .package_store import PackageStore
 from .photos import PhotoStore, photo_keys, prune_dir
 from .reduce_cache import ReduceCache
 from .shared import SharedDocs
@@ -92,6 +93,8 @@ class HomeRuntimeMixin:
         )
 
         self.bundle: BundleStore | None = None
+        self.video_store: PackageStore | None = None
+        self.models_store: PackageStore | None = None
         if client is not None:
             self._init_bundle(client)
 
@@ -134,6 +137,24 @@ class HomeRuntimeMixin:
     def _init_bundle(self, client: ManagerClient) -> None:
         self.bundle = BundleStore(self.env, client)
         self.bundle.on_swap = lambda: self.topics.bump(TOPIC_APP)
+        self.video_store = PackageStore(
+            self.env,
+            client.async_video_manifest,
+            client.async_video_file,
+            dirname="mega_home_video",
+            marker="video_engine/worker.py",
+            max_files=200,
+            max_total_bytes=16 * 1024 * 1024,
+        )
+        self.models_store = PackageStore(
+            self.env,
+            client.async_models_manifest,
+            client.async_models_file,
+            dirname="mega_home_models",
+            marker="models.json",
+            max_files=40,
+            max_total_bytes=64 * 1024 * 1024,
+        )
 
     @property
     def icons_dir(self) -> Path:
@@ -322,6 +343,22 @@ class HomeRuntimeMixin:
                 self.sip_bridge.apply(config)
             except Exception as err:  # noqa: BLE001 - мост не роняет синхронизацию
                 LOGGER.warning("SIP-мост: конфиг не применился: %s", err)
+
+    async def async_load_packages(self) -> None:
+        """Загрузить с диска сохранённые версии видеодвижка и моделей."""
+        for store in (self.video_store, self.models_store):
+            if store is not None:
+                await store.async_load()
+
+    async def async_sync_packages(self) -> bool:
+        """Синхронизировать видеодвижок и модели; при подмене перезапустить воркер."""
+        changed = False
+        for store in (self.video_store, self.models_store):
+            if store is not None and await store.async_sync():
+                changed = True
+        if changed and self.recorder is not None:
+            self.recorder.reload_engine()
+        return changed
 
     async def _async_sync_agent(self) -> None:
         if self.agent is not None:
