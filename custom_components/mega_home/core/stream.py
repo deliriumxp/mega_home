@@ -251,7 +251,7 @@ class Streams:
             await self._fail(stream_id, "описание сессии — объект req (ConnectRequest)")
             return
         # Обработка (`reduce.py`) — над ЦЕЛЫМ ответом, а у сессии ответа нет, есть кадры.
-        error = self._refuse() or (
+        error = self._refuse(stream_id) or (
             "reduce — у одиночного вызова connect, не у сессии" if req.get("reduce") is not None else None
         )
         if error:
@@ -330,7 +330,7 @@ class Streams:
     async def _fail(self, stream_id: int, error: str) -> None:
         await self._send_json({"t": "stream.error", "id": stream_id, "error": error})
 
-    def _refuse(self) -> str | None:
+    def _refuse(self, stream_id: int | None = None) -> str | None:
         """Почему открывать нельзя. `None` — можно.
 
         ⚠ Остались только ПОТОЛКИ: адрес проверяет `connect.resolve_address`
@@ -340,7 +340,9 @@ class Streams:
         """
         # Идущие открытия — тоже в счёт: они идут задачами (`dispatch`), и без
         # этого шесть одновременных запросов браузера обходили бы потолок.
-        if len(self._streams) + len(self._opening_ids) > MAX_STREAMS:
+        # Свой id уже лежит в `_opening_ids` (его туда добавил `_open`/`dispatch`).
+        in_flight = len(self._opening_ids) - (1 if stream_id in self._opening_ids else 0)
+        if len(self._streams) + in_flight >= MAX_STREAMS:
             return f"на объекте уже {MAX_STREAMS} открытых сессии"
         if open_total() >= TOTAL_STREAMS:
             return f"дом держит уже {TOTAL_STREAMS} соединений"

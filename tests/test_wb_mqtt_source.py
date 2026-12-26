@@ -38,6 +38,7 @@ class _FakeBroker:
         self.retained = dict(retained)
         self.connack_rc = connack_rc
         self.published: list[tuple[str, bytes, bool]] = []
+        self.unsubscribed: list[str] = []
         self.writers: list[asyncio.StreamWriter] = []
         self._server: asyncio.AbstractServer | None = None
         self.port = 0
@@ -103,6 +104,18 @@ class _FakeBroker:
                         await writer.drain()
                 elif kind == mqtt.PINGREQ:
                     writer.write(mqtt.packet(mqtt.PINGRESP, b""))
+                    await writer.drain()
+                elif kind == (mqtt.UNSUBSCRIBE & 0xF0):
+                    (pid,) = struct.unpack_from(">H", body)
+                    off = 2
+                    while off < len(body):
+                        (length,) = struct.unpack_from(">H", body, off)
+                        flt = body[off + 2 : off + 2 + length].decode("utf-8")
+                        off += 2 + length
+                        self.unsubscribed.append(flt)
+                        if flt in subs:
+                            subs.remove(flt)
+                    writer.write(mqtt.packet(mqtt.UNSUBACK, struct.pack(">H", pid)))
                     await writer.drain()
                 elif kind == mqtt.DISCONNECT:
                     return
@@ -446,6 +459,68 @@ def test_mqtt_source_строки_выключенный_диммер_переп
             source.apply(config2)
             await _wait_until(lambda: source.get("switch.wb_k2") and source.get("switch.wb_k2").state == "on")
             assert ("switch.wb_k1", "unavailable") not in events
+        finally:
+            await source.async_stop()
+            await host.close()
+            await broker.stop()
+
+    asyncio.run(scenario())
+
+
+def test_mqtt_source_отписка_удалённых_топиков_и_кэш_json(tmp_path: Path, monkeypatch: Any) -> None:
+    import json
+    from mega_home.standalone import mqtt_source
+
+    async def scenario() -> None:
+        broker = _FakeBroker({
+            "/devices/d1/state": b"on",
+            "/devices/d1/json": b'{"battery":88}',
+            "/devices/d2/state": b"off",
+        })
+        await broker.start()
+        host = PlainHost(tmp_path)
+        source = StandaloneSource(None, host)
+        parse_count = 0
+        real_loads = json.loads
+
+        def counting_loads(s, *args, **kwargs):  # noqa: ANN001, ANN201
+            nonlocal parse_count
+            if s == '{"battery":88}':
+                parse_count += 1
+            return real_loads(s, *args, **kwargs)
+
+        monkeypatch.setattr(mqtt_source.json, "loads", counting_loads)
+        try:
+            e1 = {
+                "entityId": "sensor.d1",
+                "state": {"topic": "/devices/d1/state"},
+                "jsonTopic": "/devices/d1/json",
+            }
+            e2 = {"entityId": "switch.d2", "state": {"topic": "/devices/d2/state"}}
+            source.apply({"house": {"mqtt": {"brokers": [{"id": "local", "host": "127.0.0.1", "port": broker.port, "entities": [e1, e2]}]}}})
+            await _wait_until(lambda: source.get("sensor.d1") and source.get("sensor.d1").attributes.get("battery") == 88)
+            assert parse_count == 1
+            # Обновление несвязанного топика сущности не перепарсивает jsonTopic.
+            await broker.push("/devices/d1/state", b"off")
+            await _wait_until(lambda: source.get("sensor.d1").state == "off")
+            assert parse_count == 1
+            # Удаление сущности отписывает её топики и чистит кэш.
+            source.apply({"house": {"mqtt": {"brokers": [{"id": "local", "host": "127.0.0.1", "port": broker.port, "entities": [e1]}]}}})
+            await _wait_until(lambda: "/devices/d2/state" in broker.unsubscribed)
+            # Повторное добавление до запуска отложенного _sync_topics не отписывает свежий топик.
+            runner = next(iter(source.mqtt._brokers.values()))  # noqa: SLF001
+            calls: list[tuple[str, list[str]]] = []
+
+            class _FakeClient:
+                async def subscribe(self, topics: list[str]) -> None:
+                    calls.append(("sub", list(topics)))
+
+                async def unsubscribe(self, topics: list[str]) -> None:
+                    calls.append(("unsub", list(topics)))
+
+            runner.topics = ("/devices/d1/state", "/devices/d2/state")
+            await runner._sync_topics(_FakeClient(), ["/devices/d3/state"], ["/devices/d2/state"])  # noqa: SLF001
+            assert calls == []
         finally:
             await source.async_stop()
             await host.close()

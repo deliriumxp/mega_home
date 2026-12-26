@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import struct
+import time
 from typing import TYPE_CHECKING, Any, Union
 
 import aiohttp
@@ -99,14 +100,7 @@ class SessionBase:
 class TcpSession(SessionBase):
     """Одно TCP-соединение и две его качалки."""
 
-    def __init__(
-        self,
-        stream_id: int,
-        reader: asyncio.StreamReader,
-        writer: asyncio.StreamWriter,
-        owner: Streams,
-        idle: float = IDLE_TIMEOUT_S,
-    ) -> None:
+    def __init__(self, stream_id: int, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, owner: Streams, idle: float = IDLE_TIMEOUT_S) -> None:
         self.id = stream_id
         self._reader = reader
         self._writer = writer
@@ -182,15 +176,7 @@ class WsSession(SessionBase):
     послать посчитанное вызывающим, иначе не выражается вовсе.
     """
 
-    def __init__(
-        self,
-        stream_id: int,
-        req: dict[str, Any],
-        host: str,
-        port: int,
-        owner: Streams,
-        idle: float,
-    ) -> None:
+    def __init__(self, stream_id: int, req: dict[str, Any], host: str, port: int, owner: Streams, idle: float) -> None:
         self.id = stream_id
         self._req = req
         self._url = f"{'wss' if req.get('tls') is True else 'ws'}://{host}:{port}{req.get('path') or '/'}"
@@ -352,21 +338,12 @@ class UdpProtocol(asyncio.DatagramProtocol):
 class UdpSession(SessionBase):
     """UDP-сессия: кадр данных = одна датаграмма. Те же сроки и потолок, что у TCP."""
 
-    def __init__(
-        self,
-        stream_id: int,
-        transport: Any,
-        protocol: UdpProtocol,
-        owner: Streams,
-        idle: float = IDLE_TIMEOUT_S,
-    ) -> None:
-        self.id = stream_id
-        self._transport = transport
-        self._owner = owner
-        self._idle_s = idle
+    def __init__(self, stream_id: int, transport: Any, protocol: UdpProtocol, owner: Streams, idle: float = IDLE_TIMEOUT_S) -> None:
+        self.id, self._transport, self._owner, self._idle_s = stream_id, transport, owner, idle
         self._overflow = False
         self._tasks: list[asyncio.Task[None]] = []
         self._idle: asyncio.TimerHandle | None = None
+        self._last_rx = 0.0
         # ⚠ Одна очередь и одна качалка к менеджеру, как у TCP: задача на каждую
         # датаграмму копила бы сотни тысяч объектов на потоке RTP и слала бы в
         # один сокет параллельно (ревью 2026-09-19). Полная очередь — датаграмма
@@ -414,15 +391,26 @@ class UdpSession(SessionBase):
     async def _release(self) -> None:
         if self._idle is not None:
             self._idle.cancel()
+            self._idle = None
         self._transport.close()
 
     def _touch(self) -> None:
         # ⚠ У UDP нет «закрыли соединение»: тишина — единственный признак, что
-        # сессия брошена, поэтому срок молчания обязателен и здесь.
-        if self._idle is not None:
-            self._idle.cancel()
-        loop = asyncio.get_running_loop()
-        self._idle = loop.call_later(self._idle_s, lambda: self._later(self._done("тишина в сессии")))
+        # сессия брошена, поэтому срок молчания обязателен и здесь. Один редкий
+        # таймер проверяет `_last_rx` вместо отмены/создания на каждую датаграмму.
+        self._last_rx = time.monotonic()
+        if self._idle is None:
+            self._idle = asyncio.get_running_loop().call_later(self._idle_s, self._check_idle)
+
+    def _check_idle(self) -> None:
+        self._idle = None
+        if self._stopping:
+            return
+        left = self._idle_s - (time.monotonic() - self._last_rx)
+        if left > 0:
+            self._idle = asyncio.get_running_loop().call_later(left, self._check_idle)
+        else:
+            self._later(self._done("тишина в сессии"))
 
     def _later(self, coro: Any) -> None:
         # Только для редких событий (срок, отказ): задача живёт до своего конца.

@@ -240,3 +240,37 @@ def test_смена_modules_conf_перезапускает_усыновлённ
         sb._port_busy = orig_busy  # type: ignore[assignment]
     assert "core stop gracefully" in ctl_cmds
     assert "core reload" not in ctl_cmds
+
+
+def test_watch_adopted_проверяет_живучесть_через_ari_без_подпроцесса(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    host = FakeHost(root=tmp_path)
+    bridge = sb.SipBridge(host, AssetStore(tmp_path))
+    bridge._ready = bridge._adopted = True
+    bridge._adopted_pid = None
+    ctl_calls: list[str] = []
+
+    async def fake_ctl(cmd: str):
+        ctl_calls.append(cmd)
+        return "uptime"
+
+    bridge._async_ctl = fake_ctl  # type: ignore[method-assign]
+    bridge.calls = MagicMock()
+    bridge.calls.alive = AsyncMock(return_value=True)
+    assert asyncio.run(bridge._adopted_alive()) is True
+    assert ctl_calls == []
+    # Если ARI недоступен, проверяем fallback на asterisk -rx.
+    bridge.calls.alive = AsyncMock(return_value=False)
+    assert asyncio.run(bridge._adopted_alive()) is True
+    assert ctl_calls == ["core show uptime"]
+    # Если PID точно отсутствует в /proc, считаем процесс мёртвым без запуска подпроцесса.
+    ctl_calls.clear()
+    bridge._adopted_pid = 999999999
+    assert asyncio.run(bridge._adopted_alive()) is False
+    assert ctl_calls == []
+    # Если PID переиспользован не-Asterisk процессом (наш pytest), считаем Asterisk мёртвым без asterisk -rx.
+    import os
+    bridge._adopted_pid = os.getpid()
+    assert asyncio.run(bridge._adopted_alive()) is False
+    assert ctl_calls == []

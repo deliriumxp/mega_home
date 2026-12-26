@@ -374,6 +374,17 @@ async def exchange(payload: dict[str, Any]) -> dict[str, Any]:
     return {"messages": got, "truncated": len(got) >= MAX_MESSAGES or state["size"] > MAX_READ}
 
 
+async def wait_first(first: asyncio.Event, second: asyncio.Event, timeout: float | None = None) -> bool:
+    waiters = (asyncio.ensure_future(first.wait()), asyncio.ensure_future(second.wait()))
+    try:
+        done, _ = await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        return bool(done)
+    finally:
+        for task in waiters:
+            if not task.done():
+                task.cancel()
+
+
 async def _collect(client: MqttClient, arrived: asyncio.Event, state: dict[str, Any], quiet: float, deadline: float) -> None:
     loop = asyncio.get_running_loop()
     end = loop.time() + deadline
@@ -382,11 +393,7 @@ async def _collect(client: MqttClient, arrived: asyncio.Event, state: dict[str, 
         if left <= 0:
             return
         arrived.clear()
-        waiters = [asyncio.ensure_future(arrived.wait()), asyncio.ensure_future(client.closed.wait())]
-        finished, pending = await asyncio.wait(waiters, timeout=min(left, quiet) if quiet else left, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-        if not finished:
+        if not await wait_first(arrived, client.closed, min(left, quiet) if quiet else left):
             return
 
 

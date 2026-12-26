@@ -360,9 +360,7 @@ class _Pinned(AbstractResolver):
     async def close(self) -> None:
         return None
 
-async def connector_for(
-    host: str, port: int, tls: bool, payload: dict[str, Any] | None = None
-) -> aiohttp.TCPConnector | None:
+async def connector_for(host: str, port: int, tls: bool, payload: dict[str, Any] | None = None) -> aiohttp.TCPConnector | None:
     """Соединитель aiohttp для адресата `resolve_address`.
 
     ⚠ По имени сертификат ПРОВЕРЯЕТСЯ (`ssl` по умолчанию у aiohttp — проверенный контекст,
@@ -376,9 +374,7 @@ async def connector_for(
         return aiohttp.TCPConnector(resolver=_Pinned(await pinned(host, port)), **({"ssl": ssl_param} if tls else {}))
     return aiohttp.TCPConnector(ssl=ssl_param) if tls else None
 
-async def socket_target(
-    host: str, port: int, tls: bool, family: int = socket.AF_UNSPEC, payload: dict[str, Any] | None = None
-) -> tuple[str, ssl.SSLContext | None, str | None]:
+async def socket_target(host: str, port: int, tls: bool, family: int = socket.AF_UNSPEC, payload: dict[str, Any] | None = None) -> tuple[str, ssl.SSLContext | None, str | None]:
     """Адрес, TLS и имя для SNI голого сокета (`tcp`, `udp`, сессии): имя — проверенным адресом.
     После рукопожатия вызывающий сверяет отпечаток (`connect_tls.check_pin`)."""
     named = is_name(host)
@@ -490,9 +486,7 @@ async def async_close_pool() -> None:
     for entry in (_POOLS.pop(asyncio.get_running_loop(), None) or {}).values():
         await _retire_pooled(entry)
 
-async def http_send(
-    session: aiohttp.ClientSession, call: dict[str, Any], timeout: aiohttp.ClientTimeout
-) -> aiohttp.ClientResponse:
+async def http_send(session: aiohttp.ClientSession, call: dict[str, Any], timeout: aiohttp.ClientTimeout) -> aiohttp.ClientResponse:
     """Запрос по разобранному описанию (`prepare_http`) — ОТКРЫТЫЙ ответ.
 
     ⚠ ЕДИНСТВЕННЫЙ HTTP-клиент дома: одиночный вызов (`_http`), сессия вида
@@ -509,42 +503,41 @@ async def http_send(
     устройства; отказ подписанному запросу забывает сдвиг часов.
     """
     method, url, raw_body, headers = call["method"], call["url"], call["body"] or None, call["headers"]
-    signer = call.get("wsse")
+    signer, use_digest = call.get("wsse"), bool(call["digest"])
     body = wsse.sign(raw_body, signer, await wsse.offset(session, call, signer)) if signer is not None and raw_body else raw_body
-    response = await session.request(
-        method, url, data=body, headers=headers, auth=call["basic"], allow_redirects=False, timeout=timeout
-    )
-    if signer is not None and response.status >= 400:
-        if wsse.forget(call, signer) and raw_body and response.status in (400, 401):
-            # Сдвиг часов устарел (камера перезагрузилась) — пересчитываем и повторяем раз.
-            response.release()
-            body = wsse.sign(raw_body, signer, await wsse.offset(session, call, signer))
-            response = await session.request(
-                method, url, data=body, headers=headers, auth=call["basic"], allow_redirects=False, timeout=timeout
-            )
-    if not call["digest"] or response.status != 401:
-        return response
+    pre = digest.cached_header(call) if use_digest and not any(k.lower() == "authorization" for k in headers) else None
+    req_headers = {**headers, "Authorization": pre} if pre else headers
     try:
-        params = digest.parse_www_auth(response.headers.get("WWW-Authenticate", ""))
-    except ValueError:
+        response = await session.request(method, url, data=body, headers=req_headers, auth=call["basic"], allow_redirects=False, timeout=timeout)
+    except Exception:
+        if pre:
+            digest.invalidate(call)
+        raise
+    if signer is not None and response.status >= 400 and wsse.forget(call, signer) and raw_body and response.status in (400, 401):
+        # Сдвиг часов устарел (камера перезагрузилась) — пересчитываем и повторяем раз.
+        response.release()
+        body = wsse.sign(raw_body, signer, await wsse.offset(session, call, signer))
+        response = await session.request(method, url, data=body, headers=headers, auth=call["basic"], allow_redirects=False, timeout=timeout)
+    if not use_digest or response.status != 401:
+        return response
+    auth_header = digest.remember(call, response.headers.get("WWW-Authenticate", ""))
+    if not auth_header:
         return response
     response.release()
-    signed = {**headers, "Authorization": digest.authorization(method, call["path"], *call["digest"], params)}
-    return await session.request(
-        method, url, data=body, headers=signed, allow_redirects=False, timeout=timeout
-    )
+    try:
+        retry = await session.request(method, url, data=body, headers={**headers, "Authorization": auth_header}, allow_redirects=False, timeout=timeout)
+    except Exception:
+        digest.invalidate(call)
+        raise
+    if retry.status == 401:
+        digest.invalidate(call)
+    return retry
 
 async def _http_raw(payload: dict[str, Any], session: Any = None) -> tuple[int, dict[str, str], bytes]:
     call = prepare_http(payload)
     # Для внутренних loopback-служб без TLS (go2rtc, recorder, ha) переиспользуем общую
     # keep-alive сессию хозяина, чтобы не делать TCP handshake на каждый кадр или запрос.
-    reuse = (
-        session is not None
-        and not getattr(session, "closed", False)
-        and call["host"] == "127.0.0.1"
-        and not call["tls"]
-        and not call.get("tlsPayload")
-    )
+    reuse = session is not None and not getattr(session, "closed", False) and call["host"] == "127.0.0.1" and not call["tls"] and not call.get("tlsPayload")
     entry: list[Any] | None = None
     try:
         target_session = session if reuse else (entry := await _get_pooled(call, 1))[0]
@@ -560,9 +553,7 @@ async def _http_raw(payload: dict[str, Any], session: Any = None) -> tuple[int, 
     return status, headers, raw
 
 
-async def _http(
-    payload: dict[str, Any], plan: reduce_mod.Plan | None = None, session: Any = None,
-) -> dict[str, Any]:
+async def _http(payload: dict[str, Any], plan: reduce_mod.Plan | None = None, session: Any = None) -> dict[str, Any]:
     status, headers, raw = await _http_raw(payload, session=session)
     # ⚠ Отказ адресата и не-JSON уходят как есть: чужую ошибку толкует вызывающий.
     # Свёртка — в исполнителе: разбор мегабайтов JSON в цикле событий остановил

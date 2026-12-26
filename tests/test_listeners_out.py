@@ -534,9 +534,9 @@ def test_срок_берётся_и_у_входа_и_у_продления_св�
     seen: list[object] = []
     real = lo.lease_s
 
-    def spy(block, payload):  # noqa: ANN001
+    def spy(block, payload, data=lo._UNSET):  # noqa: ANN001
         seen.append(block)
-        return real(block, payload)
+        return real(block, payload, data)
 
     async def fake_request(session, descriptor, block, values):  # noqa: ANN001
         if block is spec["setup"]:
@@ -557,3 +557,39 @@ def test_срок_берётся_и_у_входа_и_у_продления_св�
     with pytest.raises(_Done):
         asyncio.run(lo.poll(_Ctx(), _descriptor(), "events", spec))
     assert seen[0] is spec["setup"] and seen[1] is spec["renew"]
+
+
+def test_parsed_вычисляется_один_раз_на_ответ(monkeypatch) -> None:
+    calls = 0
+    real_parsed = lo.parsed
+
+    def spy_parsed(payload: bytes):  # noqa: ANN201
+        nonlocal calls
+        calls += 1
+        return real_parsed(payload)
+
+    spec = {
+        "setup": {"method": "POST", "path": "/sub", "carry": {"addr": "a"}, "from": "t1", "to": "t2"},
+        "path": "/events",
+        "resetup": {"path": "err", "equals": "dead"},
+        "carry": {"cursor": "cur"},
+        "pause": 1,
+    }
+    responses = iter([
+        (200, "application/json", b'{"a":"/ev","t1":"2026-11-15T10:00:00Z","t2":"2026-11-15T10:10:00Z"}'),
+        (200, "application/json", b'{"err":"ok","cur":"c1"}'),
+    ])
+
+    async def fake_request(session, descriptor, block, values):  # noqa: ANN001
+        return next(responses)
+
+    async def fake_sleep(_delay: float) -> None:
+        raise _Done
+
+    monkeypatch.setattr(lo, "parsed", spy_parsed)
+    monkeypatch.setattr(lo, "_request", fake_request)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    with pytest.raises(_Done):
+        asyncio.run(lo.poll(_Ctx(), _descriptor(), "events", spec))
+    # По 1 разу на ответ setup и на ответ poll (вместо 2 + 2 = 4).
+    assert calls == 2

@@ -16,8 +16,11 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import secrets
+from typing import Any
+from urllib.parse import urlsplit
 
 
 def parse_www_auth(header: str) -> dict[str, str]:
@@ -107,3 +110,85 @@ def authorization(
     if opaque:
         parts.append(f'opaque="{opaque}"')
     return "Digest " + ", ".join(parts)
+
+
+CacheKey = tuple[str, int, bool, str]
+
+
+def _in_domain(uri: str, domain: str) -> bool:
+    if not domain:
+        return True
+    path = urlsplit(uri).path or "/"
+    for item in domain.split():
+        base = urlsplit(item).path or "/"
+        if base == "/" or path == base or path.startswith(base if base.endswith("/") else base + "/"):
+            return True
+    return False
+
+
+class DigestCache:
+    """Кэш Digest-параметров по `(host, port, tls, user)` с автоинкрементом `nc`."""
+
+    def __init__(self, max_entries: int = 64) -> None:
+        self._max, self._entries = max_entries, OrderedDict()
+
+    def header_for(self, key: CacheKey, method: str, uri: str, username: str, password: str) -> str | None:
+        if (entry := self._entries.get(key)) is None:
+            return None
+        params, cnonce, nc = entry[0], entry[1], entry[2]
+        if not _in_domain(uri, params.get("domain", "").strip()):
+            return None
+        nc += 1
+        self._entries[key] = (params, cnonce, nc)
+        self._entries.move_to_end(key)
+        return authorization(method, uri, username, password, params, cnonce=cnonce, nc=nc)
+
+    def remember(self, key: CacheKey, www_auth: str) -> tuple[dict[str, str], str, int] | None:
+        """Разобрать `WWW-Authenticate` и сохранить вызов с `nc=1`."""
+        try:
+            params = parse_www_auth(www_auth)
+        except ValueError:
+            self._entries.pop(key, None)
+            return None
+        if not params.get("nonce"):
+            self._entries.pop(key, None)
+            return None
+        entry = (params, secrets.token_hex(16), 1)
+        self._entries[key] = entry
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._max:
+            self._entries.popitem(last=False)
+        return entry
+
+    def invalidate(self, key: CacheKey) -> None:
+        self._entries.pop(key, None)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+
+_CACHE = DigestCache()
+
+
+def _key_for(call: dict[str, Any]) -> CacheKey:
+    parts = urlsplit(str(call.get("url") or ""))
+    tls = parts.scheme == "https"
+    return (parts.hostname or "", parts.port or (443 if tls else 80), tls, call["digest"][0])
+
+
+def cached_header(call: dict[str, Any]) -> str | None:
+    return _CACHE.header_for(_key_for(call), call["method"], call["path"], *call["digest"])
+
+
+def remember(call: dict[str, Any], www_auth: str) -> str | None:
+    if (entry := _CACHE.remember(_key_for(call), www_auth)) is None:
+        return None
+    return authorization(call["method"], call["path"], *call["digest"], entry[0], cnonce=entry[1], nc=entry[2])
+
+
+def invalidate(call: dict[str, Any]) -> None:
+    _CACHE.invalidate(_key_for(call))
+
+
+def clear_cache() -> None:
+    _CACHE.clear()
