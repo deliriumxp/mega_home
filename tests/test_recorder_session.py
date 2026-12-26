@@ -940,3 +940,81 @@ def test_планирование_перемотки_выполняет_одну
     assert start == pytest.approx(BASE + 24.0)  # ключевой кадр 4.0 до offset=5.0
     assert sessions.sessions[sid].audio is False
     asyncio.run(sessions.close_all())
+
+
+def test_миллисекундные_имена_кусков_и_позиция_сессии_по_pts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mega_home.core.recorder_index import scan_day
+
+    # Обратная совместимость: целая секунда без `.mmm`, дробная — с `.mmm`, оба варианта читаются индексом.
+    assert segment_name(BASE + 10.0, 10_000).endswith("-10000.mkv") and "." not in segment_name(BASE + 10.0, 10_000).split("-")[0]
+    frac_name = segment_name(BASE + 20.642, 10_000)
+    assert ".642-10000.mkv" in frac_name
+    day_dir = tmp_path / "scan" / rec.day_of(BASE + 10)
+    day_dir.mkdir(parents=True)
+    (day_dir / segment_name(BASE + 10.0, 10_000)).write_bytes(b"x")
+    (day_dir / frac_name).write_bytes(b"y")
+    scanned = scan_day(day_dir)
+    assert len(scanned) == 2
+    assert scanned[0][0] == pytest.approx(BASE + 10.0)
+    assert scanned[1][0] == pytest.approx(BASE + 20.642)
+
+    def _ts_video_pts(pts_s: float) -> bytes:
+        pts90 = int(round(pts_s * 90_000))
+        p = bytes([
+            0x21 | (((pts90 >> 30) & 0x07) << 1),
+            (pts90 >> 22) & 0xFF,
+            0x01 | (((pts90 >> 15) & 0x7F) << 1),
+            (pts90 >> 7) & 0xFF,
+            0x01 | ((pts90 & 0x7F) << 1),
+        ])
+        pes = b"\x00\x00\x01\xe0\x00\x00\x80\x80\x05" + p
+        return bytes([0x47, 0x41, 0x00, 0x10]) + pes + b"\x00" * (184 - len(pes))
+
+    world = _World(tmp_path, monkeypatch)
+    sink = world.recorder.sink("onvif-aa")
+    assert sink is not None
+    # Добавляем кусок с миллисекундной меткой старта.
+    exact_begin = BASE + 400.750
+    exact_path = sink.index.root / rec.day_of(exact_begin) / segment_name(exact_begin, 10_000)
+    exact_path.parent.mkdir(parents=True, exist_ok=True)
+    exact_path.write_bytes(b"mkv")
+    sink.index.add(exact_begin, 10.0, 3)
+
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+        sid, _stream, start_at = await world.sessions.open("onvif-aa", exact_begin + 2.0)
+        client, response = await _serve(world, sid)
+        try:
+            await _until(lambda: world.procs)
+            # До первых кадров позиция не готова (`posMs: None`), но `exactStart` уже true.
+            at0, exact0 = world.sessions.current_pos(sid)
+            assert at0 is None and exact0 is True
+            # Подаём два TS-пакета с PTS 1.0 с и 2.6 с в одном буфере (шаг 1.6 с по PTS, даже при burst).
+            world.procs[0].stdout.feed_data(_ts_video_pts(1.0) + _ts_video_pts(2.6))
+            await response.content.readexactly(376)
+            at1, exact1 = world.sessions.current_pos(sid)
+            assert at1 == pytest.approx(start_at + 1.6, abs=0.01)
+            assert exact1 is True
+            # Маршрут `GET /sessions/{sid}/pos` отдаёт те же поля JSON.
+            from mega_home.core import recorder_play_api
+            world.recorder.sessions = world.sessions
+            app = web.Application()
+            recorder_play_api.add_routes(app, world.recorder)
+            api_client = TestClient(TestServer(app))
+            await api_client.start_server()
+            try:
+                r1 = await api_client.get(f"/sessions/{sid}/pos")
+                assert r1.status == 200
+                body1 = await r1.json()
+                r404 = await api_client.get("/sessions/missing/pos")
+                assert r404.status == 404
+                return body1, {"status404": r404.status, "start_at": start_at}
+            finally:
+                await api_client.close()
+        finally:
+            await world.sessions.close_all()
+            await client.close()
+
+    body, extra = asyncio.run(asyncio.wait_for(scenario(), 10))
+    assert body["exactStart"] is True
+    assert body["posMs"] == pytest.approx(int(round((extra["start_at"] + 1.6) * 1000)), abs=15)
+    assert extra["status404"] == 404

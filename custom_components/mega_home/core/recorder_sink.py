@@ -209,6 +209,12 @@ class RecordSink:
                 self._listed.pop(path.name, None)
                 await self.rec.env.run(path.unlink, True)
                 continue
+            try:
+                est = await self.rec.env.run(os.path.getmtime, path) - length
+                if start <= est <= start + 1.15:
+                    start += min(max(int(round((est - start) * 1000)), 1), 999) / 1000.0
+            except OSError:
+                pass
             self._measure(size, length)
             if not self.spec.motion_mode or self.wanted(start, start + length, now):
                 if self._saving is not None and not self._saving.done():

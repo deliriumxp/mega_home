@@ -65,6 +65,13 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
             return web.json_response(_NO_SESSION, status=404)
         return web.json_response({"ok": True})
 
+    async def pos(request: web.Request) -> web.Response:
+        try:
+            at, exact = recorder.sessions.current_pos(request.match_info["sid"])
+        except KeyError:
+            return web.json_response(_NO_SESSION, status=404)
+        return web.json_response({"posMs": int(round(at * 1000)) if at is not None else None, "exactStart": exact})
+
     async def close(request: web.Request) -> web.Response:
         await recorder.sessions.close(request.match_info["sid"])
         return web.json_response({"ok": True})
@@ -87,6 +94,7 @@ def add_routes(app: web.Application, recorder: Recorder) -> None:
     app.router.add_post("/sessions", open_session)
     app.router.add_post("/sessions/{sid}/seek", seek)
     app.router.add_post("/sessions/{sid}/pause", pause)
+    app.router.add_get("/sessions/{sid}/pos", pos)
     app.router.add_delete("/sessions/{sid}", close)
     app.router.add_get("/sessions/{sid}.ts", stream)
     app.router.add_get("/latest", latest)

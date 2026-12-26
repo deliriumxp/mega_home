@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SEGMENT_NAME = re.compile(r"^(\d{6})-(\d+)\.mkv$")
+SEGMENT_NAME = re.compile(r"^(\d{6})(?:\.(\d{3}))?-(\d+)\.mkv$")
 _DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 PLAY_DIR = Path(tempfile.gettempdir()) / "mega_home_play"
 # Кусок длиннее этого не бывает (срок куска плюс группа кадров): докуда искать назад от начала окна.
@@ -64,7 +64,8 @@ def length_ms(length: float) -> int:
 
 
 def segment_name(begin: float, length_ms: int) -> str:
-    return f"{time.strftime('%H%M%S', time.gmtime(begin))}-{length_ms}.mkv"
+    sec, ms = divmod(round(begin * 1000), 1000)
+    return f"{time.strftime('%H%M%S', time.gmtime(sec))}{f'.{ms:03d}' if ms else ''}-{length_ms}.mkv"
 
 
 def atomic_move(src: Path, dst: Path) -> None:
@@ -142,10 +143,11 @@ def _scan_day_raw(folder: Path, with_sizes: bool = False) -> tuple[list[Segment]
             match = SEGMENT_NAME.match(entry.name)
             if not match:
                 continue
-            hms = match.group(1)
+            hms, ms_str = match.group(1), match.group(2)
             hh, mm, ss = int(hms[0:2]), int(hms[2:4]), int(hms[4:6])
             if hh < 24 and mm < 60 and ss < 60:
-                out.append((day_epoch + hh * 3600 + mm * 60 + ss, int(match.group(2)) / 1000, Path(entry.path)))
+                begin = day_epoch + hh * 3600 + mm * 60 + ss + (int(ms_str) / 1000.0 if ms_str else 0.0)
+                out.append((begin, int(match.group(3)) / 1000, Path(entry.path)))
                 if with_sizes:
                     try:
                         video_size += entry.stat().st_size
