@@ -19,7 +19,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from . import nn, person
+from . import native_nn, nn, person
 
 PALM_MODEL = nn.model_path("palm_det.npz")
 HAND_MODEL = nn.model_path("hand_pose.npz")
@@ -75,24 +75,26 @@ def _anchors(np: Any) -> Any:
         return _ANCHORS
 
 
+def _work_size(ow: int, oh: int) -> tuple[int, int]:
+    if ow > _MAX_WORK_W:
+        nw = _MAX_WORK_W
+        nh = max(2, int(round(oh * (nw / max(ow, 1)))))
+        return nw, nh
+    return ow, oh
+
+
 def _open_pil(frame: Any) -> tuple[Any, int, int]:
     from PIL import Image  # noqa: PLC0415
 
     if hasattr(frame, "reformat_rgb"):
-        ow, oh = int(frame.width), int(frame.height)
-        if ow > _MAX_WORK_W:
-            nw = _MAX_WORK_W
-            nh = max(2, int(round(oh * (nw / max(ow, 1)))))
-        else:
-            nw, nh = ow, oh
+        nw, nh = _work_size(int(frame.width), int(frame.height))
         arr = frame.reformat_rgb(nw, nh)
         return Image.fromarray(arr), nw, nh
     src, _, _, is_pil = person.open_frame(frame)
     pil = src if is_pil else Image.fromarray(src)
     w, h = pil.size
     if w > _MAX_WORK_W:
-        nw = _MAX_WORK_W
-        nh = max(2, int(round(h * (nw / max(w, 1)))))
+        nw, nh = _work_size(w, h)
         pil = pil.resize((nw, nh), Image.Resampling.BILINEAR)
         w, h = nw, nh
     return pil, w, h
@@ -140,9 +142,13 @@ def _detect_palms_on_pil(
     rw, rh = max(1, int(w * ratio)), max(1, int(h * ratio))
     pad_l = (PALM_INPUT - rw) // 2
     pad_t = (PALM_INPUT - rh) // 2
-    canvas = Image.new("RGB", (PALM_INPUT, PALM_INPUT), (0, 0, 0))
-    canvas.paste(pil.resize((rw, rh), Image.Resampling.BILINEAR), (pad_l, pad_t))
-    inp = np.ascontiguousarray(np.asarray(canvas, dtype=np.float32).transpose(2, 0, 1) * (1.0 / 255.0))
+    eng = native_nn.get_engine()
+    if eng is not None and getattr(pil, "mode", None) == "RGB":
+        inp = eng.prepare_letterbox_rgb_norm(np, np.asarray(pil, dtype=np.uint8), PALM_INPUT, PALM_INPUT, rw, rh, pad_val=0.0)
+    else:
+        canvas = Image.new("RGB", (PALM_INPUT, PALM_INPUT), (0, 0, 0))
+        canvas.paste(pil.resize((rw, rh), Image.Resampling.BILINEAR), (pad_l, pad_t))
+        inp = np.ascontiguousarray(np.asarray(canvas, dtype=np.float32).transpose(2, 0, 1) * (1.0 / 255.0))
     r8, c8, r16, c16 = nn.run_graph(np, palm_graph, inp)
     reg = np.concatenate([r8.transpose(1, 2, 0).reshape(-1, 18), r16.transpose(1, 2, 0).reshape(-1, 18)], axis=0)
     cls = np.concatenate([c8.transpose(1, 2, 0).reshape(-1), c16.transpose(1, 2, 0).reshape(-1)], axis=0)
@@ -196,17 +202,7 @@ def _roi_from_points(
     return ocx, ocy, side, rad
 
 
-def _infer_hand_roi(
-    np: Any,
-    hand_graph: dict[str, Any],
-    pil: Any,
-    roi: tuple[float, float, float, float],
-    w: int,
-    h: int,
-    threshold: float,
-) -> tuple[dict[str, Any], Any] | None:
-    from PIL import Image  # noqa: PLC0415
-
+def _roi_affine(roi: tuple[float, float, float, float]) -> tuple[float, float, float, float, float, float]:
     ocx, ocy, side, rad = roi
     cos_r, sin_r = math.cos(rad), math.sin(rad)
     s = side / float(HAND_INPUT)
@@ -216,10 +212,68 @@ def _infer_hand_roi(
     d = s * sin_r
     e = s * cos_r
     f = ocy - (HAND_INPUT * 0.5) * d - (HAND_INPUT * 0.5) * e
+    return a, b, c, d, e, f
+
+
+def _crop_hand_pil(
+    frame: Any,
+    roi: tuple[float, float, float, float],
+    w: int,
+    h: int,
+) -> tuple[Any, tuple[float, float, float, float]] | None:
+    from PIL import Image  # noqa: PLC0415
+
+    ocx, ocy, side, rad = roi
+    half = side * 0.5 * (abs(math.cos(rad)) + abs(math.sin(rad))) + 2.0
+    bx0, by0 = max(0.0, ocx - half), max(0.0, ocy - half)
+    bx1, by1 = min(float(w), ocx + half), min(float(h), ocy + half)
+    bw, bh = bx1 - bx0, by1 - by0
+    if bw < 2.0 or bh < 2.0 or bw * bh >= 0.75 * w * h:
+        return None
+    fw, fh = int(frame.width), int(frame.height)
+    sx, sy = fw / max(w, 1), fh / max(h, 1)
+    got = frame.reformat_crop_rgb(
+        int(math.floor(bx0 * sx)),
+        int(math.floor(by0 * sy)),
+        int(math.ceil(bx1 * sx)),
+        int(math.ceil(by1 * sy)),
+        max(2, int(round(bw))),
+        max(2, int(round(bh))),
+    )
+    if got is None:
+        return None
+    arr, rx0, ry0, rx1, ry1 = got
+    if rx1 <= rx0 or ry1 <= ry0:
+        return None
+    return Image.fromarray(arr), (rx0 / sx, ry0 / sy, rx1 / sx, ry1 / sy)
+
+
+def _infer_hand_roi(
+    np: Any,
+    hand_graph: dict[str, Any],
+    pil: Any,
+    roi: tuple[float, float, float, float],
+    w: int,
+    h: int,
+    threshold: float,
+    *,
+    crop_bounds: tuple[float, float, float, float] | None = None,
+) -> tuple[dict[str, Any], Any] | None:
+    from PIL import Image  # noqa: PLC0415
+
+    a, b, c, d, e, f = _roi_affine(roi)
+    if crop_bounds is not None:
+        rx0, ry0, rx1, ry1 = crop_bounds
+        cw, ch = pil.size
+        mx = (rx1 - rx0) / max(cw, 1)
+        my = (ry1 - ry0) / max(ch, 1)
+        tr = (a / mx, b / mx, (c - rx0) / mx, d / my, e / my, (f - ry0) / my)
+    else:
+        tr = (a, b, c, d, e, f)
     crop = pil.transform(
         (HAND_INPUT, HAND_INPUT),
         Image.Transform.AFFINE,
-        (a, b, c, d, e, f),
+        tr,
         resample=Image.Resampling.BILINEAR,
     )
     inp = np.ascontiguousarray(np.asarray(crop, dtype=np.float32).transpose(2, 0, 1) * (1.0 / 255.0))
@@ -318,13 +372,27 @@ class HandTracker:
         max_hands: int = DEFAULT_MAX_HANDS,
         person_boxes: list[Any] | None = None,
     ) -> list[dict[str, Any]]:
-        pil, w, h = _open_pil(frame)
+        use_crop_av = bool(self._rois) and hasattr(frame, "reformat_crop_rgb")
+        pil: Any = None
+        if use_crop_av:
+            w, h = _work_size(int(frame.width), int(frame.height))
+        else:
+            pil, w, h = _open_pil(frame)
         palm_graph, hand_graph, anchors = models["palm"], models["hand"], models["anchors"]
         items: list[dict[str, Any]] = []
         next_rois: list[tuple[float, float, float, float]] = []
 
         for roi in self._rois[:max_hands]:
-            got = _infer_hand_roi(np, hand_graph, pil, roi, w, h, hand_threshold)
+            crop_bounds: tuple[float, float, float, float] | None = None
+            src_pil = pil
+            if src_pil is None:
+                cropped = _crop_hand_pil(frame, roi, w, h)
+                if cropped is not None:
+                    src_pil, crop_bounds = cropped
+                else:
+                    pil, w, h = _open_pil(frame)
+                    src_pil = pil
+            got = _infer_hand_roi(np, hand_graph, src_pil, roi, w, h, hand_threshold, crop_bounds=crop_bounds)
             if got is None:
                 continue
             item, pts_px = got
@@ -338,6 +406,8 @@ class HandTracker:
         self._step += 1
         need_palm = (not items) or (len(items) < max_hands and (self._step % self.detect_every == 0))
         if need_palm:
+            if pil is None:
+                pil, w, h = _open_pil(frame)
             palms = _detect_palms_on_pil(np, palm_graph, anchors, pil, palm_threshold, DEFAULT_NMS_THR, max_hands)
             if not palms and person_boxes:
                 for crop_pil, ox, oy in _person_crops(pil, w, h, person_boxes):

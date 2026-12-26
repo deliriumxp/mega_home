@@ -276,25 +276,13 @@ def _open_for_detect(raw_jpeg: Any, det_w: int, det_h: int) -> tuple[Any, int, i
         return raw_jpeg, raw_jpeg.width, raw_jpeg.height, False
     opened = Image.open(io.BytesIO(raw_jpeg))
     full_w, full_h = opened.size
-    if full_w > 1920 or full_h > 1080:
-        opened.draft("RGB", (1280, 720))
-        full_w, full_h = opened.size
-        d2 = Image.open(io.BytesIO(raw_jpeg))
-        mw, mh = _align32(det_w, 256), _align32(det_h, 160)
-        sc = min(mw / max(full_w, 1), mh / max(full_h, 1))
-        nw, nh = max(1, min(mw, round(full_w * sc))), max(1, min(mh, round(full_h * sc)))
-        d2.draft("RGB", (nw, nh))
-        shrunk = d2.size != (full_w, full_h)
-        if shrunk:
-            opened = d2
-    else:
-        mw, mh = _align32(det_w, 256), _align32(det_h, 160)
-        sc = min(mw / max(full_w, 1), mh / max(full_h, 1))
-        nw, nh = max(1, min(mw, round(full_w * sc))), max(1, min(mh, round(full_h * sc)))
-        shrunk = False
-        if nw < full_w or nh < full_h:
-            opened.draft("RGB", (nw, nh))
-            shrunk = opened.size != (full_w, full_h)
+    mw, mh = _align32(det_w, 256), _align32(det_h, 160)
+    sc = min(mw / max(full_w, 1), mh / max(full_h, 1))
+    nw, nh = max(1, min(mw, round(full_w * sc))), max(1, min(mh, round(full_h * sc)))
+    shrunk = False
+    if nw < full_w or nh < full_h:
+        opened.draft("RGB", (nw, nh))
+        shrunk = opened.size != (full_w, full_h)
     img = opened if opened.mode == "RGB" else opened.convert("RGB")
     img.load()
     return img, full_w, full_h, shrunk
@@ -345,6 +333,43 @@ def _overlaps_motion(box: list[float], motion_boxes: list[list[float]], margin: 
     return False
 
 
+def _shrink_for_detect(img: Any, det_w: int, det_h: int) -> tuple[Any, bool]:
+    """Уменьшить готовое `PIL.Image` до входа детектора (`640×384`), чтобы не сканировать полный 1080p."""
+    from PIL import Image  # noqa: PLC0415
+
+    w, h = img.size
+    mw, mh = _align32(det_w, 256), _align32(det_h, 160)
+    if w <= mw and h <= mh:
+        return img, False
+    sc = min(mw / max(w, 1), mh / max(h, 1))
+    nw, nh = max(1, min(mw, round(w * sc))), max(1, min(mh, round(h * sc)))
+    if nw >= w and nh >= h:
+        return img, False
+    return img.resize((nw, nh), getattr(Image, "Resampling", Image).BILINEAR), True
+
+
+def _hold_ocr_crop(raw_av: Any, pbox: tuple[float, float, float, float], w: int, h: int) -> tuple[Any, tuple[float, float, float, float]] | None:
+    """Вырезать табличку в YUV-плоскостях `AvFrameRef` с запасом под OCR без полного `reformat_rgb`."""
+    from PIL import Image  # noqa: PLC0415
+
+    x0, y0, x1, y1 = pbox
+    px, py = (x1 - x0) * 0.05 + 2.0, (y1 - y0) * 0.08 + 2.0
+    cx0, cy0 = max(0, int(math.floor(x0 - px))), max(0, int(math.floor(y0 - py)))
+    cx1, cy1 = min(w, int(math.ceil(x1 + px))), min(h, int(math.ceil(y1 + py)))
+    tw, th = cx1 - cx0, cy1 - cy0
+    if tw < 2 or th < 2:
+        return None
+    got = raw_av.reformat_crop_rgb(cx0, cy0, cx1, cy1, tw, th)
+    if got is None:
+        return None
+    arr, rx0, ry0, rx1, ry1 = got
+    if rx1 <= rx0 or ry1 <= ry0:
+        return None
+    sx_c, sy_c = arr.shape[1] / (rx1 - rx0), arr.shape[0] / (ry1 - ry0)
+    local_box = ((x0 - rx0) * sx_c, (y0 - ry0) * sy_c, (x1 - rx0) * sx_c, (y1 - ry0) * sy_c)
+    return Image.fromarray(arr, mode="RGB"), local_box
+
+
 def recognize_jpeg(
     np: Any,
     raw_jpeg: bytes,
@@ -370,8 +395,12 @@ def recognize_jpeg(
     # Быстрый путь удержания: пока машина стоит в кадре, проверяем прежние рамки одним OCR без детектора.
     try:
         if prev_plates and ocr_path.is_file():
-            full_img = _open_full(raw_jpeg)
-            w, h = full_img.size
+            use_av_crop = hasattr(raw_jpeg, "reformat_crop_rgb")
+            if use_av_crop:
+                w, h = int(raw_jpeg.width), int(raw_jpeg.height)
+            else:
+                full_img = _open_full(raw_jpeg)
+                w, h = full_img.size
             ocr_model = load_graph(np, ocr_path)
             t_ocr = time.perf_counter()
             kept_out: list[dict[str, Any]] = []
@@ -379,7 +408,18 @@ def recognize_jpeg(
                 if not nbox or len(nbox) != 4:
                     continue
                 pbox = (nbox[0] * w, nbox[1] * h, (nbox[0] + nbox[2]) * w, (nbox[1] + nbox[3]) * h)
-                number, mean_sc, min_sc, _, _ = _ocr_box(np, ocr_model, full_img, pbox, cfg)
+                ocr_img = full_img
+                ocr_box = pbox
+                if ocr_img is None:
+                    cropped = _hold_ocr_crop(raw_jpeg, pbox, w, h)
+                    if cropped is not None:
+                        ocr_img, ocr_box = cropped
+                    else:
+                        full_img = _open_full(raw_jpeg)
+                        w, h = full_img.size
+                        ocr_img = full_img
+                        ocr_box = (nbox[0] * w, nbox[1] * h, (nbox[0] + nbox[2]) * w, (nbox[1] + nbox[3]) * h)
+                number, mean_sc, min_sc, _, _ = _ocr_box(np, ocr_model, ocr_img, ocr_box, cfg)
                 if number == prev_num and mean_sc >= cfg.ocr_threshold and min_sc >= cfg.min_char_score:
                     known = known_plates.get(number)
                     kept_out.append({
@@ -388,7 +428,10 @@ def recognize_jpeg(
                     })
             if len(kept_out) == len(prev_plates):
                 return {"plates": kept_out, "boxOnly": [], "parkedBoxes": [], "detMs": 0.0, "ocrMs": round((time.perf_counter() - t_ocr) * 1000.0, 1), "spent": time.thread_time() - began}
-            det_img, shrunk = full_img, False
+            if full_img is not None:
+                det_img, shrunk = _shrink_for_detect(full_img, cfg.det_width, cfg.det_height)
+            else:
+                det_img, w, h, shrunk = _open_for_detect(raw_jpeg, cfg.det_width, cfg.det_height)
         else:
             det_img, w, h, shrunk = _open_for_detect(raw_jpeg, cfg.det_width, cfg.det_height)
             if not shrunk:
@@ -448,10 +491,15 @@ def recognize_jpeg(
         ocr_runs += 1
         if full_img is None:
             full_img = _open_full(raw_jpeg)
+        fw, fh = full_img.size
+        ocr_box = box if (fw == w and fh == h) else (
+            norm_box[0] * fw, norm_box[1] * fh,
+            (norm_box[0] + norm_box[2]) * fw, (norm_box[1] + norm_box[3]) * fh,
+        )
         if ocr_model is None:
             ocr_model = load_graph(np, ocr_path)
         t_ocr = time.perf_counter()
-        number, mean_sc, min_sc, slot_probs, quality = _ocr_box(np, ocr_model, full_img, box, cfg)
+        number, mean_sc, min_sc, slot_probs, quality = _ocr_box(np, ocr_model, full_img, ocr_box, cfg)
         ocr_ms += (time.perf_counter() - t_ocr) * 1000.0
         if not number or mean_sc < cfg.ocr_threshold or min_sc < cfg.min_char_score:
             box_only.append(norm_box)
@@ -460,7 +508,7 @@ def recognize_jpeg(
                     "number": number, "score": round(mean_sc, 3), "minChar": round(min_sc, 3),
                     "detScore": round(det_score, 3), "box": norm_box,
                     "slotProbs": slot_probs, "quality": round(quality, 3),
-                    "shot": _plate_shot(full_img, box, cfg.shot_width),
+                    "shot": _plate_shot(full_img, ocr_box, cfg.shot_width),
                 })
             continue
         known = known_plates.get(number)
@@ -469,7 +517,7 @@ def recognize_jpeg(
         entry: dict[str, Any] = {
             "number": number, "id": known["id"] if known else "", "label": known["label"] if known else "",
             "score": sc_r, "minChar": round(min_sc, 3), "detScore": round(det_score, 3),
-            "box": norm_box, "shot": _plate_shot(full_img, box, cfg.shot_width) if need_shot else None,
+            "box": norm_box, "shot": _plate_shot(full_img, ocr_box, cfg.shot_width) if need_shot else None,
         }
         if slot_probs:
             entry["slotProbs"] = slot_probs

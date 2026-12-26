@@ -18,7 +18,7 @@ from typing import Any
 
 from .const import LOGGER
 from .host import Host
-from .mqtt import MqttClient, MqttError
+from .mqtt import MqttClient, MqttError, wait_first
 from .source import CommandRejected, CommandUnknown, EntityState, StateSource
 
 DEFAULT_HOST, DEFAULT_PORT, DEFAULT_PREFIX = "127.0.0.1", 1883, "/mm-devices"
@@ -370,10 +370,7 @@ class MqttExporter:
             self._outbox_ev.clear()
             if self._outbox:
                 continue
-            w_out, w_cls = asyncio.ensure_future(self._outbox_ev.wait()), asyncio.ensure_future(client.closed.wait())
-            _, pending = await asyncio.wait((w_out, w_cls), return_when=asyncio.FIRST_COMPLETED)
-            for p in pending:
-                p.cancel()
+            await wait_first(self._outbox_ev, client.closed)
 
     def _enqueue(self, topic: str, data: bytes, retain: bool) -> None:
         if not self._synced:

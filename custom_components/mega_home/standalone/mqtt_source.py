@@ -89,6 +89,7 @@ class _BrokerRunner:
         self.signature = (self.host, port, username, password, topics)
         self._on_topics = on_topics
         self.raw: dict[str, str] = {}
+        self.json_cache: dict[str, tuple[str, dict[str, Any] | None]] = {}
         self.connected = False
         self._client: MqttClient | None = None
         self._task: asyncio.Task[None] | None = None
@@ -101,16 +102,26 @@ class _BrokerRunner:
         """Обновить подписку живого подключения без разрыва связи с брокером."""
         if topics == self.topics:
             return
-        added = [topic for topic in topics if topic not in self.topics]
+        prev, nxt = set(self.topics), set(topics)
+        added, removed = [t for t in topics if t not in prev], [t for t in self.topics if t not in nxt]
         self.topics = topics
         self.signature = (self.host, self.port, self.username, self.password, topics)
         client = self._client
-        if added and self.connected and client is not None and not client.closed.is_set():
-            self.env.spawn(self._subscribe_added(client, added), f"wb_mqtt_sub_{self.host}_{self.port}")
+        if (added or removed) and self.connected and client is not None and not client.closed.is_set():
+            self.env.spawn(self._sync_topics(client, added, removed), f"wb_mqtt_sub_{self.host}_{self.port}")
 
-    async def _subscribe_added(self, client: MqttClient, topics: list[str]) -> None:
+    async def _sync_topics(self, client: MqttClient, added: list[str], removed: list[str]) -> None:
         try:
-            await client.subscribe(topics)
+            still_added = [topic for topic in added if topic in self.topics]
+            if still_added:
+                await client.subscribe(still_added)
+            still_removed = [topic for topic in removed if topic not in self.topics]
+            if still_removed:
+                await client.unsubscribe(still_removed)
+                for topic in still_removed:
+                    if topic not in self.topics:
+                        self.raw.pop(topic, None)
+                        self.json_cache.pop(topic, None)
         except (MqttError, OSError) as err:
             LOGGER.debug("MQTT subscribe update %s:%s failed: %s", self.host, self.port, err)
 
@@ -156,6 +167,7 @@ class _BrokerRunner:
                 # Сбрасываем кэш прошлых retained-топиков, чтобы очищенные за время офлайна
                 # значения (например, `/meta/error`) не переживали переподключение.
                 self.raw.clear()
+                self.json_cache.clear()
                 try:
                     await client.connect()
                     await client.subscribe(list(self.topics))
@@ -421,7 +433,7 @@ class MqttStateSource:
         now: datetime | None = None,
     ) -> PlainState:
         raw = runner.raw if runner is not None else {}
-        attrs = self._attributes(spec, raw)
+        attrs = self._attributes(spec, raw, runner.json_cache if runner is not None else None)
         stamp = now or datetime.now(timezone.utc)
         if runner is None or not runner.connected:
             return PlainState("unavailable", attrs, stamp)
@@ -479,16 +491,27 @@ class MqttStateSource:
             return _format_num(scaled, int(precision) if isinstance(precision, int) else None)
         return val[:MAX_TEXT]
 
-    def _attributes(self, spec: dict[str, Any], raw: dict[str, str]) -> dict[str, Any]:
+    def _attributes(
+        self, spec: dict[str, Any], raw: dict[str, str],
+        json_cache: dict[str, tuple[str, dict[str, Any] | None]] | None = None,
+    ) -> dict[str, Any]:
         attrs = dict(spec.get("staticAttributes") or {})
         json_topic = spec.get("jsonTopic")
         if isinstance(json_topic, str) and json_topic in raw:
-            try:
-                parsed = json.loads(raw[json_topic])
-                if isinstance(parsed, dict):
-                    attrs.update(parsed)
-            except ValueError:
-                pass
+            raw_json = raw[json_topic]
+            cached = json_cache.get(json_topic) if json_cache is not None else None
+            if cached is not None and cached[0] is raw_json:
+                parsed = cached[1]
+            else:
+                try:
+                    loaded = json.loads(raw_json)
+                    parsed = loaded if isinstance(loaded, dict) else None
+                except ValueError:
+                    parsed = None
+                if json_cache is not None:
+                    json_cache[json_topic] = (raw_json, parsed)
+            if parsed is not None:
+                attrs.update(parsed)
         attr_rules = spec.get("attributes")
         if not isinstance(attr_rules, dict):
             return attrs

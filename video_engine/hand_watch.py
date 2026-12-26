@@ -73,6 +73,7 @@ class HandWatch(AnalyticsWatch):
         self._items: list[dict[str, Any]] = []
         self._updated_at = 0.0
         self._captured_at = 0.0
+        self._miss_streak = 0
 
     @property
     def captured_at(self) -> float:
@@ -102,7 +103,10 @@ class HandWatch(AnalyticsWatch):
 
     def stop_watch(self) -> None:
         self._live_until = 0.0
+        self._miss_streak = 0
         self._tracker.reset()
+        if self._in_sleep and self._wake_ev is not None:
+            self._wake_ev.set()
         if self._items:
             self._items = []
             self._captured_at = 0.0
@@ -132,35 +136,44 @@ class HandWatch(AnalyticsWatch):
         try:
             np = await rec.env.run(nn.import_numpy)
             last_stamp = 0.0
+            self._miss_streak = 0
             while time.monotonic() < self._live_until:
                 began = time.monotonic()
                 sem = getattr(rec, "live_pose_sem", None) or getattr(rec, "pose_sem", getattr(rec, "face_sem", None))
                 fallback_shot: tuple[Any, float, float] | None = None
+                fetch_failed = False
                 if self._pick_local_frame() is None:
                     hi = await self.pipe.hi_res_jpeg(timeout_s=2.0)
                     if hi is not None:
                         fallback_shot = (hi[0], hi[1], time.monotonic())
+                        self._miss_streak = 0
+                    else:
+                        fetch_failed = True
+                        self._miss_streak += 1
+                else:
+                    self._miss_streak = 0
                 items: list[dict[str, Any]] | None = None
                 frame_mono = 0.0
                 frame_ttl = max(self.ttl_s, 4.0)
-                async with inference_pool.acquire_slot(rec, inference_pool.PRIO_LIVE, sem):
-                    picked = self._pick_local_frame() or fallback_shot
-                    if picked and picked[1] != last_stamp and time.time() - picked[1] < frame_ttl:
-                        raw, last_stamp, frame_mono = picked
-                        recent_fn = getattr(self.pipe, "recent_person_boxes", None)
-                        pboxes = recent_fn(0.5) if recent_fn is not None else None
-                        items, spent = await inference_pool.run_nn(
-                            rec,
-                            _infer,
-                            np,
-                            raw,
-                            self._tracker,
-                            self.palm_threshold,
-                            self.threshold,
-                            self.max_hands,
-                            pboxes,
-                        )
-                        self._spent("hand", spent)
+                if not fetch_failed:
+                    async with inference_pool.acquire_slot(rec, inference_pool.PRIO_LIVE, sem):
+                        picked = self._pick_local_frame() or fallback_shot
+                        if picked and picked[1] != last_stamp and time.time() - picked[1] < frame_ttl:
+                            raw, last_stamp, frame_mono = picked
+                            recent_fn = getattr(self.pipe, "recent_person_boxes", None)
+                            pboxes = recent_fn(0.5) if recent_fn is not None else None
+                            items, spent = await inference_pool.run_nn(
+                                rec,
+                                _infer,
+                                np,
+                                raw,
+                                self._tracker,
+                                self.palm_threshold,
+                                self.threshold,
+                                self.max_hands,
+                                pboxes,
+                            )
+                            self._spent("hand", spent)
                 if items is not None:
                     now_m = time.monotonic()
                     if now_m >= self._live_until:
@@ -176,7 +189,12 @@ class HandWatch(AnalyticsWatch):
                 left = self._live_until - time.monotonic()
                 if left <= 0.0:
                     break
-                wait_s = min(max(0.02, pause - (time.monotonic() - began)), left)
+                if fetch_failed:
+                    # При сбое/таймауте снапшота — нарастающая пауза, чтобы не спамить HTTP go2rtc каждые 20 мс.
+                    backoff = min(4.0, max(pause, 0.5) * (2 ** min(self._miss_streak - 1, 3)))
+                    wait_s = min(backoff, left)
+                else:
+                    wait_s = min(max(0.02, pause - (time.monotonic() - began)), left)
                 self._wake_ev.clear()
                 self._in_sleep = True
                 try:

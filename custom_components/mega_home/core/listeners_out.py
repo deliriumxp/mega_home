@@ -39,7 +39,7 @@ from urllib.parse import quote, urlencode, urlsplit
 import aiohttp
 
 from . import wsse
-from .connect import connector_for, http_send
+from .connect import client_for, http_send
 from .const import LOGGER
 from .devices import DeviceDescriptor
 from .templating import parsed, pick, render
@@ -76,12 +76,16 @@ def delimiter(spec: dict[str, Any], default: bytes) -> bytes:
         value = default
     return value or default
 
-def carry(values: dict[str, Any], spec: dict[str, Any], payload: bytes) -> None:
+_UNSET = object()
+
+
+def carry(values: dict[str, Any], spec: dict[str, Any], payload: bytes, data: Any = _UNSET) -> None:
     """Поля ответа → значения шаблонов следующих запросов (`carry: {имя: путь}`)."""
     fields = spec.get("carry")
     if not isinstance(fields, dict):
         return
-    data = parsed(payload)
+    if data is _UNSET:
+        data = parsed(payload)
     for name, path in fields.items():
         found = pick(data, str(path))
         if found:
@@ -118,8 +122,7 @@ def tls_payload(descriptor: DeviceDescriptor) -> dict[str, Any]:
 
 async def _session(descriptor: DeviceDescriptor) -> aiohttp.ClientSession:
     """Сессия к устройству — соединителем `connect` (адрес по имени, опции TLS описания)."""
-    connector = await connector_for(descriptor.host, descriptor.port, descriptor.tls, tls_payload(descriptor))
-    return aiohttp.ClientSession(connector=connector)
+    return await client_for({"host": descriptor.host, "port": descriptor.port, "tls": descriptor.tls, "tlsPayload": tls_payload(descriptor)})
 
 
 def _call(descriptor: DeviceDescriptor, block: dict[str, Any], values: dict[str, Any]) -> dict[str, Any]:
@@ -191,7 +194,7 @@ async def _request(
     async with await http_send(session, call, aiohttp.ClientTimeout(total=total)) as response:
         return response.status, response.content_type, await response.read()
 
-def _resetup_matches(resetup: dict[str, Any], status: int, payload: bytes) -> bool:
+def _resetup_matches(resetup: dict[str, Any], status: int, payload: bytes, data: Any = _UNSET) -> bool:
     """Ответ говорит «сессия умерла»: код ответа не ниже `resetup.status` либо
     поле `resetup.path` равно `resetup.equals`.
 
@@ -204,7 +207,9 @@ def _resetup_matches(resetup: dict[str, Any], status: int, payload: bytes) -> bo
         return True
     if "path" not in resetup:
         return False
-    return pick(parsed(payload), str(resetup.get("path", ""))) == str(resetup.get("equals"))
+    if data is _UNSET:
+        data = parsed(payload)
+    return pick(data, str(resetup.get("path", ""))) == str(resetup.get("equals"))
 
 def _instant(value: str) -> datetime | None:
     try:
@@ -212,7 +217,7 @@ def _instant(value: str) -> datetime | None:
     except ValueError:
         return None
 
-def lease_s(block: dict[str, Any] | None, payload: bytes) -> float | None:
+def lease_s(block: dict[str, Any] | None, payload: bytes, data: Any = _UNSET) -> float | None:
     """Через сколько продлевать: доля срока, который УСТРОЙСТВО назвало в ответе на вход или продление.
 
     `from`/`to` блока — пути к двум меткам времени ответа (`CurrentTime`, `TerminationTime` у
@@ -224,7 +229,8 @@ def lease_s(block: dict[str, Any] | None, payload: bytes) -> float | None:
     """
     if not isinstance(block, dict) or not block.get("from") or not block.get("to"):
         return None
-    data = parsed(payload)
+    if data is _UNSET:
+        data = parsed(payload)
     start, end = _instant(pick(data, str(block["from"]))), _instant(pick(data, str(block["to"])))
     if start is None or end is None:
         return None
@@ -296,9 +302,10 @@ async def poll(ctx: Any, descriptor: DeviceDescriptor, source: str, spec: dict[s
                 await asyncio.sleep(SETUP_RETRY_S)
             for key in [k for k in values if k.startswith("carry.")]:
                 values.pop(key, None)
-            carry(values, setup_block, setup_payload)
+            setup_data = parsed(setup_payload) if (isinstance(setup_block.get("carry"), dict) or (setup_block.get("from") and setup_block.get("to"))) else _UNSET
+            carry(values, setup_block, setup_payload, setup_data)
             opened, renewed_at = True, loop.time()
-            renew_in = lease_s(setup_block, setup_payload) or renew_every
+            renew_in = lease_s(setup_block, setup_payload, setup_data) or renew_every
 
         async def maybe_renew() -> None:
             """Продление — МЕЖДУ запросами опроса, а не своей задачей: устройство, которое держит
@@ -381,7 +388,9 @@ async def _poll_loop(
             await do_setup()
             continue
         failures = 0
-        if resetup is not None and setup_block is not None and _resetup_matches(resetup, status, payload):
+        need_parse = bool((resetup and "path" in resetup) or isinstance(spec.get("carry"), dict))
+        data = parsed(payload) if need_parse else _UNSET
+        if resetup is not None and setup_block is not None and _resetup_matches(resetup, status, payload, data):
             # Отказ сессии — не событие жильцу (это состояние опроса, а не
             # устройства), и без него самого дом просто повторит запрос.
             if loop.time() - last_resetup >= pause:
@@ -392,7 +401,7 @@ async def _poll_loop(
                 # устройство отвечает «нет сессии» и после входа.
                 await asyncio.sleep(pause)
             continue
-        carry(values, spec, payload)
+        carry(values, spec, payload, data)
         if _wanted(spec, payload) and (not changes_only or (status, payload) != last):
             last = (status, payload)
             ctx.emit(descriptor, source, spec, "response", {"status": status, "contentType": kind, **body_of(payload)})

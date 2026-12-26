@@ -226,6 +226,8 @@ _MODEL_HW_BOUNDS: dict[str, tuple[tuple[int, int], tuple[int, int] | None]] = {
     "face_rec.npz": ((112, 112), (112, 112)),
     "pose_model.npz": ((256, 192), (256, 192)),
     "pose_fast_model.npz": ((128, 96), (128, 96)),
+    "palm_det.npz": ((192, 192), (192, 192)),
+    "hand_pose.npz": ((224, 224), (224, 224)),
 }
 
 

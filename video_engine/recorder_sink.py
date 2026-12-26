@@ -244,7 +244,7 @@ class RecordSink:
                         to_damage.append((start, start + length))
                         continue
                     probe = None if isinstance(readable, bool) else readable
-                    if not await self._save_bounded(path, start, length, probe):
+                    if not await self._save_bounded(path, start, length, probe, size):
                         return  # хранилище не отвечает: остальные ждут в кэше, пределом их держит `guard_once`
                     self.events.recorded(start, start + length, self.spec.pre_s, self.spec.post_s)
                 elif start + length + self.spec.pre_s < now - SEGMENT_S or final:
@@ -272,7 +272,7 @@ class RecordSink:
         rate = size / length
         self.rate = rate if not self.rate else 0.8 * self.rate + 0.2 * rate
 
-    async def _save_bounded(self, path: Path, start: float, length: float, probe: Any = None) -> bool:
+    async def _save_bounded(self, path: Path, start: float, length: float, probe: Any = None, size: int | None = None) -> bool:
         """Перенос куска не дольше `SAVE_TIMEOUT_S`; `False` — хранилище не ответило, кусок остаётся в кэше.
 
         ⚠ Поток исполнителя, повисший на сети, не снять: пока он не вернулся, второго переноса не
@@ -281,7 +281,7 @@ class RecordSink:
         if self._saving is not None and not self._saving.done():
             return False
         self.busy = path.name
-        self._saving = asyncio.ensure_future(self.rec.env.run(self._save, path, start, length, probe))
+        self._saving = asyncio.ensure_future(self.rec.env.run(self._save, path, start, length, probe, size))
         # Результат опоздавшего переноса никто не ждёт: прочесть, чтобы цикл не жаловался.
         self._saving.add_done_callback(self._saved)
         try:
@@ -307,12 +307,13 @@ class RecordSink:
         if not done.cancelled():
             done.exception()
 
-    def _save(self, path: Path, start: float, length: float, probe: Any = None) -> None:
+    def _save(self, path: Path, start: float, length: float, probe: Any = None, size: int | None = None) -> None:
         # ⚠ Перед КАЖДЫМ куском: отвалившийся диск оставляет пустой каталог на флеше контроллера.
         problem = self.rec.problem()
         if problem:
             raise OSError(problem)
-        size = path.stat().st_size
+        if size is None:
+            size = path.stat().st_size
         target = self.index.root / day_of(start) / segment_name(start, length_ms(length))
         if target.parent != self._last_day_dir:
             target.parent.mkdir(parents=True, exist_ok=True)

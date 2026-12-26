@@ -255,6 +255,9 @@ class DoorCalls:
             if channel_id:
                 await self._hangup(channel_id, reason)
 
+    async def alive(self) -> bool:
+        return await self._request("GET", "/asterisk/info") is not None
+
     async def _hangup(self, channel_id: str, reason: str) -> bool:
         return await self._request("DELETE", f"/channels/{channel_id}", {"reason": reason}) is not None
 

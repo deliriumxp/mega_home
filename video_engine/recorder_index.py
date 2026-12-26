@@ -17,6 +17,7 @@ import errno
 import os
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -159,6 +160,41 @@ def _scan_day_raw(folder: Path, with_sizes: bool = False) -> tuple[list[Segment]
 def scan_day(folder: Path) -> list[Segment]:
     """Куски каталога дня по именам — только при загрузке индекса."""
     return _scan_day_raw(folder, with_sizes=False)[0]
+
+
+def _scan_day_sizes(folder: Path) -> tuple[int, int, int]:
+    """Размеры дня за один проход `scandir`: (`video_size`, `preview_size`, `other_size`)."""
+    video_size = 0
+    preview_size = 0
+    other_size = 0
+    try:
+        it = os.scandir(folder)
+    except OSError:
+        return 0, 0, 0
+    with it:
+        for entry in it:
+            if entry.is_file(follow_symlinks=False):
+                try:
+                    sz = entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+                if SEGMENT_NAME.match(entry.name):
+                    video_size += sz
+                else:
+                    other_size += sz
+            elif entry.is_dir(follow_symlinks=False):
+                subtotal = 0
+                for root, _dirs, filenames in os.walk(entry.path):
+                    for fname in filenames:
+                        try:
+                            subtotal += os.stat(os.path.join(root, fname)).st_size
+                        except OSError:
+                            continue
+                if entry.name == "preview":
+                    preview_size += subtotal
+                else:
+                    other_size += subtotal
+    return video_size, preview_size, other_size
 
 
 def _scan_day_extras(folder: Path) -> tuple[int, int]:
@@ -446,8 +482,7 @@ class SegmentIndex:
                 continue
             if name >= recent_cutoff:
                 with self._loading:
-                    _pieces, video_size = _scan_day_raw(folder, with_sizes=True)
-                    preview_size, other_size = _scan_day_extras(folder)
+                    video_size, preview_size, other_size = _scan_day_sizes(folder)
                     with self._lock:
                         day = self._days.get(name)
                         if day is not None and not day.sized:
@@ -456,8 +491,7 @@ class SegmentIndex:
                             day.other_size = other_size
                             day.sized = True
             else:
-                _pieces, video_size = _scan_day_raw(folder, with_sizes=True)
-                preview_size, other_size = _scan_day_extras(folder)
+                video_size, preview_size, other_size = _scan_day_sizes(folder)
                 with self._lock:
                     day = self._days.get(name)
                     if day is not None and not day.sized:
@@ -570,7 +604,8 @@ def clean(storage: Path, cameras: list[Any], now: float, limit: int = 0) -> dict
         gone: list[tuple[float, int]] = []
         for begin, _length, path in camera.index.oldest(60):
             try:
-                size = path.stat().st_size if path.is_file() else 0
+                st = os.stat(path)
+                size = st.st_size if stat.S_ISREG(st.st_mode) else 0
             except OSError:
                 size = 0
             path.unlink(missing_ok=True)
@@ -589,7 +624,8 @@ def clean(storage: Path, cameras: list[Any], now: float, limit: int = 0) -> dict
             usage = None
     for item in PLAY_DIR.iterdir() if PLAY_DIR.is_dir() else []:
         try:
-            if item.is_file() and now - item.stat().st_mtime > 6 * 3600:
+            st = os.stat(item)
+            if stat.S_ISREG(st.st_mode) and now - st.st_mtime > 6 * 3600:
                 item.unlink(missing_ok=True)
         except OSError:
             continue

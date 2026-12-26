@@ -111,3 +111,18 @@ def test_подписка_без_подтверждения_не_оседает_
         return acks
 
     assert asyncio.run(scenario()) == {}
+
+
+def test_wait_first_отменяет_ожидания_при_отмене_внешней_задачи() -> None:
+    async def scenario() -> None:
+        ev1, ev2 = asyncio.Event(), asyncio.Event()
+        task = asyncio.create_task(mqtt.wait_first(ev1, ev2, timeout=5.0))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0)
+        assert not getattr(ev1, "_waiters", None)
+        assert not getattr(ev2, "_waiters", None)
+
+    asyncio.run(scenario())

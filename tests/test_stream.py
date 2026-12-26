@@ -334,6 +334,38 @@ def test_too_many_sessions_refused(monkeypatch):
     assert "уже 1" in socket.last_error()
 
 
+def test_udp_touch_does_not_reschedule_timer_per_datagram() -> None:
+    """Серия датаграмм переиспользует один таймер простоя и закрывает сессию после тишины."""
+    from unittest.mock import MagicMock
+    from mega_home.core.stream_sessions import UdpProtocol, UdpSession
+
+    async def scenario() -> None:
+        transport = MagicMock()
+        owner = FakeSocket()
+        streams = Streams(owner)
+        session = UdpSession(42, transport, UdpProtocol(), streams, idle=0.08)
+        session.start()
+        first_handle = session._idle  # noqa: SLF001
+        assert first_handle is not None
+        try:
+            for _ in range(50):
+                session.received(b"rtp")
+            assert session._idle is first_handle  # noqa: SLF001
+            assert not first_handle.cancelled()
+            # Ещё одна датаграмма в середине окна продлевает жизнь без пересоздания таймера.
+            await asyncio.sleep(0.05)
+            session.received(b"rtp")
+            assert session._idle is first_handle  # noqa: SLF001
+            await asyncio.sleep(0.05)
+            assert not session._stopping
+            await asyncio.sleep(0.08)
+            assert session._stopping
+        finally:
+            await session.stop(None)
+
+    asyncio.run(scenario())
+
+
 def test_дом_держит_общий_потолок_поверх_сокета(monkeypatch):
     """⚠ Сокетов теперь несколько: канал менеджера и вкладки жильца.
 

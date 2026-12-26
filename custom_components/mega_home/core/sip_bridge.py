@@ -29,20 +29,16 @@ RESTART_MIN_S, RESTART_MAX_S, HEALTHY_UPTIME_S = 2.0, 60.0, 30.0
 MODULES_DIR = Path("/usr/lib/asterisk/modules")
 # Явный список модулей Asterisk вместо `autoload = yes` (316 модулей → ~51): экономит ~23 МБ ОЗУ и ~16 потоков.
 _LOAD = (
-    "res_timing_timerfd.so", "res_crypto.so", "res_srtp.so",
-    "res_sorcery_config.so", "res_sorcery_memory.so", "res_sorcery_astdb.so",
-    "res_http_websocket.so", "res_websocket_client.so",
-    "res_stasis.so", "res_stasis_answer.so", "res_stasis_playback.so", "res_stasis_recording.so", "res_stasis_snoop.so",
-    "res_ari.so", "res_ari_model.so", "res_ari_applications.so", "res_ari_asterisk.so",
-    "res_ari_bridges.so", "res_ari_channels.so", "res_ari_events.so",
-    "res_pjproject.so", "res_pjsip.so", "res_pjsip_pubsub.so", "res_pjsip_session.so", "res_pjsip_sdp_rtp.so",
-    "res_pjsip_transport_websocket.so", "res_pjsip_endpoint_identifier_ip.so", "res_pjsip_endpoint_identifier_user.so",
-    "res_pjsip_authenticator_digest.so", "res_pjsip_outbound_authenticator_digest.so", "res_pjsip_outbound_registration.so",
-    "res_pjsip_caller_id.so", "res_pjsip_nat.so", "res_pjsip_header_funcs.so", "res_pjsip_dtmf_info.so", "res_pjsip_rfc3326.so",
-    "chan_pjsip.so", "res_rtp_asterisk.so",
-    "bridge_simple.so", "bridge_native_rtp.so", "bridge_softmix.so", "bridge_builtin_features.so",
-    "pbx_config.so", "app_stasis.so", "app_dial.so", "app_echo.so",
-    "func_callerid.so", "func_channel.so", "func_strings.so",
+    "res_timing_timerfd.so", "res_crypto.so", "res_srtp.so", "res_sorcery_config.so", "res_sorcery_memory.so", "res_sorcery_astdb.so",
+    "res_http_websocket.so", "res_websocket_client.so", "res_stasis.so", "res_stasis_answer.so", "res_stasis_playback.so",
+    "res_stasis_recording.so", "res_stasis_snoop.so", "res_ari.so", "res_ari_model.so", "res_ari_applications.so",
+    "res_ari_asterisk.so", "res_ari_bridges.so", "res_ari_channels.so", "res_ari_events.so", "res_pjproject.so", "res_pjsip.so",
+    "res_pjsip_pubsub.so", "res_pjsip_session.so", "res_pjsip_sdp_rtp.so", "res_pjsip_transport_websocket.so",
+    "res_pjsip_endpoint_identifier_ip.so", "res_pjsip_endpoint_identifier_user.so", "res_pjsip_authenticator_digest.so",
+    "res_pjsip_outbound_authenticator_digest.so", "res_pjsip_outbound_registration.so", "res_pjsip_caller_id.so",
+    "res_pjsip_nat.so", "res_pjsip_header_funcs.so", "res_pjsip_dtmf_info.so", "res_pjsip_rfc3326.so", "chan_pjsip.so",
+    "res_rtp_asterisk.so", "bridge_simple.so", "bridge_native_rtp.so", "bridge_softmix.so", "bridge_builtin_features.so",
+    "pbx_config.so", "app_stasis.so", "app_dial.so", "app_echo.so", "func_callerid.so", "func_channel.so", "func_strings.so",
     "codec_ulaw.so", "codec_alaw.so", "codec_a_mu.so", "codec_g722.so", "codec_resample.so",
 )
 
@@ -108,10 +104,7 @@ def _write_dialplan(root: Path, files: dict[str, bytes], ari_password: str) -> N
         _atomic_write(root / "etc" / name, text)
 
 
-def _write_all(
-    root: Path, keys: dict[str, str], dialplan: dict[str, bytes], *,
-    clean_log: bool = True, rtp_start: int = RTP_START, rtp_end: int = RTP_END, stun: str = STUN,
-) -> None:
+def _write_all(root: Path, keys: dict[str, str], dialplan: dict[str, bytes], *, clean_log: bool = True, rtp_start: int = RTP_START, rtp_end: int = RTP_END, stun: str = STUN) -> None:
     if clean_log:
         shutil.rmtree(root / "log", ignore_errors=True)
     for name in ("etc", "lib", "run", "log", "spool", "cache", "agi-bin"):
@@ -140,6 +133,7 @@ class SipBridge:
         self._log: deque[str] = deque(maxlen=LOG_TAIL)
         self._why = "выключен в конфиге объекта"
         self._keys: dict[str, str] = {}
+        self._adopted_pid: int | None = None
         self._calls_secret, self._started_at, self._restart_delay = "", 0.0, RESTART_MIN_S
         self.calls: DoorCalls | None = None
         self.install_seconds: float | None = None
@@ -249,17 +243,8 @@ class SipBridge:
         new_mods = await self._env.run(lambda: mod_path.read_text(encoding="utf-8") if mod_path.is_file() else "")
         if await self._async_ctl("core show uptime") is not None:
             if prev_mods and prev_mods != new_mods:
-                await self._async_ctl("core stop gracefully")
-                for _ in range(25):
-                    await asyncio.sleep(0.2)
-                    if await self._async_ctl("core show uptime") is None:
-                        break
-                if await self._async_ctl("core show uptime") is not None:
-                    await self._async_ctl("core stop now")
-                    for _ in range(15):
-                        await asyncio.sleep(0.2)
-                        if await self._async_ctl("core show uptime") is None:
-                            break
+                await self._wait_stopped("core stop gracefully", 25)
+                await self._wait_stopped("core stop now", 15)
                 for _ in range(10):
                     if not await self._env.run(_port_busy):
                         break
@@ -268,10 +253,11 @@ class SipBridge:
                 await self._async_ctl("core reload")
                 self._ready, self._adopted, self._why = True, True, ""
                 self._started_at, self._restart_delay = monotonic(), RESTART_MIN_S
-                self._drain = asyncio.ensure_future(self._watch_adopted())
+                self._adopted_pid = await self._env.run(host_load.find, str(self._root / "etc" / "asterisk.conf"))
                 await self._start_calls()
+                self._drain = asyncio.ensure_future(self._watch_adopted())
                 services.register("asterisk", HTTP_PORT)
-                host_load.track("sip", await self._env.run(host_load.find, str(self._root / "etc" / "asterisk.conf")))
+                host_load.track("sip", self._adopted_pid)
                 LOGGER.info("SIP-мост: усыновлён Asterisk прошлого запуска")
                 return
         busy = await self._env.run(_port_busy)
@@ -322,6 +308,7 @@ class SipBridge:
             await self.calls.stop()
         ready, adopted = self._ready, self._adopted
         self._ready = self._adopted = False
+        self._adopted_pid = None
         services.unregister("asterisk")
         host_load.untrack("sip")
         proc, self._proc = self._proc, None
@@ -398,14 +385,36 @@ class SipBridge:
         if self._proc is proc:
             await self._on_proc_exit(proc)
 
+    async def _wait_stopped(self, cmd: str, tries: int) -> None:
+        if await self._async_ctl("core show uptime") is None:
+            return
+        await self._async_ctl(cmd)
+        for _ in range(tries):
+            await asyncio.sleep(0.2)
+            if await self._async_ctl("core show uptime") is None:
+                return
+
+    async def _adopted_alive(self) -> bool:
+        if self.calls is not None and await self.calls.alive():
+            return True
+        if self._adopted_pid and Path("/proc").is_dir():
+            try:
+                if b"asterisk" not in Path(f"/proc/{self._adopted_pid}/cmdline").read_bytes():
+                    return False
+            except FileNotFoundError:
+                return False
+            except OSError:
+                pass
+        return await self._async_ctl("core show uptime") is not None
+
     async def _watch_adopted(self) -> None:
-        """Следить за усыновлённым Asterisk: без своего subprocess его падение иначе незаметно."""
+        """Следить за усыновлённым Asterisk через ARI (`/asterisk/info`) и `/proc/{pid}`, без `asterisk -rx` каждые 30 с."""
         try:
             while self._ready and self._adopted:
                 await asyncio.sleep(30.0)
                 if not self._ready or not self._adopted:
                     return
-                if await self._async_ctl("core show uptime") is None:
+                if not await self._adopted_alive():
                     await self._on_exit("усыновлённый Asterisk остановился")
                     return
         except asyncio.CancelledError:
@@ -418,6 +427,7 @@ class SipBridge:
         self._proc = None
         was_ready = self._ready
         self._ready = self._adopted = False
+        self._adopted_pid = None
         services.unregister("asterisk")
         host_load.untrack("sip")
         if self.calls is not None:
