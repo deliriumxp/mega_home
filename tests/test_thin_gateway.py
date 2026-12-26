@@ -803,6 +803,7 @@ def test_размер_ядра_не_растёт_прикладной_логик
     ⚠ 24 405 → 24 889 (0.8.22: пользовательские визуальные объекты — энкодер `core/custom_obj.py`, наблюдатель `core/custom_obj_watch.py`, секция `customObjects`/`customObjTune` в `video_spec.py`/`recorder.py`/`video_pipeline.py` и инсталляторские маршруты `/custom-obj-embed`, `/custom-obj-test` в `recorder_api.py`). Замер — 24 847; планка — +42.
     ⚠ 24 889 → 25 003 (0.8.24: аудит рамок и трекинга видеоаналитики — масштабируемый радиус сопоставления в `core/live_boxes.py`, отсев нераспознанных лиц вне людей/поз/движения и запрет самоподдержки `keepBoxes` в `core/face_watch.py`, точечное удержание `keep_labels` по `prev_boxes` в `core/person.py`/`core/motion.py`, запись сырых рамок без хвоста `BoxTracker` в архив в `core/video_pipeline.py`/`core/face_watch.py`/`core/plate_watch.py`). Замер — 24 961; планка — +42.
     ⚠ 25 003 → 12 769 (0.8.25: вынос видеодвижка и моделей в отдельные пакеты `video_engine/` и `models/` + загрузчик `core/package_store.py` и мост подпроцесса `core/video_bridge.py`). Замер — 12 727; планка — +42.
+    ⚠ 12 769 → 12 961 (0.8.27: исправления ревью `video_bridge`, `package_store`, `host_load`, `runtime` и `link` — учёт времени по владельцу `owner`, постоянный маркер `.broken` и проверка `bytes`, дренаж stdout/группа процессов/откат моделей в `video_bridge.py`, опциональное включение видеопакетов для HA и обновление `hello` при старте). Замер — 12 919; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 12769
+    assert total <= 12961

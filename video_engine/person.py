@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import native_nn, nn
+from .const import LOGGER
 
 Box = tuple[float, float, float, float]
 MODEL = nn.model_path("object_model.npz")
@@ -75,9 +76,12 @@ def has_pillow() -> bool:
     return importlib.util.find_spec("PIL") is not None
 
 
-def load(np: Any, path: Path | None = None, *, variant: str | None = None) -> dict[str, Any]:
+def load(np: Any, path: Path | None = None, *, variant: str | None = None) -> dict[str, Any] | None:
     """Загрузить граф YOLOX-nano один раз на процесс; `variant` выбирает разрешение входа."""
     resolved = nn.resolve_model(MODEL, "object_model.npz") if path is None else path
+    if not resolved.is_file():
+        LOGGER.warning("Файл модели детекции объектов не найден: %s", resolved)
+        return None
     w, h = VARIANTS.get(variant or "accurate", VARIANTS["accurate"])
     return {"graph": nn.load_graph(np, resolved), "width": w, "height": h}
 

@@ -66,6 +66,7 @@ def _clean():
     yield
     host_load._owners.clear()  # noqa: SLF001
     host_load._inside.clear()  # noqa: SLF001
+    host_load._owned_inside.clear()  # noqa: SLF001
     services.unregister(host_load.SERVICE)
 
 
@@ -282,3 +283,30 @@ def test_поток_не_удваивает_процесс_и_его_памят�
     row = _rows(sample)["go2rtc"]
     assert row["count"] == 1 and row["ffmpeg"] == 0 and row["threads"] == 1
     assert row["rss"] == 60_000 * 1024 and row["maxRss"] == 60_000 * 1024
+
+
+def test_spent_с_владельцем_вычитается_из_владельца_а_не_из_ha(proc: FakeProc) -> None:
+    """Время детекции из отдельного `video_worker` вычитается из строки `video_worker`, а не `ha`,
+    с ограничением снизу нулём, без двойного счёта."""
+    owners = {"ha": HA, "video_worker": 300}
+    proc.host(1000, 9000)
+    proc.proc(HA, 1, 10, 10)
+    proc.proc(300, HA, 20, 10)
+    load = host_load.HostLoad(FakeHost(), "ha")
+    assert load.measure(owners, {}, moment=1000.0) is None
+
+    proc.host(2000, 18000)
+    proc.proc(HA, 1, 10, 16)          # ha потратил 6 с (5 %)
+    proc.proc(300, HA, 20, 17.2)      # video_worker потратил 7.2 с (6 %)
+    host_load.spent("motion:cam1", 3.6, owner="video_worker")
+    host_load.spent("person:cam1", 6.0, owner="video_worker")  # сумма 9.6 > 7.2 → clamp к 0.0
+    owned = dict(host_load._owned_inside)  # noqa: SLF001
+    host_load._owned_inside.clear()  # noqa: SLF001
+
+    sample = load.measure(owners, {}, moment=1060.0, owned=owned)
+    assert sample is not None
+    rows = _rows(sample)
+    assert rows["ha"]["cpu"] == 5.0
+    assert rows["motion:cam1"]["cpu"] == 3.0
+    assert rows["person:cam1"]["cpu"] == 5.0
+    assert rows["video_worker"]["cpu"] == 0.0

@@ -371,6 +371,8 @@ def detect_poses(
             return []
         p_var = person_variant if person_variant in person.VARIANTS else _PERSON_VARIANT
         pmodel = person_model or person.load(np, variant=p_var)
+        if pmodel is None:
+            return []
         found: list[tuple[float, float, float, float]] = []
         roi = person.motion_roi(motion_boxes) if motion_boxes else None
         person.detect_objects(

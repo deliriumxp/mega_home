@@ -140,3 +140,83 @@ def test_сообщения_publish_running_update_file_и_state_по_bridge(tmp
         await worker.env.close()
 
     asyncio.run(scenario())
+
+
+def test_авторизация_bridge_закрыта_по_умолчанию_без_токена(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        class _Req:
+            headers: dict[str, str] = {}
+
+        strict = VideoWorker(tmp_path, token="")
+        assert strict._authorized(_Req()) is False  # type: ignore[arg-type]  # noqa: SLF001
+        await strict.env.close()
+
+        dev = VideoWorker(tmp_path, token="", allow_no_token=True)
+        assert dev._authorized(_Req()) is True  # type: ignore[arg-type]  # noqa: SLF001
+        await dev.env.close()
+
+    asyncio.run(scenario())
+
+
+def test_sender_loop_не_падает_на_не_json_и_не_крутится_при_обрыве(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        worker = VideoWorker(tmp_path, token="tok")
+        worker._out_event = asyncio.Event()  # noqa: SLF001
+        sent: list[dict[str, Any]] = []
+        calls = 0
+
+        class _FakeWs:
+            closed = False
+
+            async def send_json(self, msg: dict[str, Any]) -> None:
+                nonlocal calls
+                calls += 1
+                if msg.get("bad"):
+                    raise TypeError("Object of type set is not JSON serializable")
+                if msg.get("fail"):
+                    raise ConnectionError("broken pipe")
+                sent.append(msg)
+
+            async def close(self) -> None:
+                self.closed = True
+
+        ws = _FakeWs()
+        worker._ws = ws  # type: ignore[assignment]  # noqa: SLF001
+        worker._outbox.append({"bad": True})  # noqa: SLF001
+        worker._outbox.append({"ok": 1})  # noqa: SLF001
+        worker._outbox.append({"fail": True})  # noqa: SLF001
+        worker._out_event.set()  # noqa: SLF001
+
+        task = asyncio.create_task(worker._sender_loop())  # noqa: SLF001
+        await asyncio.sleep(0.1)
+        assert sent == [{"ok": 1}]
+        assert calls == 3
+        assert ws.closed is True
+        assert worker._ws is None  # noqa: SLF001
+        assert list(worker._outbox) == [{"fail": True}]  # noqa: SLF001
+        worker._stopping = True  # noqa: SLF001
+        worker._out_event.set()  # noqa: SLF001
+        await asyncio.wait_for(task, timeout=2.0)
+        await worker.env.close()
+
+    asyncio.run(scenario())
+
+
+def test_файлы_события_больше_512_кб_отбрасываются(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        worker = VideoWorker(tmp_path, token="tok")
+        big = ("image/jpeg", b"x" * (512 * 1024 + 1))
+        frame = worker._publish("cam1", "motion", "person", {}, file=big)  # noqa: SLF001
+        pub = worker._outbox.popleft()  # noqa: SLF001
+        assert pub["file_b64"] is None and pub["file_ct"] is None
+        worker._update_file(frame, big)  # noqa: SLF001
+        assert len(worker._outbox) == 0  # noqa: SLF001
+        await worker.env.close()
+
+    asyncio.run(scenario())
+
+
+def test_person_load_возвращает_none_если_файл_модели_отсутствует(tmp_path: Path) -> None:
+    from video_engine import person
+
+    assert person.load(None, path=tmp_path / "missing_model.npz") is None
