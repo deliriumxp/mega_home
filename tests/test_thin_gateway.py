@@ -800,6 +800,7 @@ def test_размер_ядра_не_растёт_прикладной_логик
     ⚠ 24 103 → 24 200 (0.8.16: неблокирующий hiRes на длинном GOP в `face_watch.py`, масштабируемый порог резкости в `face.py`, 2-поточный расчёт поз по людям в `pose.py`/`pose_tracker.py`, немедленное пробуждение `PoseWatch.watch` и 2 слота `pose_sem` на 4-ядерных ARM в `recorder.py`). Замер — 24 158; планка — +42.
     ⚠ 24 200 → 24 319 (0.8.17: динамический регулятор частоты детекции по CPU с приоритетами live/priority/bg в `core/cpu_governor.py`, `video_spec.py`, `recorder.py`, `pose_watch.py`, `face_watch.py`, `plate_watch.py`, `motion.py`). Замер — 24 277; планка — +42.
     ⚠ 24 319 → 24 405 (0.8.20: маппинг COCO-80 в 9-классовую модель в `core/person.py`/`nn.py`, приоритет живой камеры поз над фоном и переиспользование рамок людей в `recorder.py`/`pose_watch.py`, объединение головы в `pose_score` в `pose.py`, исправление дедупликации ошибок в `proc_runner.py`/`video_av.py`). Замер — 24 363; планка — +42.
+    ⚠ 24 405 → 24 889 (0.8.22: пользовательские визуальные объекты — энкодер `core/custom_obj.py`, наблюдатель `core/custom_obj_watch.py`, секция `customObjects`/`customObjTune` в `video_spec.py`/`recorder.py`/`video_pipeline.py` и инсталляторские маршруты `/custom-obj-embed`, `/custom-obj-test` в `recorder_api.py`). Замер — 24 847; планка — +42.
     """
     total = sum(len([l for l in _code(path).splitlines() if l.strip()]) for path in CORE_MODULES)
-    assert total <= 24405
+    assert total <= 24889

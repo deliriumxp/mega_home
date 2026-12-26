@@ -76,6 +76,8 @@ async def start_api(recorder: Recorder) -> web.AppRunner:
     app.router.add_get("/face-sightings/{sid}/vector", _face_sighting_vector)
     app.router.add_post("/face-sightings/{sid}/assign", _face_sighting_assign)
     app.router.add_delete("/face-sightings/{sid}", _face_sighting_delete)
+    app.router.add_post("/custom-obj-embed", _custom_obj_embed)
+    app.router.add_post("/custom-obj-test", _custom_obj_test)
     add_routes(app, recorder)
     add_event_routes(app, recorder)
     add_probe_routes(app, recorder)
@@ -97,8 +99,8 @@ def _installer_only(what: str, value: str) -> str | None:
         return "состояние записи смотрит инсталлятор через менеджер"
     if path == "/probe" or path.startswith("/probe/"):
         return "поток камеры проверяет инсталлятор через менеджер"
-    if path in ("/face-embed", "/face-sightings") or path.startswith("/face-sightings/"):
-        return "эталоны и снимки лиц настраивает инсталлятор через менеджер"
+    if path in ("/face-embed", "/face-sightings", "/custom-obj-embed", "/custom-obj-test") or path.startswith("/face-sightings/"):
+        return "эталоны и снимки распознавания настраивает инсталлятор через менеджер"
     # Поток сессии читает свой go2rtc на петле; телефону он идёт WebRTC, а не дверью.
     if path.startswith("/sessions/") and path.endswith(".ts"):
         return "поток просмотра читает go2rtc дома"
@@ -601,3 +603,69 @@ async def _face_sighting_delete(request: web.Request) -> web.Response:
     if not recorder.sightings.delete(request.match_info["sid"]):
         raise web.HTTPNotFound(text='{"error": "снимок не найден"}', content_type="application/json")
     return web.json_response({"ok": True})
+
+
+async def _custom_obj_raw_frame(recorder: Recorder, body: dict[str, Any]) -> tuple[bytes | None, str | None]:
+    import base64  # noqa: PLC0415
+
+    encoded = body.get("image")
+    if isinstance(encoded, str) and encoded:
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except (ValueError, TypeError):
+            return None, "некорректный base64"
+        if len(raw) > 3 * 1024**2:
+            return None, "изображение слишком большое (до 3 МБ)"
+        return raw, None
+    camera = str(body.get("camera") or "").strip()
+    if camera:
+        pipe = recorder.pipelines.get(camera)
+        latest = pipe.latest() if pipe is not None else None
+        if latest is not None and latest[0]:
+            return latest[0], None
+        return None, "нет свежего кадра с камеры"
+    return None, "не передано изображение или камера"
+
+
+async def _custom_obj_embed(request: web.Request) -> web.Response:
+    """Извлечь вектор области кадра для пользовательского объекта (инсталлятор)."""
+    from . import custom_obj, nn  # noqa: PLC0415
+
+    recorder: Recorder = request.app[_RECORDER]
+    body = await _body(request)
+    raw, err = await _custom_obj_raw_frame(recorder, body)
+    if err or raw is None:
+        return web.json_response({"ok": False, "error": err or "нет кадра"}, status=400)
+    try:
+        np = await recorder.env.run(nn.import_numpy)
+    except ImportError:
+        return web.json_response({"ok": False, "error": "в системе нет numpy"}, status=503)
+    async with recorder.custom_obj_sem:
+        result = await recorder.env.run(
+            custom_obj.embed_jpeg, np, raw, body.get("box"), body.get("cropSize", 160),
+        )
+    return web.json_response(result, status=200 if result.get("ok") else 422)
+
+
+async def _custom_obj_test(request: web.Request) -> web.Response:
+    """Разовая проверка пользовательского объекта на текущем кадре камеры или загруженном фото."""
+    from . import custom_obj, nn  # noqa: PLC0415
+
+    recorder: Recorder = request.app[_RECORDER]
+    body = await _body(request)
+    raw, err = await _custom_obj_raw_frame(recorder, body)
+    if err or raw is None:
+        return web.json_response({"ok": False, "error": err or "нет кадра"}, status=400)
+    try:
+        np = await recorder.env.run(nn.import_numpy)
+    except ImportError:
+        return web.json_response({"ok": False, "error": "в системе нет numpy"}, status=503)
+    tune = custom_obj.tune_of(body)
+    async with recorder.custom_obj_sem:
+        emb = await recorder.env.run(custom_obj.embed_jpeg, np, raw, body.get("box"), 160, False)
+    if not emb.get("ok"):
+        return web.json_response(emb, status=422)
+    pos_mat = custom_obj._norm_matrix(np, body.get("pos"))  # noqa: SLF001
+    neg_mat = custom_obj._norm_matrix(np, body.get("neg"))  # noqa: SLF001
+    scored = custom_obj.score_vector(np, emb["vector"], pos_mat, neg_mat, tune.threshold, tune.margin)
+    return web.json_response({"ok": True, **scored, "ms": emb["ms"]})

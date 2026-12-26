@@ -750,7 +750,7 @@ def test_фильтр_качества_отсекает_профиль_и_раз
 
 def test_embed_jpeg_использует_flip_tta_и_возвращает_качество(monkeypatch: pytest.MonkeyPatch) -> None:
     rec_m = face.load_graph(np, face.REC_MODEL)
-    assert rec_m.get("model") == "ghostfacenet_w13_s2"
+    assert rec_m.get("model") == "ghostfacenet_w13_s2_v2"
     raw = _sharp_jpeg(320, 240)
     img = Image.open(io.BytesIO(raw)).resize((112, 112))
     v_a = face.embed(np, rec_m, img, flip_tta=True)

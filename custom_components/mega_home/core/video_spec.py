@@ -92,6 +92,8 @@ class VideoSection:
     cameras: tuple[CameraPlan, ...]
     faces: tuple[dict[str, Any], ...] = ()
     plates: tuple[dict[str, Any], ...] = ()
+    custom_objects: tuple[dict[str, Any], ...] = ()
+    custom_obj_tune: dict[str, Any] | None = None
     governor: dict[str, Any] | None = None
 
 
@@ -138,6 +140,37 @@ def _plates(raw: Any) -> tuple[dict[str, Any], ...]:
     return tuple(out)
 
 
+def _custom_objects(raw: Any) -> tuple[dict[str, Any], ...]:
+    if not isinstance(raw, list):
+        return ()
+    out: list[dict[str, Any]] = []
+    for item in raw[:32]:
+        if not isinstance(item, dict) or not _ID.match(str(item.get("id") or "")) or not _ID.match(str(item.get("camera") or "")):
+            continue
+        name = str(item.get("name") or "").strip()[:60]
+        if not name:
+            continue
+        pos = [v for v in (_clean_vector(vec) for vec in (item.get("pos") or [])[:16]) if v is not None]
+        if not pos:
+            continue
+        neg = [v for v in (_clean_vector(vec) for vec in (item.get("neg") or [])[:16]) if v is not None]
+        entry: dict[str, Any] = {
+            "id": str(item["id"]),
+            "camera": str(item["camera"]),
+            "name": name,
+            "pos": pos,
+            "neg": neg,
+        }
+        if isinstance(item.get("box"), list) and len(item["box"]) == 4:
+            entry["box"] = item["box"]
+        if isinstance(item.get("threshold"), (int, float)) and math.isfinite(float(item["threshold"])):
+            entry["threshold"] = float(item["threshold"])
+        if isinstance(item.get("margin"), (int, float)) and math.isfinite(float(item["margin"])):
+            entry["margin"] = float(item["margin"])
+        out.append(entry)
+    return tuple(out)
+
+
 def video_section(config: Any) -> VideoSection | None:
     """Раздел `video`; нет его или он не объект — `None` (дом идёт прежним разделом `recorder`)."""
     raw = config.get("video") if isinstance(config, dict) else None
@@ -153,6 +186,8 @@ def video_section(config: Any) -> VideoSection | None:
         cameras=tuple(camera for item in raw.get("cameras") or [] if (camera := _camera(item)) is not None),
         faces=_faces(raw.get("faces")),
         plates=_plates(raw.get("plates")),
+        custom_objects=_custom_objects(raw.get("customObjects")),
+        custom_obj_tune=raw.get("customObjTune") if isinstance(raw.get("customObjTune"), dict) else None,
         governor=raw.get("governor") if isinstance(raw.get("governor"), dict) else None,
     )
 

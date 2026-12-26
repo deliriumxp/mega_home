@@ -31,7 +31,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import analytics_track, cpu_governor, face, plate, services, storage
+from . import analytics_track, cpu_governor, custom_obj, face, nn, plate, services, storage
 from .const import LOGGER
 from .host import Host
 from .recorder_cache import RAM_PER_CAMERA, cap_bytes, memory_available, ram_fits, shed  # noqa: F401
@@ -113,6 +113,8 @@ class Recorder:
         }
         self.faces: tuple[dict[str, Any], ...] = ()
         self.plates: dict[str, dict[str, str]] = {}
+        self.custom_objects: dict[str, list[dict[str, Any]]] = {}
+        self.custom_obj_tune = custom_obj.CustomObjTune()
         self.sightings = face.FaceSightings()
         # На многоядерном x86 пускаем до 2 камер объектов параллельно; для поз на ≥4 ядрах (включая ARM) держим 2 слота,
         # иначе очередь фоновых камер ограничивает CPU ≤25% и задерживает обновления на 2–3 с.
@@ -122,6 +124,7 @@ class Recorder:
         pose_parallel = 2 if cpus >= 4 else 1
         self.face_sem = asyncio.Semaphore(1)
         self.plate_sem = asyncio.Semaphore(1)
+        self.custom_obj_sem = asyncio.Semaphore(1)
         self.detect_sem = asyncio.Semaphore(parallel)
         self.live_detect_sem = asyncio.Semaphore(1)
         self.pose_sem = asyncio.Semaphore(pose_parallel)
@@ -133,6 +136,9 @@ class Recorder:
 
     def has_live_pose(self) -> bool:
         return any(p.poses.is_live() for p in self.pipelines.values())
+
+    def custom_objects_for(self, camera: str) -> list[dict[str, Any]]:
+        return self.custom_objects.get(camera) or []
 
     def rate_scale(self, tier: str = "bg", *, auto: bool = True) -> float:
         return self.governor.scale(tier) if auto else 1.0
@@ -186,11 +192,19 @@ class Recorder:
                 self.pipelines = {}
                 self.faces = ()
                 self.plates = {}
+                self.custom_objects = {}
+                self.custom_obj_tune = custom_obj.CustomObjTune()
                 self._where = None
                 await self._storage_from(Path(""), None, False, 0, PreviewTune())
                 return
             self.faces = await self.env.run(face.prepare_profiles, video.faces) if video.faces else ()
             self.plates = plate.prepare_known(video.plates) if video.plates else {}
+            self.custom_obj_tune = custom_obj.tune_of(video.custom_obj_tune)
+            if video.custom_objects:
+                np = await self.env.run(nn.import_numpy)
+                self.custom_objects = await self.env.run(custom_obj.prepare_objects, np, video.custom_objects)
+            else:
+                self.custom_objects = {}
             self.governor.configure(video.governor)
             where = (video.storage, json.dumps(video.mount, sort_keys=True), video.local, video.limit, video.preview)
             # ⚠ Хранилище то же — пересоздаются только изменившиеся камеры: правка маски одной камеры перезапускала все,
@@ -212,6 +226,8 @@ class Recorder:
                 if fresh.get(cid) is not pipeline:
                     await self._stop_pipeline(pipeline, collect=True)
             self.pipelines = fresh
+            for pipeline in fresh.values():
+                pipeline.custom_objs.refresh()
             if partial:
                 # Новые камеры — сразу, а не через минуту до прохода сторожа; хранилище уже проверено им.
                 await self._run_pipelines(record_on=not self.why)

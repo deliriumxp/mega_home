@@ -28,6 +28,7 @@ import aiohttp
 from . import analytics_track, go2rtc_streams, motion, nn, video_av
 from .activity import ActivityBuckets
 from .const import LOGGER
+from .custom_obj_watch import CustomObjWatch
 from .face_watch import FaceWatch
 from .plate_watch import PlateWatch
 from .pose_watch import PoseWatch
@@ -91,6 +92,7 @@ class CameraPipeline:
         self.faces = FaceWatch(self)
         self.plates = PlateWatch(self)
         self.poses = PoseWatch(self)
+        self.custom_objs = CustomObjWatch(self)
         options = plan.detect.params.get("person") if plan.detect else None
         opts = options if isinstance(options, dict) else {}
         self._people_enabled = isinstance(options, dict) and "person" in dict(motion._parse_classes(opts.get("classes")))
@@ -188,6 +190,7 @@ class CameraPipeline:
         self.activity.note(at, value)
         self.faces.pulse()
         self.plates.pulse()
+        self.custom_objs.pulse()
         if self.poses.bg_enabled:
             self.poses.pulse()
 
@@ -198,7 +201,7 @@ class CameraPipeline:
         hub_file = None if isinstance(self.record, RecordSink) else file
         frame = self.rec.publish(self.plan.id, SOURCE, event, data, local=True, file=hub_file)
         # Объект в окне движения (`person`, `animal`, `vehicle`…) — ярлык метки события и его снимок.
-        state = data.get(event) if event not in ("motion", "face", "plate") else None
+        state = data.get(event) if event not in ("motion", "face", "plate", "custom_obj") else None
         if state == "start":
             if event == "person":
                 self._person_active = True
@@ -344,6 +347,7 @@ class CameraPipeline:
                 for pid, name in self.faces.names.items()
             ],
             "plates": self.plates.live_items(),
+            **({"customObjects": self.custom_objs.live_items()} if self.custom_objs.enabled else {}),
             "objects": sorted(self._active_objects),
         }
 
@@ -386,6 +390,7 @@ class CameraPipeline:
             self.faces.close()
             self.plates.close()
             self.poses.close()
+            self.custom_objs.close()
             for key in list(self._loops) + list(self._consumers):
                 self._retire(key)
 
@@ -656,6 +661,7 @@ class CameraPipeline:
             self.faces.close()
             self.plates.close()
             self.poses.close()
+            self.custom_objs.close()
             run.close()
             self._active_frames.clear()
             self._active_objects.clear()
