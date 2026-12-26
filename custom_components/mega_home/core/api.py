@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from typing import Any
 
 from urllib.parse import quote
@@ -137,6 +138,8 @@ class ManagerClient:
         """Return one file of the bundle, as bytes."""
         return await self._get_bytes(f"{API_APP_FILE}?path={quote(path)}")
 
+    def async_app_file_stream(self, path: str) -> AsyncIterator[bytes]: return self._iter_bytes(f"{API_APP_FILE}?path={quote(path)}")
+
     async def async_integration_manifest(self) -> dict[str, Any]:
         """Manifest of the integration code the manager serves (`ha_update.py`)."""
         return await self._get_json(API_INTEGRATION_MANIFEST)
@@ -144,6 +147,8 @@ class ManagerClient:
     async def async_integration_file(self, path: str) -> bytes:
         """One file of the integration code, as bytes."""
         return await self._get_bytes(f"{API_INTEGRATION_FILE}?path={quote(path)}")
+
+    def async_integration_file_stream(self, path: str) -> AsyncIterator[bytes]: return self._iter_bytes(f"{API_INTEGRATION_FILE}?path={quote(path)}")
 
     async def async_video_manifest(self) -> dict[str, Any]:
         """Манифест пакета видеодвижка."""
@@ -153,6 +158,8 @@ class ManagerClient:
         """Один файл пакета видеодвижка."""
         return await self._get_bytes(f"{API_VIDEO_FILE}?path={quote(path)}")
 
+    def async_video_file_stream(self, path: str) -> AsyncIterator[bytes]: return self._iter_bytes(f"{API_VIDEO_FILE}?path={quote(path)}")
+
     async def async_models_manifest(self) -> dict[str, Any]:
         """Манифест пакета моделей аналитики."""
         return await self._get_json(API_MODELS_MANIFEST)
@@ -160,6 +167,22 @@ class ManagerClient:
     async def async_models_file(self, path: str) -> bytes:
         """Один файл пакета моделей аналитики."""
         return await self._get_bytes(f"{API_MODELS_FILE}?path={quote(path)}")
+
+    def async_models_file_stream(self, path: str) -> AsyncIterator[bytes]: return self._iter_bytes(f"{API_MODELS_FILE}?path={quote(path)}")
+
+    async def _iter_bytes(self, path: str, chunk_size: int = 64 * 1024) -> AsyncIterator[bytes]:
+        """Потоковое чтение файла с менеджера чанками."""
+        try:
+            async with self._session.request(
+                "GET", f"{self._base}{path}",
+                headers={"Authorization": f"Bearer {self._token}"},
+                timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
+            ) as response:
+                _check_status(response.status, True)
+                async for chunk in response.content.iter_chunked(chunk_size):
+                    yield chunk
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as err:  # noqa: UP041 - 3.9/3.10 keep these distinct
+            raise ManagerError(str(err) or "manager did not answer in time") from err
 
     async def _get_json(self, path: str) -> dict[str, Any]:
         _, payload = await self._request("GET", path)
@@ -175,15 +198,7 @@ class ManagerClient:
         raw: bool = False,
         strict: bool = True,
     ) -> tuple[int, Any]:
-        """Один запрос к менеджеру. ЛЮБОЙ отказ дороги — `ManagerError`.
-
-        ⚠ Таймаут тоже: у aiohttp это `TimeoutError`, а не `ClientError`, и до
-        0.5.6 он проходил мимо — опрос конфига падал «неожиданной ошибкой» с
-        трейсбеком и без отступа, синхронизация бандла (обещано «не бросает»)
-        бросала, а сторож ронял весь цикл. Недоступный менеджер для дома — норма.
-
-        `strict=False` — статус не отказ, а часть ответа (перенос `relay`).
-        """
+        """Один запрос к менеджеру. ЛЮБОЙ отказ дороги — `ManagerError`."""
         try:
             async with self._session.request(
                 method,
@@ -192,19 +207,20 @@ class ManagerClient:
                 json=json,
                 timeout=aiohttp.ClientTimeout(total=timeout),
             ) as response:
-                if strict and response.status in (401, 403):
-                    raise ManagerAuthError(f"manager rejected the object token ({response.status})")
-                if strict and response.status >= 400:
-                    raise ManagerError(f"manager answered with HTTP {response.status}")
-                # The manager always answers JSON here, but a reverse proxy in
-                # front of it may not (a captive portal or an error page), so
-                # the content type is not trusted.
+                _check_status(response.status, strict)
                 body = await response.read() if raw else await response.json(content_type=None)
                 return response.status, body
         except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as err:  # noqa: UP041 - 3.9/3.10 keep these distinct
             raise ManagerError(str(err) or "manager did not answer in time") from err
         except ValueError as err:
             raise ManagerError("manager answered with non-JSON content") from err
+
+
+def _check_status(status: int, strict: bool) -> None:
+    if strict and status in (401, 403):
+        raise ManagerAuthError(f"manager rejected the object token ({status})")
+    if strict and status >= 400:
+        raise ManagerError(f"manager answered with HTTP {status}")
 
 
 def _object(payload: Any) -> dict[str, Any]:

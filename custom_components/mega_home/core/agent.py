@@ -114,6 +114,7 @@ class AgentRunner:
         # Отчёты приняты — очередь чистим ровно на ту длину, что отправляли:
         # за время запроса сторож мог дописать в неё новое событие.
         self._pending = self._pending[len(pending) :]
+        changed = bool(pending)
         if not answer.get("unchanged"):
             rules = answer.get("rules")
             if isinstance(rules, list):
@@ -125,7 +126,9 @@ class AgentRunner:
                 alive = {r["id"] for r in self._rules}
                 self._state = {k: v for k, v in self._state.items() if k in alive}
                 LOGGER.info("Правила сторожа обновлены: %d", len(self._rules))
-        await self._async_save()
+                changed = True
+        if changed:
+            await self._async_save()
 
     # --- собственно сторож ---
 

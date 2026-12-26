@@ -179,3 +179,19 @@ def test_по_имени_сертификат_проверяется(monkeypatch
             await connector.close()
 
     assert asyncio.run(scenario()) is True
+
+
+def test_пул_сессий_переиспользует_и_изолирует_по_tls() -> None:
+    async def scenario() -> None:
+        c1 = connect_mod.prepare_http({"kind": "http", "host": "192.168.1.50", "port": 80, "path": "/a"})
+        c2 = connect_mod.prepare_http({"kind": "http", "host": "192.168.1.50", "port": 80, "path": "/b"})
+        c3 = connect_mod.prepare_http({"kind": "http", "host": "192.168.1.50", "port": 80, "tls": True, "path": "/a"})
+        s1 = await connect_mod._pooled_session(c1)  # noqa: SLF001
+        s2 = await connect_mod._pooled_session(c2)  # noqa: SLF001
+        s3 = await connect_mod._pooled_session(c3)  # noqa: SLF001
+        assert s1 is s2
+        assert s1 is not s3
+        await connect_mod.async_close_pool()
+        assert s1.closed and s3.closed
+
+    asyncio.run(scenario())

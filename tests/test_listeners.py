@@ -74,3 +74,22 @@ def test_источник_работает_пока_идёт_его_цикл(mon
     asyncio.run(go())
     assert seen == [("cam", "events", True), ("cam", "events", False), ("cam", "events", True), ("cam", "events", False)]
     assert not hub.alive("cam", "events")
+
+
+def test_подпись_описаний_не_зависит_от_порядка_ключей() -> None:
+    from mega_home.core.devices import DeviceDescriptor
+
+    restarts: list[list[DeviceDescriptor]] = []
+
+    class _Env:
+        def spawn(self, coro, _name):  # noqa: ANN001, ANN202
+            coro.close()
+            restarts.append(_name)
+            return None
+
+    listeners = ls.Listeners(_Env(), None, None)
+    d1 = DeviceDescriptor(id="c1", host="192.168.1.10", events=[{"a": 1, "b": 2, "type": "poll"}])
+    d2 = DeviceDescriptor(id="c1", host="192.168.1.10", events=[{"type": "poll", "b": 2, "a": 1}])
+    listeners.apply([d1])
+    listeners.apply([d2])
+    assert len(restarts) == 1

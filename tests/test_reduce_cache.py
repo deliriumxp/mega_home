@@ -421,3 +421,28 @@ def test_валидация_cache_и_дедупликация_параллель
         await host.close()
 
     asyncio.run(scenario())
+
+
+def test_кэш_хранится_в_cache_path_и_соблюдает_лимит_байт(tmp_path: Path, monkeypatch) -> None:
+    from mega_home.core import reduce_cache as rc
+
+    monkeypatch.setattr(rc, "MAX_CACHE_BYTES", 80)
+
+    async def scenario() -> None:
+        host = PlainHost(tmp_path)
+        cache = ReduceCache(host)
+
+        async def fetch(_payload: dict[str, Any], sub: reduce_mod.Plan) -> dict[str, Any]:
+            return _rows_answer([{"g": "a", "at": sub.start, "v": 20, "s": "x" * 20}], sub)
+
+        req = {"kind": "http", "host": "src", "path": "/h"}
+        for idx in range(5):
+            plan = _plan(T0, T0 + STEP, cache={"key": f"k{idx}", "path": "/h?f={from}&t={to}"})
+            await cache.serve(req, plan, fetch, now_ms=NOW + idx)
+        await cache.flush()
+        assert host.cache_path(rc.STORE_KEY).is_file()
+        assert not host.path(rc.STORE_KEY).exists()
+        assert len(cache._entries) < 5
+        await host.close()
+
+    asyncio.run(scenario())

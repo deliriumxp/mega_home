@@ -263,3 +263,20 @@ def test_checks_read_json_fields_and_nothing_more():
     assert not agent_module._check(results, {"probe": 0, "json": "a.b", "equals": "no"})
     assert not agent_module._check(results, {"probe": 5, "ok": True})
     assert agent_module._check(results, {"probe": 0, "contains": "yes"})
+
+
+def test_unchanged_without_pending_does_not_write_to_disk(monkeypatch):
+    client = FakeClient(answer={"unchanged": True})
+    runner, _ = make(monkeypatch, client, [HEALTHY])
+    run(runner.async_start())
+    saves = 0
+    orig_save = runner._store.async_save
+
+    async def counting_save(data):
+        nonlocal saves
+        saves += 1
+        await orig_save(data)
+
+    monkeypatch.setattr(runner._store, "async_save", counting_save)
+    run(runner.async_sync())
+    assert saves == 0

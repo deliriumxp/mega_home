@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import socket
+from dataclasses import asdict, is_dataclass
 from time import monotonic
 from typing import Any
 
@@ -73,7 +75,11 @@ class Listeners:
     def apply(self, descriptors: list[DeviceDescriptor]) -> None:
         # Подпись — ВСЁ описание: сроки и авторизация тоже меняют работу
         # источника, а держать устаревшее описание он не должен.
-        signature = repr(descriptors)
+        signature = json.dumps(
+            [asdict(d) if is_dataclass(d) else d for d in descriptors],
+            sort_keys=True,
+            default=str,
+        )
         if signature == self._signature or self._stopped:
             return
         self._signature = signature

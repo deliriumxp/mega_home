@@ -7,15 +7,14 @@
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import random
 import select
 import socket
 import struct
-import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -73,62 +72,41 @@ def _dns_query(hostname: str, txid: int) -> bytes:
     return struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0) + labels + b"\x00" + struct.pack("!HH", 1, 1)
 
 
-def _icmp_probe(host: str, timeout: float = PROBE_TIMEOUT_S) -> float | None | bool:
-    """RTT в мс; `None` — таймаут; `False` — нет прав на ICMP-сокет."""
-    sock: socket.socket | None = None
-    raw = True
+def _open_icmp() -> tuple[socket.socket, bool] | None:
     for kind in (socket.SOCK_RAW, socket.SOCK_DGRAM):
         try:
             sock = socket.socket(socket.AF_INET, kind, socket.IPPROTO_ICMP)
-            raw = kind == socket.SOCK_RAW
-            break
+            sock.setblocking(False)
+            return sock, kind == socket.SOCK_RAW
         except OSError:
             continue
-    if sock is None:
+    return None
+
+
+def _icmp_match(reply: bytes, raw: bool, ident: int, seq: int) -> bool:
+    body = reply[(reply[0] & 0x0F) * 4 :] if raw else reply
+    if len(body) < 8 or body[0] != 0:
         return False
-    ident = random.getrandbits(16)
-    seq = random.getrandbits(16)
-    pkt = icmp_echo(ident, seq)
-    try:
-        sock.setblocking(False)
-        started = time.monotonic()
-        sock.sendto(pkt, (host, 0))
-        while (left := timeout - (time.monotonic() - started)) > 0:
-            ready, _w, _x = select.select([sock], [], [], left)
-            if not ready:
-                return None
-            try:
-                reply, source = sock.recvfrom(2048)
-            except OSError:
-                continue
-            if source[0] != host:
-                continue
-            body = reply[(reply[0] & 0x0F) * 4 :] if raw else reply
-            if len(body) < 8 or body[0] != 0:
-                continue
-            r_ident, r_seq = struct.unpack("!HH", body[4:8])
-            if (not raw or r_ident == ident) and r_seq == seq:
-                return (time.monotonic() - started) * 1000.0
+    r_ident, r_seq = struct.unpack("!HH", body[4:8])
+    return (not raw or r_ident == ident) and r_seq == seq
+
+
+def _dns_match(data: bytes, txid: int) -> bool | None:
+    if len(data) < 12:
         return None
-    except OSError:
-        return None
-    finally:
-        sock.close()
+    r_txid, flags = struct.unpack("!HH", data[:4])
+    return (flags & 0x000F) == 0 if r_txid == txid and (flags & 0x8000) else None
+
+
+def _icmp_probe(host: str, timeout: float = PROBE_TIMEOUT_S) -> float | None | bool:
+    """RTT в мс; `None` — таймаут; `False` — нет прав на ICMP-сокет."""
+    res = _run_select_batch([{"id": "x", "kind": "icmp", "host": host, "timeout": timeout}], None, "").get("x")
+    return res["ms"] if res and res["method"] == "icmp" else False
 
 
 def _tcp_probe(host: str, port: int, timeout: float, accept_refused: bool) -> float | None:
-    started = time.monotonic()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock.settimeout(timeout)
-        sock.connect((host, port))
-        return (time.monotonic() - started) * 1000.0
-    except ConnectionRefusedError:
-        return (time.monotonic() - started) * 1000.0 if accept_refused else None
-    except OSError:
-        return None
-    finally:
-        sock.close()
+    res = _run_select_batch([{"id": "x", "kind": "tcp", "host": host, "port": port, "timeout": timeout, "rst": accept_refused}], None, "").get("x")
+    return res["ms"] if res else None
 
 
 def _dns_probe(hostname: str, server: str, timeout: float = PROBE_TIMEOUT_S) -> float | None:
@@ -145,11 +123,9 @@ def _dns_probe(hostname: str, server: str, timeout: float = PROBE_TIMEOUT_S) -> 
         while (left := timeout - (time.monotonic() - started)) > 0:
             sock.settimeout(left)
             data, _addr = sock.recvfrom(512)
-            if len(data) < 12:
-                continue
-            r_txid, flags = struct.unpack("!HH", data[:4])
-            if r_txid == txid and (flags & 0x8000):
-                return (time.monotonic() - started) * 1000.0 if (flags & 0x000F) == 0 else None
+            ok = _dns_match(data, txid)
+            if ok is not None:
+                return (time.monotonic() - started) * 1000.0 if ok else None
         return None
     except OSError:
         return None
@@ -184,30 +160,17 @@ def probe_target(target: dict[str, Any], gateway: str | None, resolver: str) -> 
 
 def _summarize(bucket: dict[str, Any]) -> dict[str, Any]:
     rtts: list[float] = bucket["rtts"]
+    base = {k: bucket[k] for k in ("kind", "host", "sent", "lost", "method")}
     if not rtts:
-        return {
-            "kind": bucket["kind"], "host": bucket["host"], "sent": bucket["sent"], "lost": bucket["lost"],
-            "min": None, "avg": None, "max": None, "jitter": None, "method": bucket["method"],
-        }
+        return {**base, "min": None, "avg": None, "max": None, "jitter": None}
     jitter = sum(abs(rtts[i] - rtts[i - 1]) for i in range(1, len(rtts))) / (len(rtts) - 1) if len(rtts) > 1 else 0.0
-    return {
-        "kind": bucket["kind"],
-        "host": bucket["host"],
-        "sent": bucket["sent"],
-        "lost": bucket["lost"],
-        "min": round(min(rtts), 1),
-        "avg": round(sum(rtts) / len(rtts), 1),
-        "max": round(max(rtts), 1),
-        "jitter": round(jitter, 1),
-        "method": bucket["method"],
-    }
+    return {**base, "min": round(min(rtts), 1), "avg": round(sum(rtts) / len(rtts), 1), "max": round(max(rtts), 1), "jitter": round(jitter, 1)}
 
 
 def _parse_targets(raw: Any) -> list[dict[str, Any]] | None:
     if not isinstance(raw, list) or not raw:
         return None
-    out: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    out, seen = [], set()
     for item in raw[:MAX_TARGETS]:
         if not isinstance(item, dict):
             continue
@@ -218,15 +181,111 @@ def _parse_targets(raw: Any) -> list[dict[str, Any]] | None:
         if kind == "gateway":
             out.append({"id": tid, "kind": kind})
             continue
-        host = item.get("host")
+        host, port = item.get("host"), item.get("port")
         if not isinstance(host, str) or not host.strip() or len(host) > 253 or any(ch.isspace() for ch in host):
             continue
-        port = item.get("port")
         entry: dict[str, Any] = {"id": tid, "kind": kind, "host": host.strip()}
         if isinstance(port, int) and 1 <= port <= 65535:
             entry["port"] = port
         out.append(entry)
     return out or None
+
+
+def _run_select_batch(targets: list[dict[str, Any]], gateway: str | None, resolver: str) -> dict[str, dict[str, Any]]:
+    """Однопоточный мультиплексированный опрос целей через `select` без пула потоков."""
+    results: dict[str, dict[str, Any]] = {}
+    active: list[dict[str, Any]] = []
+
+    def done(st: dict[str, Any], method: str, ms: float | None) -> None:
+        if sock := st.pop("sock", None):
+            sock.close()
+        results[st["id"]] = {"kind": st["kind"], "host": st["host"], "method": method, "ms": ms}
+
+    def start_next(st: dict[str, Any]) -> None:
+        if sock := st.pop("sock", None):
+            sock.close()
+        if not st["ports"]:
+            return done(st, st["method"], None)
+        port, timeout, accept_rst = st["ports"].pop(0)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setblocking(False)
+        now = time.monotonic()
+        st.update(sock=sock, mode="tcp", method="tcp", started=now, deadline=now + timeout, accept_rst=accept_rst)
+        err = sock.connect_ex((st["host"], port))
+        if err == 0 or (err == errno.ECONNREFUSED and accept_rst):
+            done(st, "tcp", (time.monotonic() - now) * 1000.0)
+        elif err in (errno.EINPROGRESS, errno.EALREADY, errno.EWOULDBLOCK):
+            active.append(st)
+        else:
+            start_next(st)
+
+    now = time.monotonic()
+    for t in targets:
+        kind = t["kind"]
+        if kind == "gateway" and not gateway:
+            continue
+        host = gateway if kind == "gateway" else t["host"]
+        tout = float(t.get("timeout") or PROBE_TIMEOUT_S)
+        ports = [(p, GATEWAY_TCP_TIMEOUT_S, True) for p in GATEWAY_PORTS] if kind == "gateway" else [(int(t.get("port") or 443), tout, bool(t.get("rst")))]
+        st: dict[str, Any] = {"id": t["id"], "kind": kind, "host": host, "method": kind if kind in ("icmp", "dns") else "tcp", "ports": ports}
+        if kind in ("gateway", "icmp") and (opened := _open_icmp()) is not None:
+            sock, raw = opened
+            ident, seq = random.getrandbits(16), random.getrandbits(16)
+            try:
+                sock.sendto(icmp_echo(ident, seq), (host, 0))
+                st.update(sock=sock, mode="icmp", method="icmp", raw=raw, ident=ident, seq=seq, started=now, deadline=now + tout)
+                active.append(st)
+                continue
+            except OSError:
+                sock.close()
+        if kind == "dns":
+            txid = random.getrandbits(16)
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setblocking(False)
+                sock.sendto(_dns_query(host, txid), (resolver, 53))
+                st.update(sock=sock, mode="dns", txid=txid, started=now, deadline=now + tout)
+                active.append(st)
+            except (OSError, UnicodeError):
+                done(st, "dns", None)
+        else:
+            start_next(st)
+
+    try:
+        while active:
+            now = time.monotonic()
+            for st in [s for s in active if s["deadline"] <= now]:
+                active.remove(st)
+                start_next(st) if st["mode"] == "tcp" else done(st, st["method"], None)
+            if not active:
+                break
+            try:
+                rlist, wlist, _ = select.select([s["sock"] for s in active if s["mode"] != "tcp"], [s["sock"] for s in active if s["mode"] == "tcp"], [], max(0.01, min(s["deadline"] - now for s in active)))
+            except (OSError, ValueError):
+                break
+            rset, wset, now = set(rlist), set(wlist), time.monotonic()
+            for st in list(active):
+                sock = st["sock"]
+                if sock in wset:
+                    active.remove(st)
+                    err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    done(st, "tcp", (now - st["started"]) * 1000.0) if err == 0 or (err == errno.ECONNREFUSED and st["accept_rst"]) else start_next(st)
+                elif sock in rset:
+                    try:
+                        data, source = sock.recvfrom(2048 if st["mode"] == "icmp" else 512)
+                    except OSError:
+                        continue
+                    if st["mode"] == "icmp" and source[0] == st["host"] and _icmp_match(data, st["raw"], st["ident"], st["seq"]):
+                        active.remove(st)
+                        done(st, "icmp", (now - st["started"]) * 1000.0)
+                    elif st["mode"] == "dns" and (ok := _dns_match(data, st["txid"])) is not None:
+                        active.remove(st)
+                        done(st, "dns", (now - st["started"]) * 1000.0 if ok else None)
+    finally:
+        for st in active:
+            if sock := st.pop("sock", None):
+                sock.close()
+    return results
 
 
 class NetQuality:
@@ -241,23 +300,14 @@ class NetQuality:
         self._cur_acc: dict[str, dict[str, Any]] = {}
         self._timer: Any = None
         self._busy = False
-        self._pool: ThreadPoolExecutor | None = None
-        self._pool_lock = threading.Lock()
-        self._stopped = False
 
     async def async_start(self) -> None:
-        self._stopped = False
         self._timer = self.env.every(timedelta(seconds=TICK_S), self.tick)
 
     async def async_stop(self) -> None:
         if self._timer is not None:
             self._timer()
             self._timer = None
-        with self._pool_lock:
-            self._stopped = True
-            pool, self._pool = self._pool, None
-        if pool is not None:
-            pool.shutdown(wait=False)
 
     async def tick(self, _now: Any) -> None:
         if self._busy:
@@ -273,24 +323,8 @@ class NetQuality:
             self._busy = False
 
     def _probe_batch(self, targets: list[dict[str, Any]]) -> tuple[str | None, dict[str, dict[str, Any]]]:
-        gateway = _gateway_ip()
-        resolver = _resolver_ip()
-        results: dict[str, dict[str, Any]] = {}
-        with self._pool_lock:
-            if self._stopped:
-                return gateway, results
-            if self._pool is None:
-                self._pool = ThreadPoolExecutor(max_workers=max(1, min(MAX_TARGETS, len(targets))), thread_name_prefix="netq")
-            pool = self._pool
-        try:
-            futs = {t["id"]: pool.submit(probe_target, t, gateway, resolver) for t in targets}
-        except RuntimeError:
-            return gateway, results
-        for tid, fut in futs.items():
-            res = fut.result()
-            if res is not None:
-                results[tid] = res
-        return gateway, results
+        gw = _gateway_ip()
+        return gw, _run_select_batch(targets, gw, _resolver_ip())
 
     def record_probe(self, now_ts: int, gateway: str | None, probes: dict[str, dict[str, Any]]) -> None:
         bucket_at = (now_ts // STEP_S) * STEP_S

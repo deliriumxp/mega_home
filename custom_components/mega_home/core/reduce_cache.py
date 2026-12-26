@@ -18,7 +18,7 @@ from urllib.parse import parse_qsl, quote, unquote
 
 from . import reduce as reduce_mod
 from . import services
-from .host import Host, PeriodicSave
+from .host import Host, JsonStore, PeriodicSave, migrate_cache_dir
 from .ops_base import OpError
 
 STORE_KEY = "mega_home_reduce_cache"
@@ -26,6 +26,7 @@ RETENTION_MS = 7 * 86_400_000
 CLOSED_MARGIN_MS = 60_000
 MAX_KEYS = 256
 MAX_SLOTS_PER_KEY = 800
+MAX_CACHE_BYTES = 4 * 1024 * 1024
 
 _TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}|\d{10,})$")
 _SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "x-api-key"})
@@ -188,12 +189,20 @@ def _missing_spans(plan: reduce_mod.Plan, missing: list[int], chunk_ms: int | No
     return split
 
 
+def _entry_size(slots: dict[int, SlotData]) -> int:
+    return len(json.dumps(slots, ensure_ascii=False, separators=(",", ":")))
+
+
 class ReduceCache:
     """Пассивный кэш закрытых отрезков `reduce` с ленивой записью на диск."""
 
     def __init__(self, env: Host) -> None:
-        self._store = env.store(STORE_KEY)
+        self._env = env
+        self._legacy = env.path(STORE_KEY)
+        self._cache_path = env.cache_path(STORE_KEY)
+        self._store = JsonStore(self._cache_path, STORE_KEY, 1)
         self._entries: dict[str, dict[str, Any]] = {}
+        self._sizes: dict[str, int] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._save = PeriodicSave(self._store, self._dump)
 
@@ -207,6 +216,7 @@ class ReduceCache:
         return lock
 
     async def async_load(self, now_ms: int | None = None) -> None:
+        await self._env.run(migrate_cache_dir, self._legacy, self._cache_path)
         cutoff = (now_ms if now_ms is not None else int(time.time() * 1000)) - RETENTION_MS
         raw = await self._store.async_load()
         entries = raw.get("entries") if isinstance(raw, dict) else None
@@ -233,6 +243,7 @@ class ReduceCache:
                 at = item.get("at")
                 loaded[ns] = {"at": int(at) if isinstance(at, (int, float)) else 0, "slots": slots}
         self._entries = loaded
+        self._sizes = {ns: _entry_size(item["slots"]) for ns, item in loaded.items()}
         self._trim()
 
     async def flush(self) -> None:
@@ -248,10 +259,15 @@ class ReduceCache:
         }
 
     def _trim(self) -> None:
-        if len(self._entries) <= MAX_KEYS:
+        if len(self._entries) <= MAX_KEYS and sum(self._sizes.values()) <= MAX_CACHE_BYTES:
             return
-        ordered = sorted(self._entries.items(), key=lambda kv: kv[1]["at"], reverse=True)
-        self._entries = dict(ordered[:MAX_KEYS])
+        kept, kept_sizes, used = {}, {}, 0
+        for ns, item in sorted(self._entries.items(), key=lambda kv: kv[1]["at"], reverse=True):
+            sz = self._sizes.get(ns, 0)
+            if len(kept) >= MAX_KEYS or (kept and used + sz > MAX_CACHE_BYTES):
+                continue
+            kept[ns], kept_sizes[ns], used = item, sz, used + sz
+        self._entries, self._sizes = kept, kept_sizes
 
     def _store_slots(
         self, ns: str, plan: reduce_mod.Plan, reduced: dict[str, Any], now_ms: int, only_group: str | None = None
@@ -275,6 +291,7 @@ class ReduceCache:
             keep = sorted(slots.keys())[-MAX_SLOTS_PER_KEY:]
             slots = {k: slots[k] for k in keep}
         self._entries[ns] = {"at": now_ms, "slots": slots}
+        self._sizes[ns] = _entry_size(slots)
         self._trim()
         self._save.touch()
 

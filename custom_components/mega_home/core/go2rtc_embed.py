@@ -106,6 +106,7 @@ class Go2RtcManager:
                 self.tmp,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                start_new_session=(os.name == "posix"),
             )
         except OSError as err:
             self.why = f"go2rtc не запустился: {err}"
