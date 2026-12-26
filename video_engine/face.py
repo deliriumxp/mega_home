@@ -17,8 +17,10 @@ from dataclasses import make_dataclass
 from pathlib import Path
 from typing import Any
 
-DET_MODEL = Path(__file__).with_name("face_det.npz")
-REC_MODEL = Path(__file__).with_name("face_rec.npz")
+from . import nn
+
+DET_MODEL = nn.model_path("face_det.npz")
+REC_MODEL = nn.model_path("face_rec.npz")
 # Стандартная разметка 5 опорных точек (глаза, нос, уголки рта) для 112×112.
 _DST_5 = (
     (38.2946, 51.6963),
@@ -173,7 +175,9 @@ def _open_rgb(raw: bytes, max_w: int = 1280) -> Any:
 
 def embed_jpeg(np: Any, raw: bytes, score_thr: float = 0.6, min_face_px: int = MIN_FACE_PX, max_w: int = 640) -> dict[str, Any]:
     """Извлечь эталонный вектор лица из загруженного фото (вызывается службой `recorder` при добавлении жильца)."""
-    if not DET_MODEL.is_file() or not REC_MODEL.is_file():
+    det_path = nn.resolve_model(DET_MODEL, "face_det.npz")
+    rec_path = nn.resolve_model(REC_MODEL, "face_rec.npz")
+    if not det_path.is_file() or not rec_path.is_file():
         return {"ok": False, "error": "Модели распознавания лиц отсутствуют в интеграции"}
     try:
         rgb = _open_rgb(raw)
@@ -181,7 +185,7 @@ def embed_jpeg(np: Any, raw: bytes, score_thr: float = 0.6, min_face_px: int = M
         return {"ok": False, "error": "В системе нет Pillow"}
     except (OSError, ValueError) as err:
         return {"ok": False, "error": f"Не удалось прочитать изображение: {err}"}
-    det, rec = load_graph(np, DET_MODEL), load_graph(np, REC_MODEL)
+    det, rec = load_graph(np, det_path), load_graph(np, rec_path)
     t0 = time.perf_counter()
     faces = detect(np, det, rgb, score_thr=_bound(score_thr, 0.6, 0.1, 0.99), max_w=_bound(max_w, 640, 160, 1280, True))
     det_ms = (time.perf_counter() - t0) * 1000
@@ -414,7 +418,9 @@ def recognize_jpeg(
     """Найти до `tune.max_faces` лиц на кадре и сравнить каждое с эталонами дома (в исполнителе)."""
     began = time.thread_time()
     cfg = tune if tune is not None else FaceTune(threshold=threshold)
-    if not DET_MODEL.is_file() or not REC_MODEL.is_file():
+    det_path = nn.resolve_model(DET_MODEL, "face_det.npz")
+    rec_path = nn.resolve_model(REC_MODEL, "face_rec.npz")
+    if not det_path.is_file() or not rec_path.is_file():
         return {"match": None, "face": None, "faces": [], "boxOnly": [], "keepBoxes": [], "detMs": 0.0, "recMs": 0.0, "spent": 0.0}
     try:
         rgb, full_w, full_h, shrunk = _open_for_detect(raw, cfg.detect_max_w, copy_if_img=bool(mask))
@@ -422,7 +428,7 @@ def recognize_jpeg(
         excluded = _exclude(rgb, mask)
     except (OSError, ValueError):
         return {"match": None, "face": None, "faces": [], "boxOnly": [], "keepBoxes": [], "detMs": 0.0, "recMs": 0.0, "spent": time.thread_time() - began}
-    det = load_graph(np, DET_MODEL)
+    det = load_graph(np, det_path)
     det_floor = min(cfg.detect_threshold, cfg.keep_threshold)
     t0 = time.perf_counter()
     faces = detect(np, det, rgb, score_thr=det_floor, max_w=cfg.detect_max_w)
@@ -520,7 +526,7 @@ def recognize_jpeg(
             continue
 
         if rec is None:
-            rec = load_graph(np, REC_MODEL)
+            rec = load_graph(np, rec_path)
         vec = embed(np, rec, aligned)
         match, best_sim = face_quality.match_profiles(np, vec, profiles, cfg.threshold)
         q_info = {

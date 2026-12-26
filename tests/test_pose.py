@@ -13,7 +13,7 @@ from aiohttp.test_utils import TestClient, TestServer
 import numpy as np
 from PIL import Image
 
-from mega_home.core import frame_analyze, pose, pose_watch, recorder_events_api
+from video_engine import frame_analyze, pose, pose_watch, recorder_events_api
 
 
 def test_frame_analyze_прогоняет_выбранные_слои_и_отдаёт_контракт_live_detect() -> None:
@@ -168,7 +168,7 @@ def test_rtmpose_выдаёт_близкие_точки_в_megann_и_numpy() -> 
 
 
 def test_frame_analyze_склеивает_непустой_boxOnly_и_пустой_keepBoxes(monkeypatch: Any) -> None:
-    from mega_home.core import face, plate
+    from video_engine import face, plate
 
     monkeypatch.setattr(
         face,
@@ -216,7 +216,7 @@ def test_analyze_frame_отдаёт_400_на_битый_jpeg() -> None:
 
 
 def test_touch_live_watch_без_pose_не_гасит_активное_наблюдение_поз(tmp_path: Any) -> None:
-    from mega_home.core import video_pipeline
+    from video_engine import video_pipeline
 
     plan = SimpleNamespace(id="cam-multi", streams={}, record=None, detect=SimpleNamespace(params={"person": {}}))
     pipe = video_pipeline.CameraPipeline(SimpleNamespace(publish=lambda *_a, **_kw: None), plan, tmp_path)
@@ -230,7 +230,7 @@ def test_touch_live_watch_без_pose_не_гасит_активное_набл�
 
 
 def test_latest_frame_rgb_возвращает_сырой_кадр_без_сжатия_jpeg() -> None:
-    from mega_home.core.latest_frame import LatestFrame
+    from video_engine.latest_frame import LatestFrame
 
     lf = LatestFrame()
     jpeg_calls = 0
@@ -372,7 +372,7 @@ def test_pose_watch_использует_сырой_кадр_и_области_�
 
 
 def test_motion_roi_расширяет_малую_область_и_отключается_на_широком_движении() -> None:
-    from mega_home.core import person as person_mod
+    from video_engine import person as person_mod
 
     roi = person_mod.motion_roi([[0.05, 0.2, 0.1, 0.15]])
     assert roi is not None
@@ -541,7 +541,7 @@ def test_pose_box_tracker_прогнозирует_скорость_откаты
 
 
 def test_analyze_jpeg_передаёт_декодированный_кадр_в_face_и_plate_без_повторного_декода(monkeypatch: Any) -> None:
-    from mega_home.core import face, frame_analyze, plate
+    from video_engine import face, frame_analyze, plate
 
     img = Image.new("RGB", (320, 180), (40, 60, 80))
     buf = io.BytesIO()
@@ -568,7 +568,7 @@ def test_pose_watch_живой_камеры_идёт_вне_фоновой_оч�
     import asyncio
     import time
     from types import SimpleNamespace
-    from mega_home.core import pose_watch
+    from video_engine import pose_watch
 
     async def _run() -> None:
         bg_sem = asyncio.Semaphore(1)
@@ -621,7 +621,7 @@ def test_pose_watch_живой_камеры_идёт_вне_фоновой_оч�
 
 
 def test_analyze_tracker_удерживает_сидящего_через_keep_threshold_и_сбрасывается_на_перемотке(monkeypatch: Any) -> None:
-    from mega_home.core import person as person_mod
+    from video_engine import person as person_mod
 
     img = Image.new("RGB", (320, 180), (40, 40, 40))
     buf = io.BytesIO()
@@ -676,7 +676,7 @@ def test_analyze_tracker_удерживает_сидящего_через_keep_t
 
 
 def test_дедупликация_вложенных_рамок_людей_и_дублирующихся_скелетов() -> None:
-    from mega_home.core import live_boxes, person as person_mod
+    from video_engine import live_boxes, person as person_mod
 
     # Реальный случай с объекта: полная рамка и вложенный фрагмент плеча (IoU=0.43 < 0.45, IoMin=0.98).
     kept = person_mod._distinct_people([  # noqa: SLF001
@@ -968,7 +968,7 @@ def test_classify_pose_учитывает_пропорции_камеры_4_3() 
 
 
 def test_one_euro_сглаживает_шум_игнорирует_неуверенные_выбросы_и_сбрасывается_после_паузы() -> None:
-    from mega_home.core.pose_smooth import OneEuroKeypoints
+    from video_engine.pose_smooth import OneEuroKeypoints
 
     flt = OneEuroKeypoints()
     base = [[0.5, 0.5, 0.9] for _ in range(17)]
@@ -1016,7 +1016,7 @@ def test_one_euro_сглаживает_шум_игнорирует_неувер�
 
 
 def test_pose_watch_majority3_гасит_выброс_и_выбирает_aspect_и_fast_yolovx(monkeypatch: Any) -> None:
-    from mega_home.core import person as person_mod, video_av
+    from video_engine import person as person_mod, video_av
 
     # По умолчанию этап 1 поиска людей для поз — fast (256x160) на 9-классовой модели.
     assert pose._PERSON_VARIANT == "fast"  # noqa: SLF001

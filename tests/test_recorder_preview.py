@@ -18,13 +18,13 @@ from aiohttp.test_utils import TestClient, TestServer
 from fake_host import FakeHost
 import pytest
 
-from mega_home.core import recorder as rec
-from mega_home.core import services, storage, video_spec
-from mega_home.core.recorder_api import start_api
-from mega_home.core.recorder_preview import (
+from video_engine import recorder as rec
+from video_engine import services, storage, video_spec
+from video_engine.recorder_api import start_api
+from video_engine.recorder_preview import (
     MAX_CACHE_BYTES, PREVIEW_LIST, PreviewIndex, PreviewSink, PreviewTune, preview_output_args, tune_of, whole_fragments,
 )
-from mega_home.core.video_pipeline import CameraPipeline
+from video_engine.video_pipeline import CameraPipeline
 
 CAMERA = {
     "id": "cam",
@@ -225,7 +225,7 @@ def test_путь_превью_после_загрузки_совпадает_с
 def test_служба_отдаёт_обзор_суток(tmp_path: Path) -> None:
     """Обзор суток (`recorder_overview.py`) — в списке `/previews` и файлом `/overview`: прошлые сутки — в кэше
     браузера, идущие растут каждые 10 минут — `no-store`."""
-    from mega_home.core import recorder_overview as ov
+    from video_engine import recorder_overview as ov
 
     root = Path(tempfile.mkdtemp(prefix="pv-"))
     camera = _camera(root)

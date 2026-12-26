@@ -17,11 +17,11 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from fake_host import FakeHost
-from mega_home.core import recorder as rec
-from mega_home.core import recorder_session as rs
-from mega_home.core import storage, video_spec
-from mega_home.core.recorder_index import segment_name
-from mega_home.core.video_pipeline import CameraPipeline
+from video_engine import recorder as rec
+from video_engine import recorder_session as rs
+from video_engine import storage, video_spec
+from video_engine.recorder_index import segment_name
+from video_engine.video_pipeline import CameraPipeline
 
 BASE = 1_793_000_000.0
 CAMERA_VIDEO = {
@@ -743,8 +743,8 @@ def test_перемотка_выталкивает_кадр_прежнего_м�
 def test_ошибка_go2rtc_при_открытии_чистит_сессию_и_даёт_503(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from mega_home.core import services
-    from mega_home.core.recorder_api import start_api
+    from video_engine import services
+    from video_engine.recorder_api import start_api
 
     class _FailAnswer:
         status = 502
@@ -921,8 +921,8 @@ def test_пауза_отменяет_ждущую_перемотку(tmp_path: P
 
 
 def test_планирование_перемотки_выполняет_одну_общую_пробу_куска(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from mega_home.core import recorder_api
-    from mega_home.core.mkv_probe import SegmentProbe
+    from video_engine import recorder_api
+    from video_engine.mkv_probe import SegmentProbe
 
     world = _World(tmp_path, monkeypatch)
     # Используем штатные пробы (без тестовых подмен), чтобы проверить объединение в один вызов `probe_segment`.
@@ -943,7 +943,7 @@ def test_планирование_перемотки_выполняет_одну
 
 
 def test_миллисекундные_имена_кусков_и_позиция_сессии_по_pts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from mega_home.core.recorder_index import scan_day
+    from video_engine.recorder_index import scan_day
 
     # Обратная совместимость: целая секунда без `.mmm`, дробная — с `.mmm`, оба варианта читаются индексом.
     assert segment_name(BASE + 10.0, 10_000).endswith("-10000.mkv") and "." not in segment_name(BASE + 10.0, 10_000).split("-")[0]
@@ -995,7 +995,7 @@ def test_миллисекундные_имена_кусков_и_позиция_
             assert at1 == pytest.approx(start_at + 1.6, abs=0.01)
             assert exact1 is True
             # Маршрут `GET /sessions/{sid}/pos` отдаёт те же поля JSON.
-            from mega_home.core import recorder_play_api
+            from video_engine import recorder_play_api
             world.recorder.sessions = world.sessions
             app = web.Application()
             recorder_play_api.add_routes(app, world.recorder)

@@ -13,7 +13,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
-from mega_home.core import custom_obj, custom_obj_watch, recorder_api, video_spec
+from video_engine import custom_obj, custom_obj_watch, recorder_api, video_spec
 
 
 def _jpeg_bytes(color: tuple[int, int, int], size: tuple[int, int] = (160, 120)) -> bytes:

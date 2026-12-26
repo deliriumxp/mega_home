@@ -14,11 +14,11 @@ from aiohttp.test_utils import TestClient, TestServer
 from fake_host import FakeHost
 import pytest
 
-from mega_home.core import recorder as rec
-from mega_home.core import recorder_events, services, storage, video_spec
-from mega_home.core.recorder_api import start_api
-from mega_home.core.recorder_index import clean, day_of
-from mega_home.core.video_pipeline import CameraPipeline
+from video_engine import recorder as rec
+from video_engine import recorder_events, services, storage, video_spec
+from video_engine.recorder_api import start_api
+from video_engine.recorder_index import clean, day_of
+from video_engine.video_pipeline import CameraPipeline
 
 VIDEO = {
     "storage": "/media/video",

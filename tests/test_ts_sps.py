@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from mega_home.core.ts_sps import SpsFix, TsTrack, closing_packet
+from video_engine.ts_sps import SpsFix, TsTrack, closing_packet
 
 SPS = bytes.fromhex("474d002999b01e0089f96100000303e800003e8084")
 PPS = bytes.fromhex("48ea43c8")

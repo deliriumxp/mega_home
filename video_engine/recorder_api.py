@@ -13,6 +13,7 @@ import json
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
@@ -53,7 +54,7 @@ _PROBE_CACHE: OrderedDict[tuple[str, int, int], SegmentProbe] = OrderedDict()
 _PROBE_LOCK = threading.Lock()
 
 
-async def start_api(recorder: Recorder) -> web.AppRunner:
+async def start_api(recorder: Recorder, *, configure: Callable[[web.Application], None] | None = None) -> web.AppRunner:
     app = web.Application(client_max_size=4 * 1024**2)
     app[_RECORDER] = recorder
     app.router.add_get("/days", _days)
@@ -81,6 +82,8 @@ async def start_api(recorder: Recorder) -> web.AppRunner:
     add_routes(app, recorder)
     add_event_routes(app, recorder)
     add_probe_routes(app, recorder)
+    if configure is not None:
+        configure(app)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", 0).start()
@@ -93,6 +96,8 @@ def _installer_only(what: str, value: str) -> str | None:
     устройства не монтирует сетевые папки ядром дома и не создаёт папки на его дисках. Путь сюда
     приходит уже приведённым (`connect.service_path`)."""
     path = value.split("?", 1)[0].rstrip("/") if what == "path" else ""
+    if path == "/_bridge" or path.startswith("/_bridge/"):
+        return "внутренний канал процесса видео"
     if path in ("/disks", "/folders", "/mount"):
         return "хранилище записи настраивает инсталлятор через менеджер"
     if path == "/state":

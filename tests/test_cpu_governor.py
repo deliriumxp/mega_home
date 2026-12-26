@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from mega_home.core import cpu_governor, video_spec
+from video_engine import cpu_governor, video_spec
 
 
 def _make_gov(cpu_seq: list[float], cfg: dict | None = None) -> tuple[cpu_governor.CpuGovernor, list[float]]:

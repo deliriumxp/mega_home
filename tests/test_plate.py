@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from mega_home.core import nn, plate, plate_watch, recorder_events, video_reader, video_spec
+from video_engine import nn, plate, plate_watch, recorder_events, video_reader, video_spec
 
 
 def test_normalize_plate_lat_and_cyr():
@@ -38,7 +38,7 @@ def test_tune_of_clamps_bounds():
 
 
 def test_plate_det_model_loads_native_and_runs():
-    from mega_home.core import native_nn
+    from video_engine import native_nn
 
     assert plate.DET_MODEL.is_file()
     graph = nn.load_graph(np, plate.DET_MODEL)
@@ -58,7 +58,7 @@ def test_plate_det_model_loads_native_and_runs():
 
 
 def test_plate_ocr_model_loads_native_and_runs():
-    from mega_home.core import native_nn
+    from video_engine import native_nn
 
     assert plate.OCR_MODEL.is_file()
     graph = nn.load_graph(np, plate.OCR_MODEL)
@@ -413,7 +413,7 @@ def test_plate_roi_вырезает_область_движения_и_пере�
 
 def test_plate_watch_наследует_маску_камеры_и_использует_настраиваемый_max_hold_s() -> None:
     from types import SimpleNamespace
-    from mega_home.core import plate_watch
+    from video_engine import plate_watch
 
     mask = [[[0.0, 0.0], [1.0, 0.0], [1.0, 0.4], [0.0, 0.4]]]
     pipe = SimpleNamespace(
@@ -433,7 +433,7 @@ def test_plate_watch_наследует_маску_камеры_и_исполь�
 
 
 def test_plate_ocr_выбирает_валидный_код_региона_рф_и_отсекает_невозможные() -> None:
-    from mega_home.core import plate_ocr
+    from video_engine import plate_ocr
 
     assert plate_ocr.is_valid_region("77")
     assert plate_ocr.is_valid_region("777")
@@ -492,7 +492,7 @@ def test_plate_watch_посимвольное_голосование_собир�
 
 
 def test_plate_ocr_автоконтраст_трогает_только_тёмные_кропы() -> None:
-    from mega_home.core import plate_ocr
+    from video_engine import plate_ocr
 
     bright = np.linspace(10, 245, 40 * 100 * 3, dtype=np.float32).reshape(40, 100, 3).astype(np.uint8)
     assert plate_ocr.auto_contrast_rgb(np, bright) is None

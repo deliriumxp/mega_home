@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from mega_home.core import video_spec
+from video_engine import video_spec
 
 CAMERA = {
     "id": "onvif-aa",

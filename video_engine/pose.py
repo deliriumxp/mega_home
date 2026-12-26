@@ -28,8 +28,8 @@ from .pose_tracker import (
     uncovered_motion as _uncovered_motion,
 )
 
-MODEL = Path(__file__).with_name("pose_model.npz")
-FAST_MODEL = Path(__file__).with_name("pose_fast_model.npz")
+MODEL = nn.model_path("pose_model.npz")
+FAST_MODEL = nn.model_path("pose_fast_model.npz")
 VARIANTS = ("accurate", "fast")
 POSE_EVENT_BY_KIND: dict[str, str] = {
     "standing": "pose_standing",
@@ -84,25 +84,29 @@ def _infer_crop(
 
 def available_models() -> list[str]:
     out: list[str] = []
-    if MODEL.is_file():
+    if nn.resolve_model(MODEL, "pose_model.npz").is_file():
         out.append("accurate")
-    if FAST_MODEL.is_file():
+    if nn.resolve_model(FAST_MODEL, "pose_fast_model.npz").is_file():
         out.append("fast")
     return out
 
 
-def available(path: Path = MODEL) -> bool:
-    return path.is_file() or FAST_MODEL.is_file()
+def available(path: Path | None = None) -> bool:
+    model_p = nn.resolve_model(MODEL, "pose_model.npz") if path is None else path
+    fast_p = nn.resolve_model(FAST_MODEL, "pose_fast_model.npz")
+    return model_p.is_file() or fast_p.is_file()
 
 
 def _model_path(path: Path | None, variant: str | None) -> tuple[Path, str]:
+    model_p = nn.resolve_model(MODEL, "pose_model.npz")
+    fast_p = nn.resolve_model(FAST_MODEL, "pose_fast_model.npz")
     if path is not None:
-        return path, variant or ("fast" if path == FAST_MODEL else "accurate")
-    if variant == "fast" and FAST_MODEL.is_file():
-        return FAST_MODEL, "fast"
-    if MODEL.is_file():
-        return MODEL, "accurate"
-    return FAST_MODEL, "fast"
+        return path, variant or ("fast" if path == fast_p else "accurate")
+    if variant == "fast" and fast_p.is_file():
+        return fast_p, "fast"
+    if model_p.is_file():
+        return model_p, "accurate"
+    return fast_p, "fast"
 
 
 def load(
@@ -363,7 +367,7 @@ def detect_poses(
     if person_boxes is not None:
         boxes_px = _normalize_person_boxes(person_boxes, w_px, h_px)
     else:
-        if not person.MODEL.is_file():
+        if not nn.resolve_model(person.MODEL, "object_model.npz").is_file():
             return []
         p_var = person_variant if person_variant in person.VARIANTS else _PERSON_VARIANT
         pmodel = person_model or person.load(np, variant=p_var)

@@ -13,8 +13,8 @@ from typing import Any
 import pytest
 
 from fake_host import FakeHost
-from mega_home.core import mkv_probe, recorder as rec, recorder_api, storage, video_spec
-from mega_home.core.video_pipeline import CameraPipeline
+from video_engine import mkv_probe, recorder as rec, recorder_api, storage, video_spec
+from video_engine.video_pipeline import CameraPipeline
 
 pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="нужны ffmpeg и ffprobe")
 

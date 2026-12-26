@@ -8,9 +8,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from mega_home.core import video_spec
-from mega_home.core.recorder_preview import PreviewTune
-from mega_home.core.video_reader import ReaderFds, ReaderSpec, reader_command, reader_plan
+from video_engine import video_spec
+from video_engine.recorder_preview import PreviewTune
+from video_engine.video_reader import ReaderFds, ReaderSpec, reader_command, reader_plan
 
 CACHE = Path("/dev/shm/mega_home_rec/onvif-aa")
 PREVIEW_ROOT = Path("/dev/shm/mega_home_preview/onvif-aa")

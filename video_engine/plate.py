@@ -19,11 +19,11 @@ from dataclasses import make_dataclass
 from pathlib import Path
 from typing import Any
 
-from . import native_nn, plate_ocr
+from . import native_nn, nn, plate_ocr
 from .nn import load_graph, run_graph
 
-DET_MODEL = Path(__file__).with_name("plate_det.npz")
-OCR_MODEL = Path(__file__).with_name("plate_ocr.npz")
+DET_MODEL = nn.model_path("plate_det.npz")
+OCR_MODEL = nn.model_path("plate_ocr.npz")
 
 _LAT_TO_CYR = plate_ocr.LAT_TO_CYR
 _LAT_SLOTS = plate_ocr.LAT_SLOTS
@@ -368,12 +368,14 @@ def recognize_jpeg(
     began = time.thread_time()
     full_img: Any = None
 
+    det_path = nn.resolve_model(DET_MODEL, "plate_det.npz")
+    ocr_path = nn.resolve_model(OCR_MODEL, "plate_ocr.npz")
     # Быстрый путь удержания: пока машина стоит в кадре, проверяем прежние рамки одним OCR без детектора.
     try:
-        if prev_plates and OCR_MODEL.is_file():
+        if prev_plates and ocr_path.is_file():
             full_img = _open_full(raw_jpeg)
             w, h = full_img.size
-            ocr_model = load_graph(np, OCR_MODEL)
+            ocr_model = load_graph(np, ocr_path)
             t_ocr = time.perf_counter()
             kept_out: list[dict[str, Any]] = []
             for prev_num, nbox in prev_plates:
@@ -397,7 +399,7 @@ def recognize_jpeg(
     except (OSError, ValueError):
         return {"plates": [], "boxOnly": [], "parkedBoxes": [], "detMs": 0.0, "ocrMs": 0.0, "spent": time.thread_time() - began}
 
-    det_model = load_graph(np, DET_MODEL)
+    det_model = load_graph(np, det_path)
     t_det = time.perf_counter()
     roi = _motion_roi(motion_boxes, float(cfg.motion_margin), float(cfg.roi_max_frac))
     if roi is not None:
@@ -439,7 +441,7 @@ def recognize_jpeg(
             continue
         norm_box = [round(float(box[0]) / w, 4), round(float(box[1]) / h, 4), round(float(bw) / w, 4), round(float(bh) / h, 4)]
         if (
-            bw < ocr_min_w or bh < float(cfg.min_plate_h) or not OCR_MODEL.is_file()
+            bw < ocr_min_w or bh < float(cfg.min_plate_h) or not ocr_path.is_file()
             or (motion_boxes is not None and not _overlaps_motion(norm_box, motion_boxes, float(cfg.motion_margin)))
             or (skip_ocr_boxes and any(_norm_iou(norm_box, sb) >= 0.70 for sb in skip_ocr_boxes))
             or ocr_runs >= cfg.max_plates
@@ -450,7 +452,7 @@ def recognize_jpeg(
         if full_img is None:
             full_img = _open_full(raw_jpeg)
         if ocr_model is None:
-            ocr_model = load_graph(np, OCR_MODEL)
+            ocr_model = load_graph(np, ocr_path)
         t_ocr = time.perf_counter()
         number, mean_sc, min_sc, slot_probs, quality = _ocr_box(np, ocr_model, full_img, box, cfg)
         ocr_ms += (time.perf_counter() - t_ocr) * 1000.0

@@ -10,10 +10,10 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from fake_host import FakeHost
-from mega_home.core import activity, services, storage, video_spec
-from mega_home.core import recorder as rec
-from mega_home.core.recorder_api import start_api
-from mega_home.core.video_pipeline import CameraPipeline
+from video_engine import activity, services, storage, video_spec
+from video_engine import recorder as rec
+from video_engine.recorder_api import start_api
+from video_engine.video_pipeline import CameraPipeline
 
 CAMERA = {
     "id": "cam",

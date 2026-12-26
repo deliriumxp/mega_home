@@ -22,11 +22,11 @@ from aiohttp.test_utils import TestClient, TestServer
 from fake_host import FakeHost
 import pytest
 
-from mega_home.core import recorder as rec
-from mega_home.core import recorder_damage, recorder_sink, services, storage, video_spec
-from mega_home.core.recorder_api import start_api
-from mega_home.core.recorder_index import SegmentIndex
-from mega_home.core.video_pipeline import CameraPipeline
+from video_engine import recorder as rec
+from video_engine import recorder_damage, recorder_sink, services, storage, video_spec
+from video_engine.recorder_api import start_api
+from video_engine.recorder_index import SegmentIndex
+from video_engine.video_pipeline import CameraPipeline
 
 
 @pytest.fixture(autouse=True)
@@ -306,7 +306,7 @@ def test_загрузка_индекса_одна_и_не_затирает_до�
     загрузка присваиванием затирала куски, добавленные записью после ЕЁ обхода. Обход один, `add` ждёт его."""
     import threading
 
-    from mega_home.core import recorder_index
+    from video_engine import recorder_index
 
     base = rec.epoch_of("20261023T120000")
     assert base is not None
@@ -360,7 +360,7 @@ def test_отказ_переноса_не_роняет_разбор_и_кусо�
 def test_нечитаемый_кусок_не_в_архив_а_отметкой(tmp_path: Path) -> None:
     """Кусок без единого кадра видео в архив не кладётся: сессия на нём вставала бы. На его месте — отметка
     «повреждено» в каталоге дня (лента жильца красит её красным), счётчик — в состоянии записи (дом 0.6.14+)."""
-    from mega_home.core import recorder_damage
+    from video_engine import recorder_damage
 
     if not shutil.which("ffprobe"):
         pytest.skip("нужен ffprobe")
@@ -383,7 +383,7 @@ def test_нечитаемый_кусок_не_в_архив_а_отметкой(
 
 def test_сброс_кэша_не_трогает_переносимый_кусок(tmp_path: Path) -> None:
     """Сброс кэша в памяти удалял самый старый кусок — тот самый, что переносился на медленное хранилище."""
-    from mega_home.core.recorder_cache import shed
+    from video_engine.recorder_cache import shed
 
     pieces = []
     for n in range(5):
@@ -496,7 +496,7 @@ def test_лимит_убирает_самые_старые_куски_а_не_с
 def test_служба_отдаёт_состояние_камер_с_часами_дома_только_менеджеру(tmp_path: Path) -> None:
     """.102, ночь на 2026-10-27: читатель камеры 8 ч крутил отказ, а менеджер молчал — состояние камер жило только в
     диагностике HA. `/state` — то же состояние записи с часами дома (по ним менеджер судит о свежести кадра)."""
-    from mega_home.core.recorder_api import _installer_only
+    from video_engine.recorder_api import _installer_only
 
     camera = _camera(tmp_path)
     recorder = camera.rec
@@ -558,7 +558,7 @@ def test_служба_отдаёт_дни_и_участки(tmp_path: Path) -> N
 
 
 def test_одна_проба_сегмента_и_застывший_звук(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from mega_home.core import recorder_api
+    from video_engine import recorder_api
 
     clip = tmp_path / "real.mkv"
     clip.write_bytes(b"hdr")
@@ -600,7 +600,7 @@ def test_одна_проба_сегмента_и_застывший_звук(tmp
 
 
 def test_кадр_учитывает_смещение_начала_видео(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from mega_home.core import recorder_api
+    from video_engine import recorder_api
 
     base = rec.epoch_of("20261023T120000")
     assert base is not None
@@ -662,7 +662,7 @@ def test_без_раздела_записи_нет(tmp_path: Path) -> None:
 def test_ключевой_кадр_до_метки(tmp_path: Path) -> None:
     """`inpoint` встаёт на ключевой кадр, а не между ними: копия потока всё равно начнётся с него, и
     `startMs` обязан назвать это время."""
-    from mega_home.core.recorder_api import _keyframe_before
+    from video_engine.recorder_api import _keyframe_before
 
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or not shutil.which("ffprobe"):
@@ -692,7 +692,7 @@ def test_ключевой_кадр_до_метки(tmp_path: Path) -> None:
 
 def test_звук_в_куске_по_его_пакетам(tmp_path: Path) -> None:
     """Сессия без звука, если пакетов звука в записи нет (`has_audio`): иначе ffmpeg ждал бы звук ~30 с."""
-    from mega_home.core.recorder_api import has_audio
+    from video_engine.recorder_api import has_audio
 
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or not shutil.which("ffprobe"):
@@ -721,7 +721,7 @@ def test_звук_в_куске_по_его_пакетам(tmp_path: Path) -> No
 def test_звук_с_застывшими_метками_не_годится_а_время_куска_от_видео(tmp_path: Path) -> None:
     """EYEPLUS «Гостиная» (.90.250, 2026-10-30): метки звука застыли, видео куска на 40 000 с позже первого звука.
     Такой звук — не звук (`has_audio`), а начало куска и ключевые кадры считаются от первого кадра видео."""
-    from mega_home.core.recorder_api import _keyframe_before, has_audio, video_start
+    from video_engine.recorder_api import _keyframe_before, has_audio, video_start
 
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or not shutil.which("ffprobe"):
@@ -749,7 +749,7 @@ def test_звук_с_застывшими_метками_не_годится_а_
 def test_ключевой_кадр_ищется_по_пакетам_без_декода(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Перемотка ждёт ответ: `frame=` заставлял ffprobe декодировать до 12 с видео — 2,5 с на кусок 720p
     (живой прогон сессии 2026-10-26), флаг ключевого кадра есть у пакета без декода."""
-    from mega_home.core import recorder_api
+    from video_engine import recorder_api
 
     seen: list[tuple] = []
 
@@ -868,7 +868,7 @@ def test_кусок_с_прыгнувшими_метками_не_ложится
 
 def test_предел_кэша_считается_по_месту_а_не_задан_числом() -> None:
     """Железо заранее неизвестно: нужное кэшу — из потока камеры, отдаваемое — из доступной памяти."""
-    from mega_home.core import recorder_cache as cache
+    from video_engine import recorder_cache as cache
 
     mb = 1024**2
     # Поток 0,5 МБ/с, кусок ждёт решения 30 с и переноса 30 с, запас на всплески ×3.
@@ -884,7 +884,7 @@ def test_предел_кэша_считается_по_месту_а_не_зад
 
 
 def test_доступная_память_берёт_меньшее_из_хоста_и_лимита(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from mega_home.core import recorder_cache as cache
+    from video_engine import recorder_cache as cache
 
     meminfo, cmax, ccur = tmp_path / "meminfo", tmp_path / "max", tmp_path / "current"
     meminfo.write_text("MemTotal: 8000000 kB\nMemAvailable:    2048000 kB\n")
@@ -907,7 +907,7 @@ def test_доступная_память_берёт_меньшее_из_хост
 
 
 def test_сброс_кэша_держит_предел_и_не_трогает_два_новых_куска(tmp_path: Path) -> None:
-    from mega_home.core import recorder_cache as cache
+    from video_engine import recorder_cache as cache
 
     for index in range(6):
         (tmp_path / f"2026102312{index:02d}00.mkv").write_bytes(b"x" * 1000)
@@ -922,7 +922,7 @@ def test_сброс_кэша_держит_предел_и_не_трогает_д
 
 def test_служба_открывает_двигает_и_закрывает_сессию(tmp_path: Path) -> None:
     """Контракт с бандлом: `POST /sessions`, `/seek`, `/pause`, `DELETE`; чужая сессия — 404 словами."""
-    from mega_home.core import recorder_session as rs
+    from video_engine import recorder_session as rs
 
     base = rec.epoch_of("20261023T120000")
     assert base is not None
@@ -995,7 +995,7 @@ def test_служба_открывает_двигает_и_закрывает_с
 
 
 def test_поток_сессии_закрыт_для_телефона() -> None:
-    from mega_home.core import recorder_api
+    from video_engine import recorder_api
 
     assert recorder_api._installer_only("path", "/sessions/abc.ts") is not None  # noqa: SLF001
     assert recorder_api._installer_only("path", "/sessions/abc/seek?at=1") is None  # noqa: SLF001
@@ -1052,7 +1052,7 @@ def test_spans_совпадает_со_склейкой_between(tmp_path: Path) 
 
 def test_atomic_move_и_перенос_через_разные_фс(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import errno
-    from mega_home.core import recorder_index
+    from video_engine import recorder_index
 
     src, dst = tmp_path / "a.mkv", tmp_path / "dir" / "b.mkv"
     dst.parent.mkdir(parents=True)
@@ -1102,7 +1102,7 @@ def test_collect_пропускает_обход_кэша_без_новых_ст
 
 
 def test_кэш_закрытых_суток_и_очистка_временных_списков(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from mega_home.core import activity, recorder_index
+    from video_engine import activity, recorder_index
 
     day = tmp_path / "cam" / "2020-01-01"
     recorder_damage.append(day, 1577836800.0, 1577836810.0)
@@ -1131,8 +1131,8 @@ def test_кэш_закрытых_суток_и_очистка_временных
 
 def test_конкурентный_кэш_проб_потокобезопасен(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from concurrent.futures import ThreadPoolExecutor
-    from mega_home.core import recorder_api
-    from mega_home.core.mkv_probe import SegmentProbe
+    from video_engine import recorder_api
+    from video_engine.mkv_probe import SegmentProbe
 
     files = []
     for i in range(20):
@@ -1237,7 +1237,7 @@ def test_уборка_возвращает_метрики_диска_и_срез
 
 
 def test_day_bundle_отдаёт_дни_участки_активность_и_превью_одним_запросом(tmp_path: Path) -> None:
-    from mega_home.core import activity
+    from video_engine import activity
 
     base = rec.epoch_of("20261023T120000")
     assert base is not None

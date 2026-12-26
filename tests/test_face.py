@@ -12,8 +12,8 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
-from mega_home.core import face, face_quality, recorder as rec, services, video_spec
-from mega_home.core.recorder_api import _installer_only, start_api
+from video_engine import face, face_quality, recorder as rec, services, video_spec
+from video_engine.recorder_api import _installer_only, start_api
 
 
 def _sharp_jpeg(w: int = 320, h: int = 240) -> bytes:
@@ -192,7 +192,7 @@ def test_битый_вектор_в_video_faces_не_роняет_раздел_�
 
 
 def test_recognize_jpeg_распознаёт_несколько_лиц_в_кадре_и_не_теряет_жильца_за_крупным_чужим(monkeypatch) -> None:
-    from mega_home.core import face
+    from video_engine import face
 
     raw = _sharp_jpeg(320, 240)
 
@@ -225,7 +225,7 @@ def test_recognize_jpeg_распознаёт_несколько_лиц_в_кад
 def test_конвейер_ведёт_независимые_датчики_нескольких_жильцов_и_дедупит_незнакомцев(monkeypatch) -> None:
     import asyncio
     from types import SimpleNamespace
-    from mega_home.core import face, video_pipeline
+    from video_engine import face, video_pipeline
 
     published: list[tuple[str, dict]] = []
     identified: list[str] = []
@@ -375,7 +375,7 @@ def test_эталоны_подготовлены_один_раз_и_сеть_л�
 
 def test_живые_рамки_отделены_от_удержания_датчика_и_имени(tmp_path: Path, monkeypatch) -> None:
     from types import SimpleNamespace
-    from mega_home.core import video_pipeline
+    from video_engine import video_pipeline
 
     plan = SimpleNamespace(id="onvif-aa", record=None, detect=SimpleNamespace(params={"person": {}, "face": {}}))
     pipe = video_pipeline.CameraPipeline(SimpleNamespace(publish=lambda *_a, **_kw: None), plan, tmp_path)
@@ -396,7 +396,7 @@ def test_живые_рамки_отделены_от_удержания_датч
 
 def test_отсев_мелких_лиц_до_эмбеддинга_и_мелких_незнакомцев_до_очереди(tmp_path: Path, monkeypatch) -> None:
     from types import SimpleNamespace
-    from mega_home.core import video_pipeline
+    from video_engine import video_pipeline
 
     seen_thr: list[float] = []
     loaded: list[Path] = []
@@ -432,7 +432,7 @@ def test_отсев_мелких_лиц_до_эмбеддинга_и_мелки�
 
 def test_параметры_детекции_лиц_управляются_данными_конфига(tmp_path: Path, monkeypatch) -> None:
     from types import SimpleNamespace
-    from mega_home.core import video_pipeline
+    from video_engine import video_pipeline
 
     tune = face.tune_of({
         "threshold": 0.42,
@@ -492,7 +492,7 @@ def test_параметры_детекции_лиц_управляются_да�
 
 def test_мелкие_лица_дают_рамку_без_эмбеддинга_а_поворот_головы_держит_имя(monkeypatch) -> None:
     from types import SimpleNamespace
-    from mega_home.core import video_pipeline
+    from video_engine import video_pipeline
 
     loaded: list[Path] = []
     pts = np.array([[10.0, 10.0]] * 5, dtype=np.float32)
@@ -542,7 +542,7 @@ def test_мелкие_лица_дают_рамку_без_эмбеддинга_�
 def test_автономные_лица_работают_по_второму_потоку_при_живом_просмотре_без_людей(tmp_path: Path, monkeypatch) -> None:
     from types import SimpleNamespace
     from fake_host import FakeHost
-    from mega_home.core import video_pipeline, video_spec
+    from video_engine import video_pipeline, video_spec
 
     buf = io.BytesIO()
     Image.new("RGB", (64, 64), (90, 90, 90)).save(buf, "JPEG")
@@ -713,7 +713,7 @@ def test_face_boxes_are_plain_python_floats_json_serializable(monkeypatch):
 
 def test_face_tune_принимает_max_hold_s_и_сохраняет_игнорирование_маски_движения() -> None:
     from types import SimpleNamespace
-    from mega_home.core import face_watch
+    from video_engine import face_watch
 
     mask = [[[0.0, 0.0], [1.0, 0.0], [1.0, 0.4], [0.0, 0.4]]]
     pipe = SimpleNamespace(
@@ -766,7 +766,7 @@ def test_embed_jpeg_использует_flip_tta_и_возвращает_кач
 
 def test_усреднение_векторов_по_треку_опознаёт_жильца_на_втором_кадре(tmp_path: Path) -> None:
     from types import SimpleNamespace
-    from mega_home.core import video_pipeline
+    from video_engine import video_pipeline
 
     ref = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
     # Два зашумлённых кадра: каждый отдельно даёт cos=0.40 (< threshold=0.43), а их среднее даёт cos=1.0!
@@ -820,7 +820,7 @@ def test_умеренный_поворот_и_средний_размер_лиц
 def test_face_watch_не_блокируется_на_медленном_hi_res_и_использует_sub() -> None:
     import asyncio
     from types import SimpleNamespace
-    from mega_home.core import face_watch
+    from video_engine import face_watch
 
     async def run() -> None:
         hi_calls = 0
@@ -860,7 +860,7 @@ def test_face_watch_не_блокируется_на_медленном_hi_res_�
 
 def test_лицо_не_отлетает_на_дальний_keepBox_не_удерживает_фон_и_пишет_сырой_трек_в_архив(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
-    from mega_home.core import live_boxes, video_pipeline
+    from video_engine import live_boxes, video_pipeline
 
     # 1) Масштабируемый BoxTracker и keep_named_boxes не перекидывают мелкую рамку лица в центр кадра.
     tr = live_boxes.BoxTracker()

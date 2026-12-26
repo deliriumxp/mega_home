@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
-from mega_home.core.latest_frame import MAX_BYTES, LatestFrame, pump, read_jpeg
+from video_engine.latest_frame import MAX_BYTES, LatestFrame, pump, read_jpeg
 
 JPEG_A = b"\xff\xd8" + b"A" * 50 + b"\xff\xd9"
 JPEG_B = b"\xff\xd8" + b"B" * 70 + b"\xff\xd9"

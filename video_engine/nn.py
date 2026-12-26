@@ -21,6 +21,29 @@ _cache_lock = threading.Lock()
 _load_lock = threading.Lock()
 _blas_limited = False
 _blas_calls = 0
+
+
+def model_path(name: str) -> Path:
+    """Путь к файлу модели `.npz`: `MEGA_MODELS_DIR` → `<repo>/models` → `<video_engine>`."""
+    env_dir = os.environ.get("MEGA_MODELS_DIR")
+    if env_dir:
+        cand = Path(env_dir) / name
+        if cand.is_file():
+            return cand
+    repo_models = Path(__file__).resolve().parent.parent / "models" / name
+    if repo_models.is_file():
+        return repo_models
+    return Path(__file__).resolve().parent / name
+
+
+def resolve_model(default: Path, name: str) -> Path:
+    """Учитывает динамическую смену `MEGA_MODELS_DIR`, сохраняя подмену константы в тестах."""
+    env_dir = os.environ.get("MEGA_MODELS_DIR")
+    if env_dir:
+        cand = Path(env_dir) / name
+        if cand.is_file():
+            return cand
+    return default
 _BLAS_SETTERS = (
     "scipy_openblas_set_num_threads64_",
     "scipy_openblas_set_num_threads32_",

@@ -10,8 +10,8 @@ import asyncio
 import numpy as np
 import pytest
 
-from mega_home.core import activity, host_load
-from mega_home.core import motion as mo
+from video_engine import activity, host_load
+from video_engine import motion as mo
 
 RNG = np.random.default_rng(7)
 SCENE = RNG.integers(40, 200, (mo.HEIGHT, mo.WIDTH)).astype(np.float32)
@@ -220,7 +220,7 @@ def test_петля_детекции_зовёт_запись_напрямую() 
 
 
 def test_битый_jpeg_кадр_не_роняет_детекцию_людей() -> None:
-    from mega_home.core import person
+    from video_engine import person
 
     model = person.load(np)
     found, decoded, people, _spent = mo._detect_objects(np, model, b"not-a-valid-jpeg", person.DEFAULT_CLASSES, [(10, 10, 80, 80)], 0, 0.2)  # noqa: SLF001
@@ -249,7 +249,7 @@ def test_битый_jpeg_кадр_не_роняет_детекцию_людей(
 def test_движение_вне_маски_включает_лица_без_публикации_и_детектора_людей(tmp_path) -> None:
     from types import SimpleNamespace
     from unittest.mock import Mock
-    from mega_home.core.video_pipeline import CameraPipeline
+    from video_engine.video_pipeline import CameraPipeline
 
     async def scenario():
         mask = [[[0, 0], [0.5, 0], [0.5, 1], [0, 1]]]
@@ -276,8 +276,8 @@ def test_движение_вне_маски_включает_лица_без_п�
 def test_живой_просмотр_держит_рамку_неподвижного_человека_и_не_прореживает_детектор(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
-    from mega_home.core import person as ps
-    from mega_home.core.video_pipeline import CameraPipeline
+    from video_engine import person as ps
+    from video_engine.video_pipeline import CameraPipeline
 
     # 1) Срок жизни рамки задаётся из конфига (по умолчанию 5 с) и переживает 3-секундный шаг.
     params = {"person": {"classes": {"person": [0]}, "boxTtlSec": 5, "liveWatchSec": 3}}
@@ -285,7 +285,7 @@ def test_живой_просмотр_держит_рамку_неподвижн�
     pipe = CameraPipeline(SimpleNamespace(publish=Mock()), plan, tmp_path)
     pipe._person_active = True
     now_t = [100.0]
-    monkeypatch.setattr("mega_home.core.video_pipeline.time.monotonic", lambda: now_t[0])
+    monkeypatch.setattr("video_engine.video_pipeline.time.monotonic", lambda: now_t[0])
     pipe.person_boxes([(10.0, 10.0, 80.0, 90.0)])
     now_t[0] = 104.0
     # Пассивный опрос (`watch=False`, например из `ops.states`) не должен будить `_live_until`.
@@ -341,7 +341,7 @@ def test_живой_просмотр_держит_рамку_неподвижн�
 
 
 def test_присутствие_людей_животных_и_машин_переживает_остановку_движения(monkeypatch):
-    from mega_home.core import person as ps
+    from video_engine import person as ps
 
     seen_calls: list[tuple[set[str], Any]] = []
     present_in_frame = [{"vehicle": (0.9, (10.0, 10.0, 80.0, 90.0)), "animal": (0.85, (10.0, 10.0, 50.0, 60.0))}]
@@ -381,7 +381,7 @@ def test_присутствие_людей_животных_и_машин_пер
 
 
 def test_кадры_повторы_не_вешают_таймауты_движения_и_объектов():
-    from mega_home.core import person as ps
+    from video_engine import person as ps
 
     async def scenario():
         now = asyncio.get_running_loop().time()
@@ -408,11 +408,11 @@ def test_кадры_повторы_не_вешают_таймауты_движе
 def test_удержание_рамки_переживает_единичный_пропуск_и_ожидает_крупный_кадр(tmp_path, monkeypatch) -> None:
     from types import SimpleNamespace
     from unittest.mock import Mock
-    from mega_home.core import person as ps
-    from mega_home.core.video_pipeline import CameraPipeline
+    from video_engine import person as ps
+    from video_engine.video_pipeline import CameraPipeline
 
     t_mono = [100.0]
-    monkeypatch.setattr("mega_home.core.video_pipeline.time.monotonic", lambda: t_mono[0])
+    monkeypatch.setattr("video_engine.video_pipeline.time.monotonic", lambda: t_mono[0])
     params = {"person": {"classes": {"person": [0]}, "boxHoldSec": 1.6, "boxTtlSec": 7.0}}
     plan = SimpleNamespace(id="room", streams={}, detect=SimpleNamespace(params=params), record=None)
     pipe = CameraPipeline(SimpleNamespace(publish=Mock()), plan, tmp_path)
@@ -456,8 +456,8 @@ def test_длинный_опрос_live_detect_просыпается_мгнов
     from unittest.mock import Mock
     from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer
-    from mega_home.core import recorder_events_api
-    from mega_home.core.video_pipeline import CameraPipeline
+    from video_engine import recorder_events_api
+    from video_engine.video_pipeline import CameraPipeline
 
     plan = SimpleNamespace(id="cam1", streams={}, detect=SimpleNamespace(params={"person": {"classes": {"person": [0]}}}), record=None)
     pipe = CameraPipeline(SimpleNamespace(publish=Mock()), plan, tmp_path)
@@ -487,7 +487,7 @@ def test_длинный_опрос_live_detect_просыпается_мгнов
 
 
 def test_долгое_пустое_движение_разрежает_проверку_людей_и_сбрасывается_на_rising() -> None:
-    from mega_home.core import person as ps
+    from video_engine import person as ps
 
     watching = [False]
     watch = ps.PersonWatch(every=0.5, threshold=0.5, frames=2, hold=30.0)
