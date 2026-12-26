@@ -339,20 +339,46 @@ def detect_objects(
     if not classes:
         return {}, None
     mw, mh = int(model["width"]), int(model["height"])
-    src, w_px, h_px, is_pil = open_frame(frame, target_size=None if roi is not None else (mw, mh))
-    full_src = None if ((is_pil and (src.width != w_px or src.height != h_px)) or (not is_pil and (src.shape[1] != w_px or src.shape[0] != h_px))) else src
     rx0 = ry0 = 0
-    rx1, ry1 = w_px, h_px
-    det_src, det_w, det_h = src, w_px, h_px
-    if roi is not None:
+    rx1 = ry1 = 0
+    det_src: Any = None
+    det_w = det_h = 0
+    full_src: Any = None
+    is_pil = False
+    cropped_fast = False
+    if roi is not None and hasattr(frame, "reformat_crop_rgb"):
+        w_px, h_px = int(frame.width), int(frame.height)
+        rx1, ry1 = w_px, h_px
         cx0 = max(0, min(w_px - 1, int(round(roi[0] * w_px))))
         cy0 = max(0, min(h_px - 1, int(round(roi[1] * h_px))))
         cx1 = max(cx0 + 1, min(w_px, int(round(roi[2] * w_px))))
         cy1 = max(cy0 + 1, min(h_px, int(round(roi[3] * h_px))))
         if cx1 - cx0 >= 32 and cy1 - cy0 >= 32 and (cx0 > 0 or cy0 > 0 or cx1 < w_px or cy1 < h_px):
-            rx0, ry0, rx1, ry1 = cx0, cy0, cx1, cy1
-            det_w, det_h = cx1 - cx0, cy1 - cy0
-            det_src = src.crop((cx0, cy0, cx1, cy1)) if is_pil else np.ascontiguousarray(src[cy0:cy1, cx0:cx1])
+            ew0, eh0 = (cx0 // 2) * 2, (cy0 // 2) * 2
+            ew1, eh1 = min(w_px, ((cx1 + 1) // 2) * 2), min(h_px, ((cy1 + 1) // 2) * 2)
+            rw, rh = max(1, ew1 - ew0), max(1, eh1 - eh0)
+            sc = min(mw / rw, mh / rh)
+            nw, nh = max(1, min(mw, int(round(rw * sc)))), max(1, min(mh, int(round(rh * sc))))
+            res_crop = frame.reformat_crop_rgb(cx0, cy0, cx1, cy1, nw, nh)
+            if res_crop is not None:
+                det_src, rx0, ry0, rx1, ry1 = res_crop
+                det_w, det_h = rx1 - rx0, ry1 - ry0
+                cropped_fast = True
+    if not cropped_fast:
+        src, w_px, h_px, is_pil = open_frame(frame, target_size=None if roi is not None else (mw, mh))
+        full_src = None if ((is_pil and (src.width != w_px or src.height != h_px)) or (not is_pil and (src.shape[1] != w_px or src.shape[0] != h_px))) else src
+        rx0 = ry0 = 0
+        rx1, ry1 = w_px, h_px
+        det_src, det_w, det_h = src, w_px, h_px
+        if roi is not None:
+            cx0 = max(0, min(w_px - 1, int(round(roi[0] * w_px))))
+            cy0 = max(0, min(h_px - 1, int(round(roi[1] * h_px))))
+            cx1 = max(cx0 + 1, min(w_px, int(round(roi[2] * w_px))))
+            cy1 = max(cy0 + 1, min(h_px, int(round(roi[3] * h_px))))
+            if cx1 - cx0 >= 32 and cy1 - cy0 >= 32 and (cx0 > 0 or cy0 > 0 or cx1 < w_px or cy1 < h_px):
+                rx0, ry0, rx1, ry1 = cx0, cy0, cx1, cy1
+                det_w, det_h = cx1 - cx0, cy1 - cy0
+                det_src = src.crop((cx0, cy0, cx1, cy1)) if is_pil else np.ascontiguousarray(src[cy0:cy1, cx0:cx1])
     inp, scale, pad_x, pad_y = _prepare_input(np, det_src, det_w, det_h, is_pil, mw, mh)
     heads = nn.run_graph(np, model["graph"], inp)
     strides = model["graph"].get("strides") or (8, 16, 32)

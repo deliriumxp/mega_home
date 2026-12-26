@@ -167,15 +167,21 @@ class PlaybackSessions:
                 if seq != session.seek_seq:
                     return at_s
                 raise LookupError("записи у этого момента нет")
-            if seq != session.seek_seq:
-                await self.rec.env.run(planned.playlist.unlink, True)
-                return planned.at_s
-            # ⚠ Прежняя подача становится чужой и только потом гаснет её ffmpeg: иначе она видит его смерть
-            # обрывом посреди списка, переписывает список СТАРЫМ местом и заводит свой процесс поверх нового
-            # (живой прогон 2026-10-26: картинка нового места через 3 с вместо 0,5).
-            await self._retire(session)
-            session.touched, session.paused = clock(), False
-            start = await self._commit(session, planned)
+            committed = False
+            try:
+                if seq != session.seek_seq:
+                    return planned.at_s
+                # ⚠ Прежняя подача становится чужой и только потом гаснет её ffmpeg: иначе она видит его смерть
+                # обрывом посреди списка, переписывает список СТАРЫМ местом и заводит свой процесс поверх нового
+                # (живой прогон 2026-10-26: картинка нового места через 3 с вместо 0,5).
+                await self._retire(session)
+                session.touched, session.paused = clock(), False
+                start = await self._commit(session, planned)
+                committed = True
+            finally:
+                if not committed and session.playlist != planned.playlist:
+                    with contextlib.suppress(OSError):
+                        planned.playlist.unlink(missing_ok=True)
             if session.reader is not None:
                 session.fresh.clear()
                 waiter = session.fresh

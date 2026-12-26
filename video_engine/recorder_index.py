@@ -194,11 +194,12 @@ def _scan_day_extras(folder: Path) -> tuple[int, int]:
 
 
 class _Day:
-    __slots__ = ("begins", "lengths", "video_size", "preview_size", "other_size", "sized")
+    __slots__ = ("begins", "lengths", "total_ms", "video_size", "preview_size", "other_size", "sized")
 
     def __init__(self, sized: bool = True) -> None:
         self.begins: array[float] = array("d")
         self.lengths: array[int] = array("I")
+        self.total_ms = 0
         self.video_size = 0
         self.preview_size = 0
         self.other_size = 0
@@ -241,8 +242,10 @@ class SegmentIndex:
             else:
                 pieces, video_size = scan_day(folder), 0
             for begin, length, _path in pieces:
+                lms = length_ms(length)
                 day.begins.append(begin)
-                day.lengths.append(length_ms(length))
+                day.lengths.append(lms)
+                day.total_ms += lms
             if sizes and len(day.begins):
                 day.video_size = video_size
                 day.preview_size, day.other_size = _scan_day_extras(folder)
@@ -268,10 +271,12 @@ class SegmentIndex:
             day = self._days.setdefault(name, _Day(sized=True))
             at = bisect_left(day.begins, begin)
             if at < len(day.begins) and day.begins[at] == begin:
+                day.total_ms = max(day.total_ms + ms - day.lengths[at], 0)
                 day.lengths[at] = ms
             else:
                 day.begins.insert(at, begin)
                 day.lengths.insert(at, ms)
+                day.total_ms += ms
             day.video_size += size
         return self._path(name, begin, ms)
 
@@ -373,6 +378,7 @@ class SegmentIndex:
                 return None
             at = bisect_left(day.begins, begin)
             if at < len(day.begins) and day.begins[at] == begin:
+                day.total_ms = max(day.total_ms - day.lengths[at], 0)
                 del day.begins[at]
                 del day.lengths[at]
                 day.video_size = max(day.video_size - size, 0)
@@ -395,6 +401,7 @@ class SegmentIndex:
                 begins = [b for b, _ in pairs]
                 n = len(begins)
                 if n <= len(day.begins) and list(day.begins[:n]) == begins:
+                    day.total_ms = max(day.total_ms - sum(day.lengths[:n]), 0)
                     del day.begins[:n]
                     del day.lengths[:n]
                     day.video_size = max(day.video_size - sum(s for _, s in pairs), 0)
@@ -402,6 +409,7 @@ class SegmentIndex:
                     for begin, size in pairs:
                         at = bisect_left(day.begins, begin)
                         if at < len(day.begins) and day.begins[at] == begin:
+                            day.total_ms = max(day.total_ms - day.lengths[at], 0)
                             del day.begins[at]
                             del day.lengths[at]
                             day.video_size = max(day.video_size - size, 0)
@@ -474,7 +482,7 @@ class SegmentIndex:
             for name, day in sorted(self._days.items()):
                 if not day.begins:
                     continue
-                day_ms = sum(day.lengths)
+                day_ms = day.total_ms
                 d_first = day.begins[0]
                 d_last = day.begins[-1] + day.lengths[-1] / 1000.0
                 if first is None or d_first < first:

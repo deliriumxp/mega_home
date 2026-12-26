@@ -91,7 +91,7 @@ def embed_pil(np: Any, model: dict[str, Any], crop_img: Any) -> tuple[Any, float
     in_h = int(norm.get("h") or 128)
     mean = np.asarray(norm.get("mean") or _DEFAULT_MEAN, dtype=np.float32).reshape(3, 1, 1)
     std = np.asarray(norm.get("std") or _DEFAULT_STD, dtype=np.float32).reshape(3, 1, 1)
-    resized = crop_img.resize((in_w, in_h), getattr(Image, "Resampling", Image).BILINEAR)
+    resized = crop_img if crop_img.size == (in_w, in_h) else crop_img.resize((in_w, in_h), getattr(Image, "Resampling", Image).BILINEAR)
     arr = np.asarray(resized, dtype=np.float32).transpose(2, 0, 1)
     arr = (arr - mean) / std
     t0 = time.perf_counter()
@@ -214,23 +214,46 @@ def evaluate_jpeg(
         return {"results": [], "spent": 0.0}
     from PIL import Image  # noqa: PLC0415
 
-    t0 = time.perf_counter()
-    try:
-        if hasattr(raw_jpeg, "reformat_rgb"):
-            img = Image.fromarray(raw_jpeg.reformat_rgb(int(raw_jpeg.width), int(raw_jpeg.height)), mode="RGB")
-        elif not isinstance(raw_jpeg, (bytes, bytearray)) and hasattr(raw_jpeg, "size"):
-            img = raw_jpeg
-        else:
-            img = Image.open(io.BytesIO(raw_jpeg)).convert("RGB")
-    except Exception:  # noqa: BLE001
-        return {"results": [], "spent": 0.0}
+    t0 = time.thread_time()
     model = load(np)
+    norm = model.get("norm") if isinstance(model.get("norm"), dict) else {}
+    in_w = int(norm.get("w") or 128)
+    in_h = int(norm.get("h") or 128)
+    img: Any = None
+    use_av_crop = hasattr(raw_jpeg, "reformat_crop_rgb")
+    if not use_av_crop:
+        try:
+            if hasattr(raw_jpeg, "reformat_rgb"):
+                img = Image.fromarray(raw_jpeg.reformat_rgb(int(raw_jpeg.width), int(raw_jpeg.height)), mode="RGB")
+            elif not isinstance(raw_jpeg, (bytes, bytearray)) and hasattr(raw_jpeg, "size"):
+                img = raw_jpeg
+            else:
+                img = Image.open(io.BytesIO(raw_jpeg)).convert("RGB")
+        except Exception:  # noqa: BLE001
+            return {"results": [], "spent": 0.0}
     results: list[dict[str, Any]] = []
     for obj in objects:
-        crop = _crop_rgb(img, obj["box"])
+        crop = None
+        if use_av_crop:
+            fw, fh = int(raw_jpeg.width), int(raw_jpeg.height)
+            x, y, w, h = obj["box"]
+            x0 = max(0, min(fw - 1, int(round(x * fw))))
+            y0 = max(0, min(fh - 1, int(round(y * fh))))
+            x1 = max(x0 + 1, min(fw, int(round((x + w) * fw))))
+            y1 = max(y0 + 1, min(fh, int(round((y + h) * fh))))
+            cropped = raw_jpeg.reformat_crop_rgb(x0, y0, x1, y1, in_w, in_h)
+            if cropped is not None:
+                crop = Image.fromarray(cropped[0], mode="RGB")
+        if crop is None:
+            if img is None:
+                try:
+                    img = Image.fromarray(raw_jpeg.reformat_rgb(int(raw_jpeg.width), int(raw_jpeg.height)), mode="RGB")
+                except Exception:  # noqa: BLE001
+                    return {"results": [], "spent": 0.0}
+            crop = _crop_rgb(img, obj["box"])
         vec, _ms = embed_pil(np, model, crop)
         thr = obj["threshold"] if obj["threshold"] is not None else default_threshold
         mrg = obj["margin"] if obj["margin"] is not None else default_margin
         sc = score_vector(np, vec, obj["pos"], obj["neg"], thr, mrg)
         results.append({"id": obj["id"], "name": obj["name"], **sc})
-    return {"results": results, "spent": time.perf_counter() - t0}
+    return {"results": results, "spent": time.thread_time() - t0}

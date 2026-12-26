@@ -38,9 +38,11 @@ class InferenceBudget:
         self._executor = ThreadPoolExecutor(max_workers=self.capacity, thread_name_prefix="nn")
         self._in_flight = 0
         self._live_in_flight = 0
+        self._high_in_flight = 0
         self._bg_in_flight = 0
         self._seq = 0
-        self._waiters: list[tuple[int, int, asyncio.Future[None]]] = []
+        self._waiters: list[tuple[int, int, tuple[str, str] | None, asyncio.Future[None]]] = []
+        self._bg_pending: dict[tuple[str, str], asyncio.Future[None]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
 
@@ -49,15 +51,17 @@ class InferenceBudget:
         if self._loop is not loop:
             # На случай повторного использования между тестами/циклами сбрасываем мёртвых ожидающих.
             self._waiters.clear()
+            self._bg_pending.clear()
             self._in_flight = 0
             self._live_in_flight = 0
+            self._high_in_flight = 0
             self._bg_in_flight = 0
             self._loop = loop
         return loop
 
-    def _has_live_waiter(self) -> bool:
-        for prio, _seq, fut in self._waiters:
-            if not fut.done() and prio <= PRIO_LIVE:
+    def _has_higher_waiter(self, priority: int) -> bool:
+        for prio, _seq, _key, fut in self._waiters:
+            if not fut.done() and prio < priority:
                 return True
         return False
 
@@ -66,17 +70,19 @@ class InferenceBudget:
             return False
         if priority <= PRIO_LIVE:
             return True
-        if not ignoring_head and self._has_live_waiter():
+        if not ignoring_head and self._has_higher_waiter(priority):
             return False
         if self._live_in_flight > 0:
             # При активном живом просмотре оставляем минимум один слот свободным под следующий live-кадр.
-            return self._bg_in_flight < max(1, self.capacity - 1) if self.capacity > 1 else False
+            return (self._high_in_flight + self._bg_in_flight) < max(1, self.capacity - 1) if self.capacity > 1 else False
         return True
 
     def _enter(self, priority: int) -> None:
         self._in_flight += 1
         if priority <= PRIO_LIVE:
             self._live_in_flight += 1
+        elif priority == PRIO_HIGH:
+            self._high_in_flight += 1
         else:
             self._bg_in_flight += 1
 
@@ -84,6 +90,8 @@ class InferenceBudget:
         self._in_flight = max(0, self._in_flight - 1)
         if priority <= PRIO_LIVE:
             self._live_in_flight = max(0, self._live_in_flight - 1)
+        elif priority == PRIO_HIGH:
+            self._high_in_flight = max(0, self._high_in_flight - 1)
         else:
             self._bg_in_flight = max(0, self._bg_in_flight - 1)
         self._dispatch()
@@ -91,35 +99,49 @@ class InferenceBudget:
     def _dispatch(self) -> None:
         if not self._waiters:
             return
-        deferred: list[tuple[int, int, asyncio.Future[None]]] = []
+        deferred: list[tuple[int, int, tuple[str, str] | None, asyncio.Future[None]]] = []
         while self._waiters and self._in_flight < self.capacity:
-            prio, seq, fut = heapq.heappop(self._waiters)
+            prio, seq, key, fut = heapq.heappop(self._waiters)
             if fut.done():
+                if key is not None and self._bg_pending.get(key) is fut:
+                    self._bg_pending.pop(key, None)
                 continue
             if self._can_start(prio, ignoring_head=True):
+                if key is not None and self._bg_pending.get(key) is fut:
+                    self._bg_pending.pop(key, None)
                 self._enter(prio)
                 fut.set_result(None)
             else:
-                deferred.append((prio, seq, fut))
-                if prio <= PRIO_LIVE:
+                deferred.append((prio, seq, key, fut))
+                if prio <= PRIO_HIGH:
                     break
         for item in deferred:
             heapq.heappush(self._waiters, item)
 
-    async def acquire(self, priority: int = PRIO_BG) -> None:
+    async def acquire(self, priority: int = PRIO_BG, *, key: tuple[str, str] | None = None) -> bool:
         loop = self._bind_loop()
+        dedup_key = key if (priority >= PRIO_BG and key is not None) else None
+        if dedup_key is not None:
+            existing = self._bg_pending.get(dedup_key)
+            if existing is not None and not existing.done():
+                return False
         if not self._waiters and self._can_start(priority):
             self._enter(priority)
-            return
-        if not self._has_live_waiter() and priority <= PRIO_LIVE and self._can_start(priority):
+            return True
+        if priority <= PRIO_HIGH and not self._has_higher_waiter(priority) and self._can_start(priority):
             self._enter(priority)
-            return
+            return True
         self._seq += 1
         fut: asyncio.Future[None] = loop.create_future()
-        heapq.heappush(self._waiters, (priority, self._seq, fut))
+        if dedup_key is not None:
+            self._bg_pending[dedup_key] = fut
+        heapq.heappush(self._waiters, (priority, self._seq, dedup_key, fut))
         try:
             await fut
+            return True
         except BaseException:
+            if dedup_key is not None and self._bg_pending.get(dedup_key) is fut:
+                self._bg_pending.pop(dedup_key, None)
             if not fut.done():
                 fut.cancel()
             elif not fut.cancelled():
@@ -133,12 +155,13 @@ class InferenceBudget:
         self._leave(priority)
 
     @asynccontextmanager
-    async def slot(self, priority: int = PRIO_BG) -> AsyncIterator[None]:
-        await self.acquire(priority)
+    async def slot(self, priority: int = PRIO_BG, *, key: tuple[str, str] | None = None) -> AsyncIterator[bool]:
+        acquired = await self.acquire(priority, key=key)
         try:
-            yield
+            yield acquired
         finally:
-            self.release(priority)
+            if acquired:
+                self.release(priority)
 
     async def run(self, func: Callable[..., T], *args: Any, priority: int = PRIO_BG) -> T:
         loop = asyncio.get_running_loop()
@@ -161,18 +184,20 @@ async def acquire_slot(
     rec: Any,
     priority: int = PRIO_BG,
     fallback_sem: Any = None,
-) -> AsyncIterator[None]:
+    *,
+    key: tuple[str, str] | None = None,
+) -> AsyncIterator[bool]:
     """Взять приоритетный слот `rec.inference_budget` (или legacy-семафор в простых тестовых заглушках)."""
     budget: InferenceBudget | None = getattr(rec, "inference_budget", None)
     if budget is not None:
-        async with budget.slot(priority):
-            yield
+        async with budget.slot(priority, key=key) as acquired:
+            yield acquired
         return
     if fallback_sem is not None:
         async with fallback_sem:
-            yield
+            yield True
         return
-    yield
+    yield True
 
 
 async def run_nn(rec: Any, func: Callable[..., T], *args: Any) -> T:

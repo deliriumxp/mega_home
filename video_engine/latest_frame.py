@@ -55,10 +55,12 @@ class LatestFrame:
 
     def put_lazy(self, encode: Callable[[], bytes]) -> None:
         """Записать ленивый кадр: сжимается в JPEG только при реальном чтении `jpeg()`."""
+        self._raw_last = None
         self._lazy = (encode, time.time())
 
     def put_raw(self, decode: Callable[[], object]) -> None:
         """Записать ленивый сырой кадр RGB: читается без лишнего сжатия/декода JPEG."""
+        self._last = None
         self._raw_lazy = (decode, time.time())
 
     def clear_lazy(self) -> None:
