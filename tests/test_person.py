@@ -594,3 +594,34 @@ def test_сопоставление_классов_coco80_в_11_классову
     monkeypatch.setattr(person.nn, "run_graph", lambda *_a: [head2])
     found2, _ = person.detect_objects(np, model, frame, parsed, threshold=0.5)
     assert "vehicle" in found2 and "bag" in found2 and "fire" in found2 and "smoke" in found2
+
+
+def test_keep_labels_не_пропускает_новый_статичный_объект_вне_движения_и_прошлых_рамок(monkeypatch) -> None:
+    """Пока один человек активен (`keep_labels`), статичный ложный объект (ёлка) в другой части кадра
+    без движения и без совпадения с `prev_boxes` не должен подхватываться ни по движению, ни на тихой сверке."""
+    head = np.zeros((85, 6, 10), dtype=np.float32)
+    # 1) Реальный человек слева (x=64, box 48..80) и 2) статичная ёлка справа (x=256, box 240..272) с высоким score.
+    head[4, 2, 2], head[5, 2, 2] = 0.85, 1.0
+    head[4, 2, 8], head[5, 2, 8] = 0.92, 1.0
+    monkeypatch.setattr(person.nn, "run_graph", lambda *_: [head])
+    model = {"graph": {"strides": (32,)}, "width": 320, "height": 192}
+    frame = np.zeros((192, 320, 3), dtype=np.uint8)
+    prev_left = ((48.0, 48.0, 80.0, 80.0),)
+
+    # Движение было только в верхнем левом углу — ёлка справа не перекрывает ни движение, ни prev_boxes.
+    people_m: list = []
+    found_m, _ = person.detect_objects(
+        np, model, frame, threshold=0.5, motion_boxes=[(0, 0, 32, 32)],
+        people=people_m, keep_labels=frozenset({"person"}), prev_boxes={"person": prev_left},
+    )
+    assert "person" in found_m and found_m["person"][1] == (48.0, 48.0, 80.0, 80.0)
+    assert people_m == [(48.0, 48.0, 80.0, 80.0)]
+
+    # Тихая фоновая сверка (`motion_boxes=None, people_all=False`): удерживается только прежняя рамка, не ёлка.
+    people_idle: list = []
+    found_idle, _ = person.detect_objects(
+        np, model, frame, threshold=0.5, motion_boxes=None,
+        people=people_idle, people_all=False, keep_labels=frozenset({"person"}), prev_boxes={"person": prev_left},
+    )
+    assert "person" in found_idle and found_idle["person"][1] == (48.0, 48.0, 80.0, 80.0)
+    assert people_idle == [(48.0, 48.0, 80.0, 80.0)]

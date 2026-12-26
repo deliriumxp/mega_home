@@ -59,7 +59,8 @@ class BoxTracker:
             for pi, (pb, _) in enumerate(alive):
                 iou = box_iou(pb, nb)
                 dist = center_dist(pb, nb)
-                if iou >= 0.15 or box_iomin(pb, nb) >= 0.55 or dist <= 0.28:
+                max_dist = min(0.28, max(pb[2], pb[3], nb[2], nb[3], 0.04) * 1.6)
+                if iou >= 0.15 or box_iomin(pb, nb) >= 0.55 or dist <= max_dist:
                     pairs.append((iou, -dist, pi, ni))
         pairs.sort(reverse=True)
         used_p: set[int] = set()
@@ -80,7 +81,12 @@ class BoxTracker:
         for pi, (pb, seen_at) in enumerate(alive):
             if pi in matched_slots:
                 updated.append((matched_slots[pi], now))
-            elif not any(box_iou(pb, fb) >= 0.28 or box_iomin(pb, fb) >= 0.55 or center_dist(pb, fb) <= 0.14 for fb in fresh):
+            elif not any(
+                box_iou(pb, fb) >= 0.28
+                or box_iomin(pb, fb) >= 0.55
+                or center_dist(pb, fb) <= min(0.14, max(pb[2], pb[3], fb[2], fb[3], 0.04) * 1.1)
+                for fb in fresh
+            ):
                 updated.append((pb, seen_at))
         for ni, nb in enumerate(clean):
             if ni not in used_n:
@@ -130,7 +136,8 @@ def keep_named_boxes(
                 continue
             iou = box_iou(prev, cand)
             dist = center_dist(prev, cand)
-            if iou >= 0.15 or dist <= 0.18:
+            max_dist = min(0.18, max(prev[2], prev[3], cand[2], cand[3], 0.04) * 1.6)
+            if iou >= 0.15 or dist <= max_dist:
                 key = (iou, -dist)
                 if key > best_key:
                     best_key = key

@@ -21,6 +21,11 @@ def _face_cfg(params: dict[str, Any]) -> dict[str, Any] | None:
     return cfg if isinstance(cfg, dict) else None
 
 
+def _box_near(a: list[float], b: list[float], pad_x: float, pad_y: float) -> bool:
+    px, py = max(b[2] * pad_x, 0.06), max(b[3] * pad_y, 0.05)
+    return a[0] < b[0] + b[2] + px and a[0] + a[2] > b[0] - px and a[1] < b[1] + b[3] + py and a[1] + a[3] > b[1] - py
+
+
 class FaceWatch:
     def __init__(self, pipe: CameraPipeline) -> None:
         self.pipe = pipe
@@ -36,6 +41,9 @@ class FaceWatch:
         self.until = 0.0
         self._live_until = 0.0
         self._motion_at = -1e9
+        self._motion_boxes: list[tuple[float, list[list[float]]]] = []
+        self._strong_boxes: list[tuple[list[float], float]] = []
+        self._had_raw_boxes = False
         self._tracker = BoxTracker()
         self.names: dict[str, str] = {}
         self.boxes: dict[str, list[float]] = {}
@@ -59,11 +67,15 @@ class FaceWatch:
         if self.task is None:
             self.task = asyncio.create_task(self._run(now, self.tune))
 
-    def pulse(self) -> None:
+    def pulse(self, boxes: list[list[float]] | None = None) -> None:
         if self.tune is None:
             return
         now = asyncio.get_running_loop().time()
         self._motion_at = now
+        if boxes:
+            cutoff = now - 2.0
+            self._motion_boxes = [(t, bs) for t, bs in self._motion_boxes if t >= cutoff]
+            self._motion_boxes.append((now, boxes))
         self._wake(now)
 
     def watch(self, live_until: float) -> None:
@@ -95,13 +107,17 @@ class FaceWatch:
         remaining = {"name": ", ".join(self.names.values())} if self.names else {"empty": True}
         self.pipe.emit("face", {"face": "stop", "personId": pid, **remaining}, None)
 
-    def _note_analytics(self, at_s: float) -> None:
+    def _note_analytics(
+        self, at_s: float, raw_boxes: list[list[float]] | None = None, raw_named: dict[str, list[float]] | None = None,
+    ) -> None:
         fn = getattr(self.pipe, "note_face_analytics", None)
         if fn is None:
             return
+        boxes = raw_boxes if raw_boxes is not None else self.live_boxes()
+        named = raw_named if raw_named is not None else self.boxes
         fn(
-            self.live_boxes(),
-            [{"id": pid, "name": name, "box": self.boxes.get(pid)} for pid, name in self.names.items()],
+            boxes,
+            [{"id": pid, "name": name, "box": named.get(pid)} for pid, name in self.names.items() if named.get(pid)],
             at_s,
         )
 
@@ -160,8 +176,11 @@ class FaceWatch:
         self._scores.clear()
         self._vec_lists.clear()
         self._vec_tracks.clear()
-        if self._tracker.clear() or had_names:
-            self._note_analytics(time.time())
+        self._motion_boxes.clear()
+        self._strong_boxes.clear()
+        had_raw, self._had_raw_boxes = self._had_raw_boxes, False
+        if self._tracker.clear() or had_names or had_raw:
+            self._note_analytics(time.time(), [], {})
             self._notify_live()
 
     def live_boxes(self) -> list[list[float]]:
@@ -305,19 +324,40 @@ class FaceWatch:
         prev_names = tuple(self.names.items())
         matched_named: dict[str, list[float]] = {}
         visible_new: list[list[float]] = []
+        strong_new: list[list[float]] = []
+        use_ctx = bool(getattr(self.pipe, "_people_enabled", False) or getattr(getattr(self.pipe, "poses", None), "bg_enabled", False))
+        body_boxes: list[list[float]] = []
+        motion_boxes: list[list[float]] = []
+        if use_ctx:
+            rp = getattr(self.pipe, "recent_person_boxes", None)
+            if rp is not None:
+                body_boxes.extend(rp(5.0) or ())
+            pw = getattr(self.pipe, "poses", None)
+            if pw is not None and getattr(pw, "bg_enabled", False):
+                body_boxes.extend(it["box"] for it in pw.live_items() if it.get("box"))
+            cutoff = now - 2.0
+            self._motion_boxes = [(t, bs) for t, bs in self._motion_boxes if t >= cutoff]
+            for _, bs in self._motion_boxes:
+                motion_boxes.extend(bs)
+
+        def _has_ctx(box: list[float]) -> bool:
+            return (
+                not use_ctx
+                or any(_box_near(box, b, 0.25, 0.20) for b in body_boxes)
+                or any(_box_near(box, m, 0.25, 0.25) for m in motion_boxes)
+            )
 
         for item in result.get("faces") or ():
             item["detMs"] = float(result.get("detMs") or 0)
             item["recMs"] = float(result.get("recMs") or 0)
             vec = np.asarray(item["vector"], dtype=np.float32)
             info = item["face"]
-            if info.get("box"):
-                visible_new.append(info["box"])
+            box = info.get("box")
             q_weight = float((item.get("quality") or {}).get("weight", 1.0))
             sample_cnt = 1
             match = item.get("match")
             if not item.get("reused"):
-                vec, sample_cnt = self._blend_track(np, info.get("box"), vec, q_weight, now, tune)
+                vec, sample_cnt = self._blend_track(np, box, vec, q_weight, now, tune)
                 if sample_cnt > 1 and profiles:
                     avg_match, avg_sim = face_quality.match_profiles(np, vec, profiles, tune.threshold)
                     if avg_match is not None and (match is None or avg_match["score"] >= float(match["score"])):
@@ -333,6 +373,11 @@ class FaceWatch:
                 return len(other) == len(vec) and float(np.dot(other, vec)) >= tune.same_score
 
             if match is None:
+                if box and not _has_ctx(box):
+                    continue
+                if box:
+                    visible_new.append(box)
+                    strong_new.append(box)
                 if item.get("reused"):
                     continue
                 if any(same(v) for v in self.known.values()):
@@ -351,14 +396,17 @@ class FaceWatch:
                         else:
                             prev["_embed_at"] = now
                             prev["_samples"] = max(int(prev.get("_samples") or 1), sample_cnt)
-                            if info.get("box"):
-                                prev["face"]["box"] = info["box"]
+                            if box:
+                                prev["face"]["box"] = box
                         break
                 else:
                     if len(self.unknown) < tune.max_faces:
                         self.unknown.append(item)
                 continue
 
+            if box:
+                visible_new.append(box)
+                strong_new.append(box)
             pid, name = str(match["id"]), str(match["name"])
             self.unknown = [prev for prev in self.unknown if not same(prev["_vec"])]
             if pid not in self.known:
@@ -371,8 +419,8 @@ class FaceWatch:
             if not item.get("reused"):
                 self._embed_at[pid] = now
                 self._vec_lists[pid] = list(item.get("vector") or ())
-            if info.get("box"):
-                matched_named[pid] = info["box"]
+            if box:
+                matched_named[pid] = box
             shot = item.get("shot") or None
             if self.pipe.record is not None:
                 self.pipe.record.events.identify(name, at, picture=shot, score=float(match["score"]))
@@ -383,18 +431,27 @@ class FaceWatch:
                 }, ("image/jpeg", shot) if shot else None)
 
         for box in result.get("boxOnly") or ():
-            visible_new.append(box)
-        active = self._tracker.current(now_mono)
-        if active:
+            if _has_ctx(box):
+                visible_new.append(box)
+                strong_new.append(box)
+        self._strong_boxes = [(b, t) for b, t in self._strong_boxes if now - t <= 1.2]
+        if self._strong_boxes:
             for kbox in result.get("keepBoxes") or ():
-                if any(box_iou(kbox, ab) >= 0.15 or center_dist(kbox, ab) <= 0.2 for ab in active):
+                if _has_ctx(kbox) and any(
+                    box_iou(kbox, sb) >= 0.25 or center_dist(kbox, sb) <= max(sb[2], sb[3], 0.04) * 1.1
+                    for sb, _ in self._strong_boxes
+                ):
                     visible_new.append(kbox)
+        for sbox in strong_new:
+            self._strong_boxes.append((sbox, now))
 
         boxes_changed = self._tracker.update(visible_new, now_mono, tune.box_hold_s, tune.tail_s)
         current_boxes = self._tracker.current(now_mono)
         self.boxes = keep_named_boxes(prev_named, matched_named, self.names, current_boxes)
-        if boxes_changed or self.boxes != prev_named or tuple(self.names.items()) != prev_names or current_boxes or self.names:
-            self._note_analytics(at)
+        raw_named = keep_named_boxes(prev_named, matched_named, self.names, visible_new) if visible_new else {}
+        prev_had_raw, self._had_raw_boxes = self._had_raw_boxes, bool(visible_new)
+        if boxes_changed or self.boxes != prev_named or tuple(self.names.items()) != prev_names or visible_new or prev_had_raw or self.names:
+            self._note_analytics(at, visible_new, raw_named)
         if boxes_changed or self.boxes != prev_named or tuple(self.names.items()) != prev_names:
             self._notify_live()
         return bool(visible_new)

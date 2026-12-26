@@ -102,11 +102,15 @@ class PlateWatch:
             payload["label"] = info["label"]
         self.pipe.emit("plate", payload, None)
 
-    def _note_analytics(self, at_s: float) -> None:
+    def _note_analytics(self, at_s: float, raw_boxes: list[list[float]] | None = None) -> None:
         fn = getattr(self.pipe, "note_plate_analytics", None)
         if fn is None:
             return
-        fn(self.live_boxes(), self.live_items(), at_s)
+        boxes = raw_boxes if raw_boxes is not None else self.live_boxes()
+        items = self.live_items()
+        if raw_boxes is not None:
+            items = [it for it in items if it.get("box") and any(box_iou(it["box"], rb) >= 0.4 for rb in raw_boxes)]
+        fn(boxes, items, at_s)
 
     def close(self) -> None:
         if self.task is not None:
@@ -120,7 +124,7 @@ class PlateWatch:
         self._failed_boxes.clear()
         self._parked.clear()
         if self._tracker.clear() or had:
-            self._note_analytics(time.time())
+            self._note_analytics(time.time(), [])
             self._notify_live()
 
     def live_boxes(self) -> list[list[float]]:
@@ -402,7 +406,7 @@ class PlateWatch:
         boxes_changed = self._tracker.update(visible_new, now_mono, tune.box_hold_s, tune.tail_s)
         new_sig = tuple((k, v.get("box"), v.get("label")) for k, v in self.active.items())
         if boxes_changed or new_sig != prev_sig or visible_new or self.active:
-            self._note_analytics(at)
+            self._note_analytics(at, visible_new)
         if boxes_changed or new_sig != prev_sig:
             self._notify_live()
         return moving_hit
