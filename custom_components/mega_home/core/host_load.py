@@ -49,6 +49,8 @@ PROC = Path("/proc")
 _owners: dict[str, int] = {}
 # Ключ → секунды процессора, потраченные ВНУТРИ процесса дома с прошлого замера (счёт кадра детекции).
 _inside: dict[str, float] = {}
+# (владелец, ключ) → секунды процессора внутри отдельного процесса (например `video_worker`).
+_owned_inside: dict[tuple[str, str], float] = {}
 
 
 def track(key: str, pid: int | None) -> None:
@@ -62,8 +64,13 @@ def untrack(key: str, pid: int | None = None) -> None:
         _owners.pop(key, None)
 
 
-def spent(key: str, seconds: float) -> None:
-    _inside[key] = _inside.get(key, 0.0) + max(seconds, 0.0)
+def spent(key: str, seconds: float, *, owner: str | None = None) -> None:
+    value = max(seconds, 0.0)
+    if owner is None:
+        _inside[key] = _inside.get(key, 0.0) + value
+    else:
+        slot = (owner, key)
+        _owned_inside[slot] = _owned_inside.get(slot, 0.0) + value
 
 
 def is_process(pid: int) -> bool:
@@ -259,15 +266,26 @@ class HostLoad:
         owners = {**_owners, self.own: os.getpid()}
         inside = dict(_inside)
         _inside.clear()
+        owned = dict(_owned_inside)
+        _owned_inside.clear()
         self._busy = True
         try:
-            sample = await self.env.run(self.measure, owners, inside)
+            if owned:
+                sample = await self.env.run(self.measure, owners, inside, None, owned)
+            else:
+                sample = await self.env.run(self.measure, owners, inside)
         finally:
             self._busy = False
         if sample is not None:
             self.samples.append(sample)
 
-    def measure(self, owners: dict[str, int], inside: dict[str, float], moment: float | None = None) -> dict[str, Any] | None:
+    def measure(
+        self,
+        owners: dict[str, int],
+        inside: dict[str, float],
+        moment: float | None = None,
+        owned: dict[tuple[str, str], float] | None = None,
+    ) -> dict[str, Any] | None:
         """Замер к прошлому; None — точка отсчёта или читать нечего (контейнер без `/proc`)."""
         moment = time.monotonic() if moment is None else moment
         cpu, self.cpus = _cpu()
@@ -278,12 +296,20 @@ class HostLoad:
         host = _memory()
         if cpu and prev[1] and cpu[1] > prev[1][1]:
             host["cpu"] = round(100 * (cpu[0] - prev[1][0]) / (cpu[1] - prev[1][1]), 2)
-        procs = self._procs(owners, inside, prev[2], table, (moment - prev[0]) * self.cpus) if table else []
+        procs = self._procs(owners, inside, prev[2], table, (moment - prev[0]) * self.cpus, owned) if table else []
         if not host and not procs:
             return None
         return {"at": int(time.time()), "host": host, "procs": procs}
 
-    def _procs(self, owners: dict[str, int], inside: dict[str, float], before: dict, table: dict, span: float) -> list[dict[str, Any]]:
+    def _procs(
+        self,
+        owners: dict[str, int],
+        inside: dict[str, float],
+        before: dict,
+        table: dict,
+        span: float,
+        owned: dict[tuple[str, str], float] | None = None,
+    ) -> list[dict[str, Any]]:
         clk = os.sysconf("SC_CLK_TCK")
         own_pid = owners[self.own]
         groups = _groups(table, {pid: key for key, pid in owners.items() if pid in table})
@@ -318,6 +344,11 @@ class HostLoad:
             seconds[key] = seconds.get(key, 0.0) + value
             if self.own in seconds:
                 seconds[self.own] -= value
+        if owned:
+            for (owner_key, key), value in owned.items():
+                seconds[key] = seconds.get(key, 0.0) + value
+                if owner_key in seconds:
+                    seconds[owner_key] = max(seconds[owner_key] - value, 0.0)
         return [
             {
                 "key": key,

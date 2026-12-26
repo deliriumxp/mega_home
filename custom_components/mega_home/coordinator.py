@@ -39,7 +39,7 @@ class MegaHomeCoordinator(HomeRuntimeMixin, DataUpdateCoordinator[dict[str, Any]
             name=DOMAIN,
             update_interval=DEFAULT_UPDATE_INTERVAL,
         )
-        self.init_runtime(HaHost(hass), HaSource(hass), client)
+        self.init_runtime(HaHost(hass), HaSource(hass), client, with_video=True)
 
     def keep_polling(self, entry: MegaHomeConfigEntry) -> None:
         """Включить штатный периодический опрос координатора даже без сущностей-слушателей."""

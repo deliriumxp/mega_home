@@ -309,11 +309,12 @@ class BaseLink:
         store = getattr(self._coordinator, store_name, None)
         if store is None:
             return
+        prev_error = store.last_error
         swapped = await store.async_sync(version)
         recorder = getattr(self._coordinator, "recorder", None)
         if swapped and recorder is not None:
             recorder.reload_engine()
-        if socket is None:
+        if socket is None or (not swapped and store.last_error == prev_error):
             return
         try:
             await socket.send_json(await self._hello())
@@ -336,14 +337,16 @@ class BaseLink:
             "disk_version": disk_ver,
             "app_version": bundle.version if bundle else None,
             "app_error": bundle.last_error if bundle else None,
-            "video_version": video_store.version if video_store else None,
-            "video_error": video_store.last_error if video_store else None,
-            "models_version": models_store.version if models_store else None,
-            "models_error": models_store.last_error if models_store else None,
             "host": await self._host(),
             "net": await self._net(),
             "ha": self._ha(),
         }
+        if video_store is not None:
+            frame["video_version"] = video_store.version
+            frame["video_error"] = video_store.last_error
+        if models_store is not None:
+            frame["models_version"] = models_store.version
+            frame["models_error"] = models_store.last_error
         extra = await self._extra_hello()
         if extra:
             frame.update(extra)

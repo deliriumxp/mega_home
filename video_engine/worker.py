@@ -21,6 +21,7 @@ import json
 import os
 import signal
 import sys
+import threading
 import uuid
 from collections import deque
 from collections.abc import Callable, Coroutine
@@ -31,13 +32,14 @@ from typing import Any, TypeVar
 import aiohttp
 from aiohttp import web
 
-from . import host_load, recorder_api, services
+from . import host_load, services
 from .const import LOGGER
-from .recorder import SERVICE, Recorder
 
 T = TypeVar("T")
 STATE_INTERVAL_S = 2.0
 OUTBOX_LIMIT = 500
+MAX_EVENT_FILE_BYTES = 512 * 1024
+MAX_WS_MSG_BYTES = 16 * 1024 * 1024
 
 
 class WorkerHost:
@@ -84,9 +86,24 @@ class WorkerHost:
 class VideoWorker:
     """Управляет жизненным циклом `Recorder` и мостом WebSocket `/_bridge`."""
 
-    def __init__(self, storage_dir: Path, token: str) -> None:
+    def __init__(
+        self,
+        storage_dir: Path,
+        token: str,
+        *,
+        allow_no_token: bool = False,
+        watch_stdin: bool = False,
+    ) -> None:
+        # Ленивый импорт: к моменту создания воркера `MEGA_MODELS_DIR` из `--models` уже выставлен.
+        from . import recorder_api as recorder_api_mod  # noqa: PLC0415
+        from .recorder import SERVICE as recorder_service, Recorder  # noqa: PLC0415
+
+        self._recorder_api = recorder_api_mod
+        self._service_name = recorder_service
         self.env = WorkerHost(storage_dir)
         self.token = token
+        self._allow_no_token = allow_no_token
+        self._watch_stdin = watch_stdin
         self._subscribers: list[Callable[[dict[str, Any]], None]] = []
         self._ws: web.WebSocketResponse | None = None
         self._outbox: deque[dict[str, Any]] = deque(maxlen=OUTBOX_LIMIT)
@@ -135,8 +152,11 @@ class VideoWorker:
         file_ct: str | None = None
         file_b64: str | None = None
         if file is not None:
-            file_ct = file[0]
-            file_b64 = base64.b64encode(file[1]).decode("ascii")
+            if len(file[1]) <= MAX_EVENT_FILE_BYTES:
+                file_ct = file[0]
+                file_b64 = base64.b64encode(file[1]).decode("ascii")
+            else:
+                LOGGER.warning("video_engine: файл события слишком велик (%d байт) — пропущен", len(file[1]))
         self._enqueue({
             "t": "publish",
             "access": access,
@@ -153,6 +173,9 @@ class VideoWorker:
     def _update_file(self, frame: dict[str, Any], file: tuple[str, bytes]) -> None:
         fid = frame.get("_fid") if isinstance(frame, dict) else None
         if not fid or file is None:
+            return
+        if len(file[1]) > MAX_EVENT_FILE_BYTES:
+            LOGGER.warning("video_engine: файл обновления события слишком велик (%d байт) — пропущен", len(file[1]))
             return
         self._enqueue({
             "t": "update_file",
@@ -179,7 +202,7 @@ class VideoWorker:
 
     def _authorized(self, request: web.Request) -> bool:
         if not self.token:
-            return True
+            return self._allow_no_token
         auth = request.headers.get("Authorization", "")
         return hmac.compare_digest(auth, f"Bearer {self.token}")
 
@@ -189,15 +212,27 @@ class VideoWorker:
     async def _sender_loop(self) -> None:
         assert self._out_event is not None
         while not self._stopping:
+            failed = False
             while self._ws is not None and not self._ws.closed and self._outbox:
                 msg = self._outbox.popleft()
                 try:
                     await self._ws.send_json(msg)
-                except (ConnectionError, RuntimeError):
+                except (TypeError, ValueError) as err:
+                    LOGGER.warning("video_engine: сообщение не сериализуется в JSON: %s", err)
+                    continue
+                except (aiohttp.ClientError, ConnectionError, RuntimeError, OSError):
                     self._outbox.appendleft(msg)
+                    failed_ws = self._ws
+                    self._ws = None
+                    if failed_ws is not None and not failed_ws.closed:
+                        try:
+                            await failed_ws.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    failed = True
                     break
             self._out_event.clear()
-            if self._ws is not None and not self._ws.closed and self._outbox:
+            if not failed and self._ws is not None and not self._ws.closed and self._outbox:
                 continue
             await self._out_event.wait()
 
@@ -227,7 +262,7 @@ class VideoWorker:
     async def _bridge(self, request: web.Request) -> web.StreamResponse:
         if not self._authorized(request):
             return web.Response(status=403, text="forbidden")
-        ws = web.WebSocketResponse(heartbeat=30.0)
+        ws = web.WebSocketResponse(heartbeat=30.0, max_msg_size=MAX_WS_MSG_BYTES)
         await ws.prepare(request)
         prev = self._ws
         if prev is not None and not prev.closed:
@@ -249,9 +284,24 @@ class VideoWorker:
         finally:
             if self._ws is ws:
                 self._ws = None
-                if not self._stopping:
-                    self.request_stop()
+            if self._ws is None and not self._stopping:
+                self.request_stop()
         return ws
+
+    def _start_stdin_watchdog(self, loop: asyncio.AbstractEventLoop) -> None:
+        def _watch() -> None:
+            buf = getattr(sys.stdin, "buffer", None)
+            if buf is None:
+                return
+            try:
+                while buf.read(4096):
+                    pass
+            except (OSError, ValueError):
+                pass
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(self.request_stop)
+
+        threading.Thread(target=_watch, name="video_worker:stdin", daemon=True).start()
 
     def request_stop(self) -> None:
         if self._stop_event is not None:
@@ -266,9 +316,11 @@ class VideoWorker:
                 loop.add_signal_handler(sig, self.request_stop)
             except NotImplementedError:
                 pass
-        runner = await recorder_api.start_api(self.recorder, configure=self._configure_app)
+        if self._watch_stdin:
+            self._start_stdin_watchdog(loop)
+        runner = await self._recorder_api.start_api(self.recorder, configure=self._configure_app)
         self.recorder._api = runner  # noqa: SLF001
-        port = services.resolve(SERVICE) or 0
+        port = services.resolve(self._service_name) or 0
         self._sender_task = asyncio.create_task(self._sender_loop(), name="video_worker:sender")
         self._state_task = asyncio.create_task(self._state_loop(), name="video_worker:state")
         sys.stdout.write(json.dumps({"ready": True, "port": port}) + "\n")
@@ -292,6 +344,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Выделенный процесс видео и аналитики Mega Home")
     parser.add_argument("--storage", required=True, help="Каталог хранения данных процесса")
     parser.add_argument("--models", default="", help="Каталог моделей .npz (MEGA_MODELS_DIR)")
+    parser.add_argument("--watch-stdin", action="store_true", help="Останавливаться при закрытии stdin родителем")
+    parser.add_argument("--allow-no-token", action="store_true", help="Разрешить пустой токен /_bridge (только отладка)")
     return parser.parse_args(argv)
 
 
@@ -302,7 +356,12 @@ def main(argv: list[str] | None = None) -> int:
     storage_dir = Path(args.storage).resolve()
     storage_dir.mkdir(parents=True, exist_ok=True)
     token = os.environ.get("MEGA_VIDEO_TOKEN", "")
-    worker = VideoWorker(storage_dir, token)
+    worker = VideoWorker(
+        storage_dir,
+        token,
+        allow_no_token=bool(args.allow_no_token),
+        watch_stdin=bool(args.watch_stdin),
+    )
     return asyncio.run(worker.run())
 
 

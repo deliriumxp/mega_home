@@ -434,6 +434,8 @@ async def _person_setup(loop: asyncio.AbstractEventLoop, np: Any, spec: dict[str
     except (OSError, KeyError, ValueError) as err:
         LOGGER.warning("Сеть детекции объектов не загрузилась, распознавание выключено: %s", err)
         return None, None, PersonTune()
+    if model is None:
+        return None, None, PersonTune()
     watch = person.PersonWatch(
         every=_number(options, "every", 1.0, 0.2, 10.0),
         threshold=_number(options, "threshold", 0.5, 0.05, 0.99),

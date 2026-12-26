@@ -12,6 +12,7 @@ import base64
 import json
 import os
 import secrets
+import signal
 import sys
 import time
 from collections import OrderedDict, deque
@@ -34,9 +35,12 @@ BACKOFF_MIN_S = 2.0
 BACKOFF_MAX_S = 10.0
 MAX_FRAMES = 200
 MAX_OUTBOX = 200
+MAX_WS_MSG_BYTES = 16 * 1024 * 1024
 FAST_CRASH_LIMIT = 2
 WAIT_WHY = "ждёт загрузки видеодвижка с менеджера"
 ROLLBACK_WHY = "видеодвижок упал при запуске — откат на прежнюю версию"
+MODELS_ROLLBACK_WHY = "видеодвижок упал при запуске — откат моделей на прежнюю версию"
+DISABLED_WHY = "видеодвижок остановлен после повторного сбоя запуска"
 
 
 def _installer_only(what: str, value: str) -> str | None:
@@ -102,7 +106,9 @@ class VideoBridge:
         self._stopping = False
         self._reload_requested = False
         self._fast_crashes = 0
-        self._crash_version: str | None = None
+        self._crash_pair: tuple[str | None, str | None] | None = None
+        self._healthy_video_ver: str | None = None
+        self._healthy_models_ver: str | None = None
         self._proc: asyncio.subprocess.Process | None = None
 
     def _ensure_started(self) -> None:
@@ -129,7 +135,7 @@ class VideoBridge:
         if self._stopping:
             return
         self._fast_crashes = 0
-        self._crash_version = None
+        self._crash_pair = None
         self._reload_requested = True
         self._ensure_started()
         if self._wakeup is not None:
@@ -212,7 +218,7 @@ class VideoBridge:
         if isinstance(spent, dict):
             for key, value in spent.items():
                 try:
-                    host_load.spent(str(key), float(value))
+                    host_load.spent(str(key), float(value), owner=WORKER_LOAD_KEY)
                 except (TypeError, ValueError):
                     continue
         raw_owners = load.get("owners")
@@ -278,7 +284,7 @@ class VideoBridge:
             if self._running is not None:
                 self._running(str(msg.get("access", "")), str(msg.get("source", "")), bool(msg.get("on")))
 
-    async def _drain_stderr(self, stream: asyncio.StreamReader | None) -> None:
+    async def _drain_stream(self, stream: asyncio.StreamReader | None) -> None:
         if stream is None:
             return
         while True:
@@ -289,19 +295,55 @@ class VideoBridge:
             if text:
                 LOGGER.warning("video_engine: %s", text)
 
+    async def _read_ready(self, proc: asyncio.subprocess.Process) -> int | None:
+        assert proc.stdout is not None
+        deadline = time.monotonic() + READY_TIMEOUT_S
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._why = "видеодвижок не ответил за отведённое время"
+                return None
+            try:
+                raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+            except (asyncio.TimeoutError, TimeoutError):  # noqa: UP041
+                self._why = "видеодвижок не ответил за отведённое время"
+                return None
+            if not raw_line:
+                self._why = "видеодвижок завершился до готовности"
+                await proc.wait()
+                return None
+            text = raw_line.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            if text.startswith("{"):
+                try:
+                    info = json.loads(text)
+                except ValueError:
+                    info = None
+                if isinstance(info, dict) and info.get("ready"):
+                    try:
+                        port = int(info.get("port") or 0)
+                    except (TypeError, ValueError):
+                        port = 0
+                    if port > 0:
+                        return port
+                    self._why = "видеодвижок не открыл служебный порт"
+                    return None
+            LOGGER.warning("video_engine: %s", text)
+
     async def _terminate_proc(self, proc: asyncio.subprocess.Process | None) -> None:
-        if proc is None or proc.returncode is not None:
+        if proc is None:
             return
-        try:
-            proc.terminate()
-        except ProcessLookupError:
+        if proc.stdin is not None and not proc.stdin.is_closing():
+            proc.stdin.close()
+        if proc.returncode is not None:
+            return
+        if not _signal_proc(proc, signal.SIGTERM):
             return
         try:
             await asyncio.wait_for(proc.wait(), timeout=STOP_TIMEOUT_S)
         except (asyncio.TimeoutError, TimeoutError):  # noqa: UP041
-            try:
-                proc.kill()
-            except ProcessLookupError:
+            if not _signal_proc(proc, signal.SIGKILL):
                 return
             await proc.wait()
 
@@ -318,23 +360,41 @@ class VideoBridge:
         except (asyncio.TimeoutError, TimeoutError):  # noqa: UP041
             return
 
-    def _record_crash(self, version: str | None, started_at: float) -> tuple[bool, bool]:
+    async def _record_crash(
+        self,
+        video_ver: str | None,
+        models_ver: str | None,
+        started_at: float,
+    ) -> tuple[bool, bool]:
         """Учесть неожиданное падение воркера. Возвращает `(rolled_back, had_fast_crash)`."""
         ran_for = time.monotonic() - started_at
+        pair = (video_ver, models_ver)
         if ran_for >= self._crash_window_s:
+            self._healthy_video_ver = video_ver
+            self._healthy_models_ver = models_ver
             self._fast_crashes = 0
-            self._crash_version = version
+            self._crash_pair = pair
             return False, False
-        if self._crash_version != version:
-            self._crash_version = version
+        if self._crash_pair != pair:
+            self._crash_pair = pair
             self._fast_crashes = 1
         else:
             self._fast_crashes += 1
-        if self._fast_crashes >= FAST_CRASH_LIMIT and version is not None:
+        if self._fast_crashes >= FAST_CRASH_LIMIT and video_ver is not None:
             self._fast_crashes = 0
-            self._crash_version = None
-            rolled = self._video_store.rollback(ROLLBACK_WHY)
-            self._why = ROLLBACK_WHY if rolled else (self._video_store.last_error or WAIT_WHY)
+            self._crash_pair = None
+            models_changed = (
+                models_ver is not None
+                and self._healthy_video_ver is not None
+                and video_ver == self._healthy_video_ver
+                and models_ver != self._healthy_models_ver
+            )
+            if models_changed:
+                rolled = await self._models_store.async_rollback(MODELS_ROLLBACK_WHY)
+                self._why = MODELS_ROLLBACK_WHY if rolled else DISABLED_WHY
+            else:
+                rolled = await self._video_store.async_rollback(ROLLBACK_WHY)
+                self._why = ROLLBACK_WHY if rolled else DISABLED_WHY
             self._state = None
             self._signals = {}
             if self._on_status_change is not None:
@@ -351,6 +411,7 @@ class VideoBridge:
             self._reload_requested = False
             video_dir = self._video_store.active_dir
             version = self._video_store.version
+            models_ver = self._models_store.version
             if video_dir is None:
                 self._why = self._video_store.last_error or WAIT_WHY
                 self._state = None
@@ -375,7 +436,7 @@ class VideoBridge:
             if self._reload_requested or clean_exit:
                 backoff = BACKOFF_MIN_S
                 continue
-            rolled, fast = self._record_crash(version, started_at)
+            rolled, fast = await self._record_crash(version, models_ver, started_at)
             if rolled:
                 backoff = BACKOFF_MIN_S
                 continue
@@ -390,41 +451,49 @@ class VideoBridge:
         assert self._wakeup is not None and self._out_event is not None
         token = secrets.token_hex(16)
         proc_env = dict(os.environ)
-        proc_env["PYTHONPATH"] = str(video_dir)
+        prev_pp = proc_env.get("PYTHONPATH")
+        proc_env["PYTHONPATH"] = f"{video_dir}{os.pathsep}{prev_pp}" if prev_pp else str(video_dir)
         proc_env["MEGA_VIDEO_TOKEN"] = token
         proc_env["PYTHONUNBUFFERED"] = "1"
-        args = [self._python_exe, "-m", "video_engine.worker", "--storage", str(self._env.path())]
+        args = [
+            self._python_exe,
+            "-m",
+            "video_engine.worker",
+            "--storage",
+            str(self._env.path()),
+            "--watch-stdin",
+        ]
         if models_dir is not None:
             args.extend(["--models", str(models_dir)])
 
         self._why = "видеодвижок запускается"
+        run_video_ver = self._video_store.version
+        run_models_ver = self._models_store.version
         proc = await asyncio.create_subprocess_exec(
             *args,
             cwd=str(video_dir),
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=proc_env,
+            start_new_session=(os.name == "posix"),
         )
-        if self._stopping:
-            return True
         self._proc = proc
-        host_load.track(WORKER_LOAD_KEY, proc.pid)
-        stderr_task = asyncio.create_task(self._drain_stderr(proc.stderr))
+        stderr_task: asyncio.Task[None] | None = None
+        stdout_task: asyncio.Task[None] | None = None
         sender_task: asyncio.Task[None] | None = None
         watcher_task: asyncio.Task[None] | None = None
+        healthy_task: asyncio.Task[None] | None = None
         ws: aiohttp.ClientWebSocketResponse | None = None
         try:
-            assert proc.stdout is not None
-            raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=READY_TIMEOUT_S)
-            if not raw_line:
-                self._why = "видеодвижок завершился до готовности"
-                await proc.wait()
+            if self._stopping:
+                return True
+            host_load.track(WORKER_LOAD_KEY, proc.pid)
+            stderr_task = asyncio.create_task(self._drain_stream(proc.stderr))
+            port = await self._read_ready(proc)
+            if port is None:
                 return False
-            info = json.loads(raw_line.decode("utf-8"))
-            port = int(info.get("port") or 0)
-            if not info.get("ready") or port <= 0:
-                self._why = "видеодвижок не открыл служебный порт"
-                return False
+            stdout_task = asyncio.create_task(self._drain_stream(proc.stdout))
 
             session = self._env.session(True)
             ws = await asyncio.wait_for(
@@ -432,6 +501,7 @@ class VideoBridge:
                     f"ws://127.0.0.1:{port}/_bridge",
                     headers={"Authorization": f"Bearer {token}"},
                     heartbeat=30.0,
+                    max_msg_size=MAX_WS_MSG_BYTES,
                 ),
                 timeout=BRIDGE_TIMEOUT_S,
             )
@@ -443,6 +513,12 @@ class VideoBridge:
             await ws.send_json({"t": "config", "config": self._config})
             self._attach_events()
 
+            async def mark_healthy() -> None:
+                await asyncio.sleep(self._crash_window_s)
+                if not self._stopping and not self._reload_requested:
+                    self._healthy_video_ver = run_video_ver
+                    self._healthy_models_ver = run_models_ver
+
             async def sender() -> None:
                 assert self._out_event is not None and ws is not None
                 while not ws.closed:
@@ -450,6 +526,9 @@ class VideoBridge:
                         msg = self._outbox.popleft()
                         try:
                             await ws.send_json(msg)
+                        except (TypeError, ValueError) as err:
+                            LOGGER.warning("video_bridge: сообщение не сериализуется в JSON: %s", err)
+                            continue
                         except (aiohttp.ClientError, ConnectionError, OSError, RuntimeError):
                             return
                         if msg.get("t") == "stop":
@@ -470,6 +549,7 @@ class VideoBridge:
 
             sender_task = asyncio.create_task(sender())
             watcher_task = asyncio.create_task(watch_signals())
+            healthy_task = asyncio.create_task(mark_healthy())
 
             async for msg in ws:
                 if msg.type is aiohttp.WSMsgType.TEXT:
@@ -484,14 +564,37 @@ class VideoBridge:
             return self._stopping or self._reload_requested
         finally:
             self._detach_events()
-            for task in (sender_task, watcher_task):
-                if task is not None:
-                    task.cancel()
-            if sender_task is not None or watcher_task is not None:
-                await asyncio.gather(*(t for t in (sender_task, watcher_task) if t is not None), return_exceptions=True)
+            bg_tasks = [t for t in (sender_task, watcher_task, healthy_task) if t is not None]
+            for task in bg_tasks:
+                task.cancel()
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
             if ws is not None and not ws.closed:
                 await ws.close()
             await self._terminate_proc(proc)
             self._proc = None
-            stderr_task.cancel()
-            await asyncio.gather(stderr_task, return_exceptions=True)
+            drain_tasks = [t for t in (stdout_task, stderr_task) if t is not None]
+            for task in drain_tasks:
+                task.cancel()
+            if drain_tasks:
+                await asyncio.gather(*drain_tasks, return_exceptions=True)
+
+
+def _signal_proc(proc: asyncio.subprocess.Process, sig: int) -> bool:
+    """Послать сигнал группе процесса воркера (на POSIX) или самому процессу."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+    try:
+        if sig == signal.SIGTERM:
+            proc.terminate()
+        else:
+            proc.kill()
+        return True
+    except ProcessLookupError:
+        return False

@@ -72,11 +72,14 @@ class HomeRuntimeMixin:
         env: Host,
         source: StateSource,
         client: ManagerClient | None = None,
+        *,
+        with_video: bool = False,
     ) -> None:
         """Инициализировать хранилища и слоты подсистем до первого опроса."""
         self.env = env
         self.source = source
         self.client = client
+        self._with_video = with_video
         self.routes: list[str] = []
         self.streams: set[Any] = set()
         self.topics = Topics()
@@ -137,6 +140,8 @@ class HomeRuntimeMixin:
     def _init_bundle(self, client: ManagerClient) -> None:
         self.bundle = BundleStore(self.env, client)
         self.bundle.on_swap = lambda: self.topics.bump(TOPIC_APP)
+        if not getattr(self, "_with_video", False):
+            return
         self.video_store = PackageStore(
             self.env,
             client.async_video_manifest,
@@ -351,13 +356,21 @@ class HomeRuntimeMixin:
                 await store.async_load()
 
     async def async_sync_packages(self) -> bool:
-        """Синхронизировать видеодвижок и модели; при подмене перезапустить воркер."""
+        """Синхронизировать видеодвижок и модели; при подмене перезапустить воркер и обновить hello."""
         changed = False
+        error_changed = False
         for store in (self.video_store, self.models_store):
-            if store is not None and await store.async_sync():
+            if store is None:
+                continue
+            prev_error = store.last_error
+            if await store.async_sync():
                 changed = True
+            if store.last_error != prev_error:
+                error_changed = True
         if changed and self.recorder is not None:
             self.recorder.reload_engine()
+        if (changed or error_changed) and getattr(self, "link", None) is not None:
+            self.link.notify_hello()
         return changed
 
     async def _async_sync_agent(self) -> None:

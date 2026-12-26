@@ -28,6 +28,7 @@ from .manifest_fetch import (
 
 _DIGEST_ALGO = "sha256"
 PARTIAL_STALE_S = 3600.0
+BROKEN_MARKER = ".broken"
 
 
 class PackageStore:
@@ -72,7 +73,8 @@ class PackageStore:
         return self._active
 
     async def async_load(self) -> None:
-        """Подхватить самую свежую полную версию, оставшуюся после прошлого запуска."""
+        """Подхватить самую свежую рабочую версию и список сбойных версий с диска."""
+        self._broken.update(await self._env.run(self._load_broken))
         await self._env.run(self._prune)
         versions = await self._env.run(self._stored_versions)
         if versions:
@@ -105,7 +107,9 @@ class PackageStore:
         if not name:
             self.last_error = f"invalid {self._dirname} version"
             return False
-        if name in self._broken:
+        target = self._root / name
+        if name in self._broken or await self._env.run(_is_broken, target):
+            self._broken.add(name)
             return False
         if name == self.version:
             self.last_error = None
@@ -114,13 +118,17 @@ class PackageStore:
             self.last_error = f"manifest lists {len(files)} files — refusing"
             LOGGER.warning("Package %s manifest lists %s files — refusing", self._dirname, len(files))
             return False
-        total = sum(int(item.get("bytes", 0)) for item in files if isinstance(item, dict))
+        try:
+            total = sum(_item_bytes(item) for item in files if isinstance(item, dict))
+        except ValueError as err:
+            self.last_error = f"manifest invalid: {err}"
+            LOGGER.warning("Package %s manifest invalid: %s", self._dirname, err)
+            return False
         if total > self._max_total_bytes:
             self.last_error = f"package is {total} bytes — refusing"
             LOGGER.warning("Package %s is %s bytes — refusing", self._dirname, total)
             return False
 
-        target = self._root / name
         staging = self._root / f".partial-{name}"
         try:
             entries: list[tuple[str, str, Path]] = []
@@ -161,27 +169,39 @@ class PackageStore:
             self.on_swap()
         return True
 
-    def rollback(self, reason: str) -> bool:
-        """Пометить текущую версию сбойной и вернуться на предыдущую рабочую, если она есть."""
-        broken = self.version
-        if broken:
-            self._broken.add(broken)
-        self.last_error = reason
-        candidates = [
-            path
-            for path in self._stored_versions()
-            if path.name != broken and path.name not in self._broken
-        ]
-        if candidates:
-            prev = candidates[-1]
-            self._active = prev
-            self.version = prev.name
-            LOGGER.warning("Package %s rolled back from %s to %s: %s", self._dirname, broken, prev.name, reason)
-            return True
-        self._active = None
-        self.version = None
-        LOGGER.warning("Package %s disabled after failure of %s: %s", self._dirname, broken, reason)
-        return False
+    async def async_rollback(self, reason: str) -> bool:
+        """Пометить текущую версию сбойной на диске и вернуться на предыдущую рабочую."""
+        async with self._get_lock():
+            broken = self.version
+            if broken:
+                self._broken.add(broken)
+                await self._env.run(_mark_broken, self._root / broken, reason)
+            self.last_error = reason
+            stored = await self._env.run(self._stored_versions)
+            candidates = [
+                path
+                for path in stored
+                if path.name != broken and path.name not in self._broken
+            ]
+            if candidates:
+                prev = candidates[-1]
+                self._active = prev
+                self.version = prev.name
+                LOGGER.warning("Package %s rolled back from %s to %s: %s", self._dirname, broken, prev.name, reason)
+                return True
+            self._active = None
+            self.version = None
+            LOGGER.warning("Package %s disabled after failure of %s: %s", self._dirname, broken, reason)
+            return False
+
+    def _load_broken(self) -> set[str]:
+        if not self._root.is_dir():
+            return set()
+        return {
+            path.name
+            for path in self._root.iterdir()
+            if path.is_dir() and not path.name.startswith(".") and (path / BROKEN_MARKER).is_file()
+        }
 
     def _stored_versions(self) -> list[Path]:
         if not self._root.is_dir():
@@ -189,7 +209,12 @@ class PackageStore:
         return [
             path
             for path in sorted(self._root.iterdir(), key=lambda p: p.stat().st_mtime)
-            if path.is_dir() and not path.name.startswith(".") and (path / self._marker).is_file()
+            if (
+                path.is_dir()
+                and not path.name.startswith(".")
+                and (path / self._marker).is_file()
+                and not (path / BROKEN_MARKER).is_file()
+            )
         ]
 
     def _prune(self) -> None:
@@ -207,6 +232,34 @@ class PackageStore:
 def _safe_name(version: str) -> str:
     """Нормализовать строку версии для безопасного имени каталога."""
     return "".join(char if char.isalnum() else "-" for char in version)[:80]
+
+
+def _item_bytes(item: dict[str, Any]) -> int:
+    raw = item.get("bytes")
+    if raw is None:
+        return 0
+    if isinstance(raw, bool):
+        raise ValueError("malformed file size in manifest")
+    try:
+        size = int(raw)
+    except (TypeError, ValueError) as err:
+        raise ValueError("malformed file size in manifest") from err
+    if size < 0:
+        raise ValueError("negative file size in manifest")
+    return size
+
+
+def _is_broken(target: Path) -> bool:
+    return (target / BROKEN_MARKER).is_file()
+
+
+def _mark_broken(target: Path, reason: str) -> None:
+    if not target.is_dir():
+        return
+    try:
+        (target / BROKEN_MARKER).write_text(reason, encoding="utf-8")
+    except OSError:
+        return
 
 
 def _swap(staging: Path, target: Path) -> None:

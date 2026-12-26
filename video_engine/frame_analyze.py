@@ -168,34 +168,35 @@ def analyze_jpeg(
     if tracked_poses is None and (want_person or want_pose) and nn.resolve_model(person.MODEL, "object_model.npz").is_file():
         variant = person_variant or (pose._PERSON_VARIANT if want_pose else ("fast" if pose._IS_ARM else "accurate"))
         pmodel = person.load(np, variant=variant)
-        found_people: list[tuple[float, float, float, float]] = []
-        thr = min(person_threshold, pose_threshold) if want_pose else person_threshold
-        prev_px = use_tracker.prev_people_px(img_w, img_h) if use_tracker is not None else ()
-        keep_thr = max(0.18, min(thr - 0.05, thr * 0.56)) if prev_px else None
-        person.detect_objects(
-            np,
-            pmodel,
-            img_rgb,
-            person.DEFAULT_CLASSES,
-            threshold=thr,
-            people=found_people,
-            people_all=True,
-            scale_from=(img_w, img_h),
-            keep_threshold=keep_thr,
-            prev_people=prev_px,
-        )
-        pose_people = found_people
-        inv_w, inv_h = 1.0 / max(float(img_w), 1.0), 1.0 / max(float(img_h), 1.0)
-        pboxes_norm = [
-            [round(float(x0) * inv_w, 4), round(float(y0) * inv_h, 4),
-             round(float(x1 - x0) * inv_w, 4), round(float(y1 - y0) * inv_h, 4)]
-            for x0, y0, x1, y1 in found_people
-            if x1 > x0 and y1 > y0
-        ]
-        if use_tracker is not None:
-            use_tracker.note_people_norm(pboxes_norm, now_m, video_ts)
-        if want_person:
-            out["personBoxes"] = pboxes_norm
+        if pmodel is not None:
+            found_people: list[tuple[float, float, float, float]] = []
+            thr = min(person_threshold, pose_threshold) if want_pose else person_threshold
+            prev_px = use_tracker.prev_people_px(img_w, img_h) if use_tracker is not None else ()
+            keep_thr = max(0.18, min(thr - 0.05, thr * 0.56)) if prev_px else None
+            person.detect_objects(
+                np,
+                pmodel,
+                img_rgb,
+                person.DEFAULT_CLASSES,
+                threshold=thr,
+                people=found_people,
+                people_all=True,
+                scale_from=(img_w, img_h),
+                keep_threshold=keep_thr,
+                prev_people=prev_px,
+            )
+            pose_people = found_people
+            inv_w, inv_h = 1.0 / max(float(img_w), 1.0), 1.0 / max(float(img_h), 1.0)
+            pboxes_norm = [
+                [round(float(x0) * inv_w, 4), round(float(y0) * inv_h, 4),
+                 round(float(x1 - x0) * inv_w, 4), round(float(y1 - y0) * inv_h, 4)]
+                for x0, y0, x1, y1 in found_people
+                if x1 > x0 and y1 > y0
+            ]
+            if use_tracker is not None:
+                use_tracker.note_people_norm(pboxes_norm, now_m, video_ts)
+            if want_person:
+                out["personBoxes"] = pboxes_norm
 
     if "face" in kinds and nn.resolve_model(face.DET_MODEL, "face_det.npz").is_file() and nn.resolve_model(face.REC_MODEL, "face_rec.npz").is_file():
         res = face.recognize_jpeg(np, img_rgb, face_profiles, tune=_scale_face_tune(face_tune, img_w))
