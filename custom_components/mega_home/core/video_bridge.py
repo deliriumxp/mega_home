@@ -400,12 +400,13 @@ class VideoBridge:
         self._why = "видеодвижок запускается"
         proc = await asyncio.create_subprocess_exec(
             *args,
+            cwd=str(video_dir),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=proc_env,
         )
         if self._stopping:
-            return
+            return True
         self._proc = proc
         host_load.track(WORKER_LOAD_KEY, proc.pid)
         stderr_task = asyncio.create_task(self._drain_stderr(proc.stderr))
