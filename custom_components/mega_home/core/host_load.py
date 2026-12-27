@@ -361,6 +361,17 @@ class HostLoad:
             for key, value in sorted(seconds.items())
         ]
 
+    def _living_ancestor(self, ppid: int, before: dict, table: dict, groups: dict[int, str]) -> int | None:
+        """Ближайший живой (с тем же `start`) предок из `groups` по дереву прошлого замера."""
+        anc, seen = ppid, set()
+        while anc and anc not in seen and anc in before:
+            seen.add(anc)
+            old_ppid, old_start, _own, _kids = before[anc]
+            if table.get(anc, (0, -1))[1] == old_start:
+                return anc if anc in groups else None
+            anc = old_ppid
+        return None
+
     def _ticks(self, groups: dict[int, str], before: dict, table: dict, own_pid: int) -> dict[str, int]:
         """Такты за минуту по ключам. Дождавшиеся дети процесса дома — `frames`, а не `own`."""
         out: dict[str, int] = {}
@@ -377,10 +388,13 @@ class HostLoad:
                 add(FRAMES, kids - old_kids)
             else:
                 add(FRAMES if key == self.own else key, own + kids - old_own - old_kids)
-        # Ушедший ребёнок: ядро отдало родителю его время ЦЕЛИКОМ, а прошлые минуты уже показали его живым.
+        # Ушедший ребёнок (или целая ветка `video_worker` → `ffmpeg`): ядро отдало живому предку
+        # время каждого целиком через `cutime`, а прошлые минуты уже показали их живыми.
         for pid, (ppid, start, own, kids) in before.items():
-            if table.get(pid, (0, -1))[1] != start and ppid in groups:
-                add(FRAMES if groups[ppid] == self.own else groups[ppid], -(own + kids))
+            if table.get(pid, (0, -1))[1] != start:
+                anc = self._living_ancestor(ppid, before, table, groups)
+                if anc is not None:
+                    add(FRAMES if groups[anc] == self.own else groups[anc], -(own + kids))
         return {key: max(value, 0) for key, value in out.items()}
 
     async def _load(self, request: web.Request) -> web.Response:

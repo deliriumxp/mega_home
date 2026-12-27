@@ -325,3 +325,70 @@ def test_сбой_measure_не_теряет_накопленные_inside_и_own
         asyncio.run(load.tick(None))
     assert host_load._inside == {"motion:cam1": 1.5}  # noqa: SLF001
     assert host_load._owned_inside == {("video_worker", "person:cam1"): 2.0}  # noqa: SLF001
+
+
+def test_перезапуск_ветки_родитель_и_внук_не_дают_скачок_в_frames(proc: FakeProc) -> None:
+    """`video_worker` останавливает дочерний `ffmpeg` и выходит сам (обновление пакета видео):
+    ядро складывает накопленное за часы время всей ветки в `cutime` процесса HA. Вычитание по
+    цепочке до живого предка оставляет в `frames` только хвост последней минуты."""
+    proc.host(1000, 9000)
+    proc.proc(HA, 1, 10, 100, 50)
+    proc.proc(200, HA, 20, 500, 20)    # video_worker (kids=20 от более раннего процесса)
+    proc.proc(300, 200, 30, 1000, 0)   # ffmpeg записи (внук HA)
+    proc.proc(301, 300, 31, 300, 0)    # правнук HA
+    load = host_load.HostLoad(FakeHost(), "ha")
+    load.measure({"ha": HA, "video_worker": 200, "record:a": 300}, {}, moment=0.0)
+
+    proc.host(4000, 18000)
+    for gone in (200, 300, 301):
+        proc.gone(gone)
+    # Ядро передало HA время всех троих + хвост 1,2 с за последнюю минуту.
+    proc.proc(HA, 1, 10, 100, 50 + (500 + 20) + 1000 + 300 + 1.2)
+    proc.proc(201, HA, 80, 2.4)
+    rows = _rows(load.measure({"ha": HA, "video_worker": 201}, {}, moment=60.0))
+
+    assert rows["frames"]["cpu"] == 1.0
+    assert rows["video_worker"]["cpu"] == 2.0
+    assert rows["ha"]["cpu"] == 0.0
+
+
+def test_повторный_pid_умершего_родителя_не_ломает_вычитание_внука(proc: FakeProc) -> None:
+    """Новый `video_worker` занял тот же pid, что и умерший прежний: проверка `start` не
+    останавливается на новом процессе, вычитает внука из `frames` и не обнуляет новый воркер."""
+    proc.host(1000, 9000)
+    proc.proc(HA, 1, 10, 100, 0)
+    proc.proc(200, HA, 20, 50, 0)
+    proc.proc(300, 200, 30, 600, 0)
+    load = host_load.HostLoad(FakeHost(), "ha")
+    load.measure({"ha": HA, "video_worker": 200, "record:a": 300}, {}, moment=0.0)
+
+    proc.host(4000, 18000)
+    proc.gone(300)
+    proc.proc(HA, 1, 10, 100, 50 + 600 + 1.2)
+    proc.proc(200, HA, 90, 2.4, 0)  # тот же pid, другой start
+    rows = _rows(load.measure({"ha": HA, "video_worker": 200}, {}, moment=60.0))
+
+    assert rows["frames"]["cpu"] == 1.0
+    assert rows["video_worker"]["cpu"] == 2.0
+
+
+def test_ушедшая_ветка_под_отслеживаемой_группой_вычитается_из_неё(proc: FakeProc) -> None:
+    """Живой отслеживаемый процесс (`go2rtc`) дождался дочерней ветки `sh` → `ffmpeg`: накопленное
+    время внука вычитается из `go2rtc`, а не теряется и не уходит в `frames`."""
+    proc.host(1000, 9000)
+    proc.proc(HA, 1, 10, 100, 0)
+    proc.proc(200, HA, 20, 40, 0)
+    proc.proc(250, 200, 25, 10, 0)
+    proc.proc(300, 250, 30, 300, 0)
+    load = host_load.HostLoad(FakeHost(), "ha")
+    load.measure({"ha": HA, "go2rtc": 200}, {}, moment=0.0)
+
+    proc.host(4000, 18000)
+    proc.gone(250)
+    proc.gone(300)
+    proc.proc(HA, 1, 10, 100, 0)
+    proc.proc(200, HA, 20, 42.4, 10 + 300 + 1.2)
+    rows = _rows(load.measure({"ha": HA, "go2rtc": 200}, {}, moment=60.0))
+
+    assert rows["go2rtc"]["cpu"] == 3.0  # (2.4 + 1.2) / 120
+    assert rows["frames"]["cpu"] == 0.0
