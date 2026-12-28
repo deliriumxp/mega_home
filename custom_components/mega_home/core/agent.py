@@ -28,16 +28,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 
 from . import conditions, connect
+from .agent_reactive import Later, ReactiveWatcher, is_reactive, valid_reactive
 from .api import ManagerClient, ManagerError
 from .const import LOGGER
-from .host import Host, PeriodicSave
+from .host import Host, PeriodicSave, spawn
 from .ops_base import OpError
 from .probe import run as run_probe
+from .source import StateSource
 
 # Тик сторожа. Само правило говорит, как часто ему выполняться (`everySec`);
 # тик только будит проверку «кому пора». Мельче незачем: минута — самый частый
@@ -53,24 +57,52 @@ MAX_PENDING_REPORTS = 100
 # Сколько заданий готовы выполнить по одному правилу. Тот же потолок, что у
 # пробы: больше — это уже не проверка, а обход сети.
 MAX_PROBES = 8
+# Задержка склейки отчётов перед немедленной отправкой менеджеру.
+SYNC_DEBOUNCE_S = 0.3
+
+
+def _call_later(delay: float, fn: Callable[[], None]) -> Callable[[], None]:
+    return asyncio.get_running_loop().call_later(delay, fn).cancel
 
 
 class AgentRunner:
     """Исполнитель правил. Ничего не знает о том, ЧТО он сторожит."""
 
-    def __init__(self, env: Host, client: ManagerClient) -> None:
+    def __init__(
+        self,
+        env: Host,
+        client: ManagerClient,
+        source: StateSource | None = None,
+        clock: Callable[[], float] = time.time,
+        later: Later | None = None,
+    ) -> None:
         self._env = env
         self._client = client
+        self._source = source
+        self._clock = clock
+        self._later: Later = later or _call_later
         self._store = env.store(STORE_KEY, STORE_VERSION)
         self._saver = PeriodicSave(self._store, self._snapshot)
         self._version: str | None = None
         self._rules: list[dict[str, Any]] = []
         # Состояние по правилу: когда началась непрерывная серия нарушений,
-        # когда последний раз срабатывало действие и сколько раз за сутки.
+        # когда последний раз срабатывало действие и сколько раз за сутки
+        # (или `active`/`inTrigger` для реактивных правил по сущностям).
         self._state: dict[str, dict[str, Any]] = {}
         self._pending: list[dict[str, Any]] = []
         self._unsub: Any = None
         self._busy = False
+        self._reactive = ReactiveWatcher(
+            source,
+            lambda rid: self._state.setdefault(rid, {}),
+            self._report,
+            lambda rule, rstate: spawn(self._env, self._async_act_safe(rule, rstate), "mega_home agent action"),
+            self._saver.touch,
+            self._later,
+        )
+        self._sync_handle: asyncio.TimerHandle | None = None
+        self._sync_loop: asyncio.AbstractEventLoop | None = None
+        self._sync_lock: asyncio.Lock | None = None
 
     # --- жизненный цикл ---
 
@@ -89,11 +121,14 @@ class AgentRunner:
         if self._rules:
             LOGGER.info("Сторож объекта поднят из кэша: правил %d", len(self._rules))
         self._unsub = self._env.every(TICK, self._async_tick)
+        self._reactive.bind(self._rules, evaluate=True)
 
     async def async_stop(self) -> None:
         if self._unsub:
             self._unsub()
             self._unsub = None
+        self._reactive.stop()
+        self._cancel_sync_timer()
         await self._async_save()
 
     # --- обмен с менеджером ---
@@ -105,30 +140,44 @@ class AgentRunner:
         «контроллер перезагрузился ночью» обязано доехать до журнала объекта
         даже с недельным опозданием, иначе жилец узнает об этом раньше нас.
         """
-        pending = list(self._pending)
+        self._cancel_sync_timer()
+        if self._sync_lock is None:
+            self._sync_lock = asyncio.Lock()
+        async with self._sync_lock:
+            pending = list(self._pending)
+            try:
+                answer = await self._client.async_agent(self._version, pending)
+            except ManagerError as err:
+                LOGGER.debug("Правила сторожа не обновлены (менеджер недоступен): %s", err)
+                return
+            # Отчёты приняты — очередь чистим ровно на ту длину, что отправляли:
+            # за время запроса сторож мог дописать в неё новое событие.
+            self._pending = self._pending[len(pending) :]
+            changed = bool(pending)
+            if not answer.get("unchanged"):
+                rules = answer.get("rules")
+                if isinstance(rules, list):
+                    prev_rules = self._rules
+                    self._rules = [r for r in rules if _valid(r)]
+                    self._version = answer.get("version")
+                    # Состояние правил, которых больше нет, уносим вместе с ними:
+                    # иначе снятая и через месяц включённая галка сработала бы по
+                    # старой серии нарушений мгновенно.
+                    alive = {r["id"] for r in self._rules}
+                    self._state = {k: v for k, v in self._state.items() if k in alive}
+                    self._reactive.bind(self._rules, prev_rules=prev_rules, evaluate=True)
+                    LOGGER.info("Правила сторожа обновлены: %d", len(self._rules))
+                    changed = True
+            if changed:
+                await self._async_save()
+
+    async def _async_act_safe(self, rule: dict[str, Any], rstate: dict[str, Any]) -> None:
         try:
-            answer = await self._client.async_agent(self._version, pending)
-        except ManagerError as err:
-            LOGGER.debug("Правила сторожа не обновлены (менеджер недоступен): %s", err)
-            return
-        # Отчёты приняты — очередь чистим ровно на ту длину, что отправляли:
-        # за время запроса сторож мог дописать в неё новое событие.
-        self._pending = self._pending[len(pending) :]
-        changed = bool(pending)
-        if not answer.get("unchanged"):
-            rules = answer.get("rules")
-            if isinstance(rules, list):
-                self._rules = [r for r in rules if _valid(r)]
-                self._version = answer.get("version")
-                # Состояние правил, которых больше нет, уносим вместе с ними:
-                # иначе снятая и через месяц включённая галка сработала бы по
-                # старой серии нарушений мгновенно.
-                alive = {r["id"] for r in self._rules}
-                self._state = {k: v for k, v in self._state.items() if k in alive}
-                LOGGER.info("Правила сторожа обновлены: %d", len(self._rules))
-                changed = True
-        if changed:
-            await self._async_save()
+            await self._async_act(rule, rstate, self._clock())
+        except Exception as err:  # noqa: BLE001 - действие одного правила не роняет остальные
+            text = str(err)[:200]
+            LOGGER.warning("Действие правила «%s» не выполнено: %s", rule["id"], text)
+            self._report(rule["id"], "error", text)
 
     # --- собственно сторож ---
 
@@ -141,6 +190,8 @@ class AgentRunner:
         reports = len(self._pending)
         try:
             for rule in self._rules:
+                if is_reactive(rule):
+                    continue
                 state = self._state.setdefault(rule["id"], {})
                 ran = state.get("ranAt")
                 try:
@@ -173,7 +224,7 @@ class AgentRunner:
             self._busy = False
 
     async def _async_run_rule(self, rule: dict[str, Any]) -> None:
-        now = time.time()
+        now = self._clock()
         rule_id = rule["id"]
         state = self._state.setdefault(rule_id, {})
         if now - float(state.get("ranAt", 0)) < float(rule["everySec"]):
@@ -213,7 +264,8 @@ class AgentRunner:
         if not state.get("reported"):
             state["reported"] = True
             self._report(rule_id, "fail", rule.get("note"))
-        await self._async_act(rule, state, now)
+        if rule.get("action") is not None:
+            await self._async_act(rule, state, now)
 
     async def _async_act(self, rule: dict[str, Any], state: dict[str, Any], now: float) -> None:
         action = rule["action"]
@@ -267,14 +319,49 @@ class AgentRunner:
 
     # --- отчёты ---
 
-    def _report(self, rule_id: str, event: str, note: str | None = None) -> None:
-        self._pending.append(
-            {"ruleId": rule_id, "at": int(time.time() * 1000), "event": event, "note": note}
-        )
+    def _report(
+        self,
+        rule_id: str,
+        event: str,
+        note: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        item: dict[str, Any] = {
+            "ruleId": rule_id,
+            "at": int(self._clock() * 1000),
+            "event": event,
+            "note": note,
+        }
+        if data is not None:
+            item["data"] = data
+        self._pending.append(item)
         # Режем СТАРЫЕ: последние события важнее первых, а очередь после месяца
         # офлайна не должна расти вечно.
         if len(self._pending) > MAX_PENDING_REPORTS:
             self._pending = self._pending[-MAX_PENDING_REPORTS:]
+        spawn(self._env, self._async_save(), "mega_home agent flush")
+        self._schedule_sync()
+
+    def _schedule_sync(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._sync_handle is not None and not self._sync_handle.cancelled() and self._sync_loop is loop:
+            return
+        self._sync_loop = loop
+        self._sync_handle = loop.call_later(SYNC_DEBOUNCE_S, self._fire_sync)
+
+    def _fire_sync(self) -> None:
+        self._sync_handle = None
+        self._sync_loop = None
+        spawn(self._env, self.async_sync(), "mega_home agent sync")
+
+    def _cancel_sync_timer(self) -> None:
+        if self._sync_handle is not None:
+            self._sync_handle.cancel()
+            self._sync_handle = None
+            self._sync_loop = None
 
     async def _async_save(self) -> None:
         await self._saver.flush()
@@ -295,29 +382,42 @@ class AgentRunner:
         }
 
 
+def _valid_action(action: Any) -> bool:
+    if action is None:
+        return True
+    try:
+        return (
+            isinstance(action, dict)
+            and _has_tasks(action)
+            and float(action["cooldownSec"]) >= 0
+            and int(action["maxPerDay"]) > 0
+        )
+    except (TypeError, ValueError, KeyError):
+        return False
+
+
 def _valid(rule: Any) -> bool:
     """Правило пригодно к исполнению.
 
     ⚠ Проверяем ФОРМУ, а не смысл: смысл — дело менеджера. Но битое правило
-    (нет `action`, `everySec` строкой) уронило бы тик до остальных правил, и
-    сторож молча перестал бы существовать целиком.
+    (нет `everySec` строкой или кривое условие) уронило бы тик до остальных
+    правил, и сторож молча перестал бы существовать целиком.
     """
     try:
+        if not isinstance(rule, dict) or not isinstance(rule.get("id"), str) or not rule["id"]:
+            return False
+        if not _valid_action(rule.get("action")):
+            return False
+        if "watch" in rule and rule["watch"] is not None:
+            return valid_reactive(rule)
         return (
-            isinstance(rule, dict)
-            and isinstance(rule.get("id"), str)
-            and rule["id"]
-            and _has_tasks(rule)
+            _has_tasks(rule)
             and isinstance(rule.get("healthy"), list)
-            and rule["healthy"]
+            and bool(rule["healthy"])
             # Необязательное: правила менеджера старше этого поля его не несут.
             and isinstance(rule.get("pauseIf") or [], list)
             and float(rule["everySec"]) > 0
             and float(rule["failForSec"]) >= 0
-            and isinstance(rule.get("action"), dict)
-            and _has_tasks(rule["action"])
-            and float(rule["action"]["cooldownSec"]) >= 0
-            and int(rule["action"]["maxPerDay"]) > 0
         )
     except (TypeError, ValueError, KeyError):
         return False

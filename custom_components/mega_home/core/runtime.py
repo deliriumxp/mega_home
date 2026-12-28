@@ -227,7 +227,7 @@ class HomeRuntimeMixin:
             },
         )
         self.host_load = HostLoad(self.env, host_load_key)
-        self.agent = AgentRunner(self.env, self.client)
+        self.agent = AgentRunner(self.env, self.client, source=self.source)
         self.observer = Observer(self.env)
         return cleanups
 

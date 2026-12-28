@@ -106,6 +106,9 @@ class BaseLink:
                     hello_frame = await self._hello()
                     await socket.send_json(hello_frame)
                     await self._on_hello_sent(socket, hello_frame)
+                    agent = getattr(self._coordinator, "agent", None)
+                    if agent is not None:
+                        self._track(agent.async_sync(), "mega_home_link_agent")
 
                     from .stream import Streams
 
@@ -398,6 +401,11 @@ class BaseLink:
         if kind == "app_changed":
             if self._coordinator.bundle:
                 self._track(self._sync_bundle(payload.get("version"), socket), "mega_home_link_bundle")
+            return
+        if kind == "agent_changed":
+            agent = getattr(self._coordinator, "agent", None)
+            if agent is not None:
+                self._track(agent.async_sync(), "mega_home_link_agent")
             return
         if kind in ("video_changed", "models_changed"):
             store_name = "video_store" if kind == "video_changed" else "models_store"

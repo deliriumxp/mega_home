@@ -338,3 +338,82 @@ def test_семафор_ограничивает_медленные_req_но_н�
 
     asyncio.run(run())
     assert len(socket.sent) == 6
+
+
+def test_agent_changed_и_подключение_запускают_синк_сторожа():
+    import aiohttp
+    from mega_home.link import BaseLink
+
+    syncs: list[str] = []
+
+    class _FakeAgent:
+        async def async_sync(self) -> None:
+            syncs.append("sync")
+
+    class _Coord:
+        bundle = None
+        version = "v1"
+        agent = _FakeAgent()
+
+        def __init__(self, session) -> None:
+            self.env = type("_Env", (), {"session": lambda _self, verify_ssl=True: session})()
+
+    class _Socket:
+        close_code = 1000
+
+        def __init__(self, frames) -> None:
+            self._frames = iter(frames)
+            self.sent: list[dict] = []
+
+        async def send_json(self, payload: dict, dumps=None) -> None:
+            self.sent.append(payload)
+
+        async def close(self) -> None:
+            return None
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.sleep(0)
+            try:
+                return next(self._frames)
+            except StopIteration as err:
+                raise StopAsyncIteration from err
+
+    ws = _Socket([
+        aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, '{"t":"agent_changed"}', None),
+        aiohttp.WSMessage(aiohttp.WSMsgType.CLOSED, None, None),
+    ])
+
+    class _Session:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def ws_connect(self, url: str, *, headers: dict, heartbeat: int):
+            self.calls += 1
+            if self.calls == 1:
+                return ws
+            raise asyncio.CancelledError
+
+    class _TestLink(BaseLink):
+        def _connection_params(self) -> tuple[str, str, bool]:
+            return ("https://manager.test", "secret", True)
+
+        async def _hello(self) -> dict:
+            return {"t": "hello", "version": "0.8.31"}
+
+    instance = _TestLink(_Coord(_Session()))
+
+    async def run() -> None:
+        orig_sleep = asyncio.sleep
+        asyncio.sleep = lambda _delay: orig_sleep(0)  # type: ignore[assignment]
+        try:
+            await instance._run()
+        except asyncio.CancelledError:
+            pass
+        finally:
+            asyncio.sleep = orig_sleep  # type: ignore[assignment]
+
+    asyncio.run(run())
+    assert len(syncs) == 2  # подключение + кадр agent_changed
