@@ -380,7 +380,11 @@ class BaseLink:
         kind = payload.get("t")
         if isinstance(kind, str) and kind.startswith("stream."):
             if self._streams is not None:
-                await self._streams.dispatch(payload)
+                req = payload.get("req") if kind == "stream.open" else None
+                bundle = bool(req.get("resident")) if isinstance(req, dict) else True
+                if isinstance(req, dict) and "resident" in req:
+                    payload = {**payload, "req": {k: v for k, v in req.items() if k != "resident"}}
+                await self._streams.dispatch(payload, bundle=bundle)
             return
         if kind == "event-ack":
             for name in ("events", "dev_log"):

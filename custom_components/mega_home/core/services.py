@@ -104,7 +104,7 @@ def entry(name: str) -> Service | None:
     return REGISTRY.get(name)
 
 
-async def call_resident(coordinator: Any, request: dict[str, Any], access: Any) -> dict | None:
+async def call_resident(coordinator: Any, request: dict[str, Any], access: Any, *, bundle: bool = False) -> dict | None:
     """Внутренние службы дома принимают права от двери, отдельно от описания вызова."""
     name = request.get("host")
     if not isinstance(name, str):
@@ -117,11 +117,17 @@ async def call_resident(coordinator: Any, request: dict[str, Any], access: Any) 
     if request.get("kind") != "http" or request.get("method") != "POST":
         raise OpError("Личная служба принимает запросы POST", 405)
     body = request.get("body")
-    if not isinstance(body, str) or len(body) > 4096:
+    if body is None:
+        parsed: dict[str, Any] = {}
+    elif isinstance(body, str) and len(body) <= 65536:
+        parsed = json_body(body)
+    else:
         raise OpError("Некорректный запрос личной службы")
+    path = request.get("path")
+    parsed = {**parsed, **({"_path": path} if isinstance(path, str) and path and "_path" not in parsed else {}), "_bundle": bool(bundle)}
     status = 200
     try:
-        data = await service(access == "manage", json_body(body))
+        data = await service(access == "manage", parsed)
     except OpError as error:
         status, data = error.status, {"message": error.message}
     return {"status": status, "headers": {"Content-Type": "application/json"}, "body": dumps(data)}

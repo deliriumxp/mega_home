@@ -145,7 +145,7 @@ class Streams:
         self._opening_ids: set[int] = set()
         self._abandoned: set[int] = set()
 
-    async def dispatch(self, payload: dict[str, Any]) -> bool:
+    async def dispatch(self, payload: dict[str, Any], *, bundle: bool = True) -> bool:
         """Управляющий кадр ИЗ ЦИКЛА ЧТЕНИЯ сокета. `True` — кадр наш.
 
         ⚠ `stream.open` соединяется с устройством, и до адреса за упавшим
@@ -163,13 +163,13 @@ class Streams:
             stream_id = payload.get("id")
             if isinstance(stream_id, int):
                 self._opening_ids.add(stream_id)
-            task = asyncio.ensure_future(self._open(payload))
+            task = asyncio.ensure_future(self._open(payload, bundle=bundle))
             self._opening_tasks.add(task)
             task.add_done_callback(self._opening_tasks.discard)
             return True
-        return await self.handle(payload)
+        return await self.handle(payload, bundle=bundle)
 
-    async def handle(self, payload: dict[str, Any]) -> bool:
+    async def handle(self, payload: dict[str, Any], *, bundle: bool = True) -> bool:
         """Управляющий кадр. `True` — кадр наш и обработан.
 
         Открытие здесь ЖДЁТСЯ — форма для того, кому нужен результат по месту
@@ -177,7 +177,7 @@ class Streams:
         """
         kind = payload.get("t")
         if kind == "stream.open":
-            await self._open(payload)
+            await self._open(payload, bundle=bundle)
             return True
         if kind == "stream.close":
             await self._close(payload.get("id"))
@@ -234,19 +234,18 @@ class Streams:
                 asyncio.gather(*(stream.stop(None) for stream in streams), return_exceptions=True)
             )
 
-    async def _open(self, payload: dict[str, Any]) -> None:
+    async def _open(self, payload: dict[str, Any], *, bundle: bool = True) -> None:
         stream_id = payload.get("id")
         if not isinstance(stream_id, int):
             return
         self._opening_ids.add(stream_id)
         try:
-            await self._connect(stream_id, payload)
+            await self.open(stream_id, payload.get("req"), bundle=bundle)
         finally:
             self._opening_ids.discard(stream_id)
             self._abandoned.discard(stream_id)
 
-    async def _connect(self, stream_id: int, payload: dict[str, Any]) -> None:
-        req = payload.get("req")
+    async def open(self, stream_id: int, req: Any, *, bundle: bool = True) -> None:
         if not isinstance(req, dict):
             await self._fail(stream_id, "описание сессии — объект req (ConnectRequest)")
             return
@@ -263,8 +262,7 @@ class Streams:
         # — у `connect` она отвергала `0.0.0.0` и зарезервированное, здесь
         # список был свой.
         try:
-            # Сессии — дорога бандла (своя дверь или пересылка менеджером): запреты бандла в силе.
-            req = connect_mod.with_service(req, bundle=True)
+            req = connect_mod.with_service(req, bundle=bundle)
             host, port = connect_mod.resolve_address(req)
             # Голому сокету имя — проверенным адресом (`connect.socket_target`); у ws и http это
             # делает соединитель aiohttp. UDP-сокет сессии — IPv4, как у одиночного вызова.
@@ -287,7 +285,7 @@ class Streams:
                 )
                 stream = UdpSession(stream_id, transport, protocol, self, idle)
             elif kind == "ws":
-                stream = WsSession(stream_id, req, host, port, self, idle)
+                stream = WsSession(stream_id, req, host, port, self, idle, bundle=bundle)
             elif kind == "http":
                 stream = HttpSession(stream_id, req, self, idle)
             elif kind == "tcp":

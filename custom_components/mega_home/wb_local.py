@@ -11,9 +11,11 @@ from typing import Any
 from .core import services
 from .core.const import LOGGER
 from .core.mqtt import MqttClient, MqttError
+from .standalone.knx_proto import DEFAULT_KNX_PORT as KNX_DEFAULT_PORT, probe_knx_gateway
 
 SERVICE_NAME = "mqtt"
 DEFAULT_PORT = 1883
+KNX_PROBE_TIMEOUT_S = 0.4
 CONNECT_TIMEOUT_S = 1.5
 COLLECT_TIMEOUT_S = 0.6
 SERIAL_GRACE_S = 0.25
@@ -46,8 +48,36 @@ def is_wb_host() -> bool:
 _is_wb_host = is_wb_host
 
 
-async def detect(port: int = DEFAULT_PORT, host: str = "127.0.0.1") -> dict[str, Any] | None:
-    """Проверить локальный брокер Wiren Board; если отвечает — зарегистрировать службу `mqtt`."""
+async def detect_knx(
+    host: str = "127.0.0.1",
+    port: int | None = None,
+    timeout: float = KNX_PROBE_TIMEOUT_S,
+) -> dict[str, Any] | None:
+    """Быстро опросить локальный шлюз KNXnet/IP (`knxd` на UDP :3671)."""
+    target_port = KNX_DEFAULT_PORT if port is None else port
+    try:
+        return await probe_knx_gateway(host, target_port, timeout=timeout)
+    except Exception as err:  # noqa: BLE001 - обнаружение не должно ронять канал
+        LOGGER.debug("Local WB KNX probe failed: %s", err)
+        return None
+
+
+async def detect(
+    port: int | None = None,
+    host: str = "127.0.0.1",
+    *,
+    knx_port: int | None = None,
+    knx_timeout: float = KNX_PROBE_TIMEOUT_S,
+) -> dict[str, Any] | None:
+    """Проверить локальный брокер Wiren Board и шлюз KNX; если отвечает MQTT — зарегистрировать `mqtt`."""
+    mqtt_port = DEFAULT_PORT if port is None else port
+    effective_knx_port = (
+        KNX_DEFAULT_PORT if (knx_port is None and (port is None or port == DEFAULT_PORT)) else knx_port
+    )
+    knx_task: asyncio.Task[dict[str, Any] | None] | None = None
+    if effective_knx_port is not None and effective_knx_port > 0:
+        knx_task = asyncio.ensure_future(detect_knx(host=host, port=effective_knx_port, timeout=knx_timeout))
+
     topics: dict[str, str] = {}
     got_any = asyncio.Event()
     got_sn = asyncio.Event()
@@ -62,10 +92,11 @@ async def detect(port: int = DEFAULT_PORT, host: str = "127.0.0.1") -> dict[str,
 
     client = MqttClient(
         host,
-        port,
+        mqtt_port,
         client_id=f"mega_home_wb_{token_hex(3)}",
         on_message=on_message,
     )
+    mqtt_facts: dict[str, Any] | None = None
     try:
         await client.connect(CONNECT_TIMEOUT_S)
         await client.subscribe(["/devices/system/controls/Short SN", "/devices/system/meta", "/devices/+/meta"])
@@ -80,26 +111,34 @@ async def detect(port: int = DEFAULT_PORT, host: str = "127.0.0.1") -> dict[str,
     except MqttError as err:
         msg = str(err)
         if any(marker in msg for marker in _AUTH_ERRORS) and is_wb_host():
-            services.register(SERVICE_NAME, port, bundle_guard=_manager_only)
-            return {"host": SERVICE_NAME, "port": port, "auth_required": True, "serial": _serial_from_hostname()}
-        if is_wb_host() and port == DEFAULT_PORT:
-            services.register(SERVICE_NAME, port, bundle_guard=_manager_only)
-        LOGGER.debug("Local WB MQTT unavailable: %s", err)
-        return None
+            services.register(SERVICE_NAME, mqtt_port, bundle_guard=_manager_only)
+            mqtt_facts = {"host": SERVICE_NAME, "port": mqtt_port, "auth_required": True, "serial": _serial_from_hostname()}
+        else:
+            if is_wb_host() and mqtt_port == DEFAULT_PORT:
+                services.register(SERVICE_NAME, mqtt_port, bundle_guard=_manager_only)
+            LOGGER.debug("Local WB MQTT unavailable: %s", err)
     except OSError as err:
-        if is_wb_host() and port == DEFAULT_PORT:
-            services.register(SERVICE_NAME, port, bundle_guard=_manager_only)
+        if is_wb_host() and mqtt_port == DEFAULT_PORT:
+            services.register(SERVICE_NAME, mqtt_port, bundle_guard=_manager_only)
         LOGGER.debug("Local WB MQTT unavailable: %s", err)
-        return None
+    else:
+        if got_any.is_set():
+            serial = topics.get("/devices/system/controls/Short SN") or _serial_from_hostname()
+            services.register(SERVICE_NAME, mqtt_port, bundle_guard=_manager_only)
+            mqtt_facts = {"host": SERVICE_NAME, "port": mqtt_port, "auth_required": False, "serial": serial}
     finally:
         await client.close()
 
-    if not got_any.is_set():
-        return None
+    if knx_task is None:
+        return mqtt_facts
 
-    serial = topics.get("/devices/system/controls/Short SN") or _serial_from_hostname()
-    services.register(SERVICE_NAME, port, bundle_guard=_manager_only)
-    return {"host": SERVICE_NAME, "port": port, "auth_required": False, "serial": serial}
+    knx_facts = await knx_task
+    if mqtt_facts is not None:
+        mqtt_facts["knx"] = knx_facts
+        return mqtt_facts
+    if knx_facts is not None:
+        return {"knx": knx_facts}
+    return None
 
 
 def unregister() -> None:

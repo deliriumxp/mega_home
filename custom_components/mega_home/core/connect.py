@@ -201,7 +201,7 @@ def _guarded(service: services.Service, what: str, value: str, bundle: bool) -> 
         service.bundle_guard(what, value) if bundle and service.bundle_guard else None
     )
 
-def refused(payload: dict[str, Any], what: str, value: str) -> str | None:
+def refused(payload: dict[str, Any], what: str, value: str, bundle: bool = True) -> str | None:
     """Причина отказа службы на кадр открытой сессии; `None` — пропустить (`Service.guard`, а сессия —
     дорога бандла, поэтому и `bundle_guard`)."""
     service = services.entry(str(payload.get("host") or "").strip())
@@ -212,7 +212,7 @@ def refused(payload: dict[str, Any], what: str, value: str) -> str | None:
             value = service_path(value)[0]
         except OpError as err:
             return err.message
-    return _guarded(service, what, value, True)
+    return _guarded(service, what, value, bundle)
 
 # Знаки, которые в пути службы остаются как есть (RFC 3986, `pchar`), — остальное кодируется заново.
 _PATH_SAFE = "/:@!$&'()*+,;=~"

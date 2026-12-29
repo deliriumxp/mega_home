@@ -17,6 +17,10 @@ from .source import CommandRejected, CommandUnknown, StateSource
 SCENARIO_ACTION = "Сценарий"
 
 
+def _is_standalone(source: Any) -> bool:
+    return bool(getattr(source, "is_standalone", False) or getattr(source, "mqtt", None) is not None)
+
+
 async def command(
     coordinator: Any, payload: dict[str, Any], by: Actor | None = None
 ) -> dict[str, Any]:
@@ -24,10 +28,17 @@ async def command(
 
     `by` — кто скомандовал (`ops_base.actor`): его подписывает журнал источника.
     """
+    standalone = _is_standalone(getattr(coordinator, "source", None))
+    if payload.get("id") == "knx.bus" and standalone:
+        cmd = payload.get("command")
+        if cmd not in ("read", "send"):
+            raise OpError("Команда шины не поддерживается", HTTPStatus.NOT_FOUND)
+        val = payload.get("value")
+        await call(coordinator.source, "knx", str(cmd), {"entity_id": "knx.bus", **(val if isinstance(val, dict) else {})}, by=by)
+        return {"accepted": True}
     tile = find(coordinator.data.get("tiles", []), payload.get("id"))
     if tile is None:
         raise OpError("Устройство не найдено", HTTPStatus.NOT_FOUND)
-    standalone = getattr(getattr(coordinator, "source", None), "mqtt", None) is not None
     if not tile.get("entityId"):
         raise OpError("Элемент ещё не добавлен в службу дома — управлять им пока нечем" if standalone else "Элемент ещё не отправлен в Home Assistant — управлять им пока нечем")
 
@@ -93,7 +104,7 @@ async def scenario(
     item = find(coordinator.data.get("scenarios", []), payload.get("id"))
     if item is None:
         raise OpError("Сценарий не найден", HTTPStatus.NOT_FOUND)
-    standalone = getattr(getattr(coordinator, "source", None), "mqtt", None) is not None
+    standalone = _is_standalone(getattr(coordinator, "source", None))
     if not item.get("entityId"):
         msg = "Сценарий недоступен без Home Assistant" if standalone else "Сценарий не создан в Home Assistant"
         raise OpError(msg, HTTPStatus.NOT_FOUND)
@@ -121,7 +132,7 @@ async def call(
     Without this the resident would get a bare 500 for a house that is simply
     not set up yet.
     """
-    standalone = getattr(source, "mqtt", None) is not None
+    standalone = _is_standalone(source)
     try:
         # Источник ждёт выполнения службы: отказ приходит ответом на команду.
         result = await source.call(domain, service, data, response, by)

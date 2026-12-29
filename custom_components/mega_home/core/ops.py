@@ -85,12 +85,7 @@ async def run(coordinator: Any, op: str, payload: dict[str, Any] | None) -> Any:
     if op == "scenario":
         return await scenario(coordinator, data, actor(data.get("actor"), data, VIA_REMOTE))
     if op == "connect":
-        # Единственный контракт транспорта наружу (`connect.py`): один код для
-        # операции канала и для локального маршрута `api/connect`
-        # (`relay_api.py`), ответы одинаковые. Заменил собой именованные
-        # операции по видам (`webrtc`, `gateway`) — глагол по классу
-        # устройства был перечнем, а перечень и есть адаптер.
-        return await connect(coordinator, data)
+        return await connect(coordinator, data, resident_access="manage")
     if op == "http":
         # Перенос ОБЫЧНОГО запроса к API ЭТОГО дома (`relay_api.py`): жилец
         # снаружи должен уметь ровно то же, что дома, и теми же путями (фото,
@@ -170,7 +165,7 @@ async def connect(
     устройства — исполнение живёт в `connect.py`, здесь только точка входа,
     общая с локальным маршрутом `api/connect` (`relay_api.py`, `bundle` — зовёт бандл).
     """
-    answer = await services.call_resident(coordinator, payload, resident_access)
+    answer = await services.call_resident(coordinator, payload, resident_access, bundle=bundle)
     if answer is not None:
         return answer
     cache = getattr(coordinator, "reduce_cache", None)
@@ -280,7 +275,8 @@ def config(coordinator: Any) -> dict[str, Any]:
             # Поднятые службы транспорта и есть ли у вызова к ним учётка дома: «служба
             # `ha` с учёткой» — ответ на «доступен ли бандлу API источника» (расписания).
             "services": {
-                name: {"auth": bool(s.headers or s.ws_open)} for name, s in services.REGISTRY.items()
+                **{name: {"auth": bool(s.headers or s.ws_open)} for name, s in services.REGISTRY.items()},
+                **{name: {"auth": True} for name in (getattr(coordinator, "resident_services", None) or {})},
             },
         },
     }

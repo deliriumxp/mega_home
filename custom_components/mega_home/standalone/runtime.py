@@ -18,9 +18,13 @@ from ..core.const import DEFAULT_UPDATE_INTERVAL, LOGGER, MAX_UPDATE_INTERVAL
 from ..core.host import PlainHost
 from ..core.runtime import HomeRuntimeMixin, MAX_ICON_BYTES
 from ..host_system import switch_unit
+from .history import StandaloneHistory
 from .http import build_app
+from .knx_ws import KnxTelegramWs
 from .link import StandaloneLink
+from .scheduler import StandaloneScheduler
 from .source import StandaloneSource
+from .store_rpc import build_store_rpc
 from .update import PACKAGE_DIR, async_self_update
 
 DEFAULT_PORT = 8190
@@ -66,6 +70,9 @@ class StandaloneCoordinator(HomeRuntimeMixin):
         self._runner: web.AppRunner | None = None
         self._dev_log_uninstall: Callable[[], None] | None = None
         self._core_cleanups: list[Callable[[], None]] = []
+        self.history = StandaloneHistory(env.path("history.json"), source)
+        self.scheduler = StandaloneScheduler(source.store, source.automation, source, env=env)
+        self.knx_ws = KnxTelegramWs(source.knx)
         self.bound_port = port
 
     def async_add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
@@ -88,6 +95,9 @@ class StandaloneCoordinator(HomeRuntimeMixin):
         """Создать подсистемы и HTTP-приложение без запуска сетевого ввода-вывода."""
         self.client = ManagerClient(self.env.session(self._verify_ssl), self._manager_url, self._token)
         self._core_cleanups = self.init_core_subsystems("standalone")
+        self.resident_services["store"] = build_store_rpc(
+            self.scheduler, self.history, self.source.automation
+        )
         self.self_update = partial(
             async_self_update,
             self.env,
@@ -104,6 +114,8 @@ class StandaloneCoordinator(HomeRuntimeMixin):
         assert self.bundle is not None and self.dev_log is not None
         await self.bundle.async_load()
         await self.async_load_cache()
+        await self.source.store.async_load()
+        await self.history.async_load()
         await self.async_load_core_subsystems()
         self._dev_log_uninstall = self.dev_log.install()
 
@@ -122,6 +134,10 @@ class StandaloneCoordinator(HomeRuntimeMixin):
         except OSError as err:
             LOGGER.warning("Нагрузка контроллера не поднялась: %s", err)
 
+        await self.knx_ws.async_start()
+        self.scheduler.start()
+        self.source.light_profiles.start()
+        self.history.start()
         await self.agent.async_start()
         await self.agent.async_sync()
         await self.observer.async_start()
@@ -158,10 +174,13 @@ class StandaloneCoordinator(HomeRuntimeMixin):
         if self.observer is not None:
             await self.observer.async_stop()
         self.stop_state_subsystems()
+        self.scheduler.stop()
+        self.history.stop()
         for cleanup in self._core_cleanups:
             cleanup()
         self._core_cleanups.clear()
         await self.source.async_stop()
+        self.history.flush()
         if self.mqtt_export is not None:
             await self.mqtt_export.async_stop()
         if self.event_sources is not None:
@@ -169,6 +188,7 @@ class StandaloneCoordinator(HomeRuntimeMixin):
         await self.async_flush_periodic()
         if self.host_load is not None:
             await self.host_load.async_stop()
+        await self.knx_ws.async_stop()
         if self._dev_log_uninstall is not None:
             self._dev_log_uninstall()
             self._dev_log_uninstall = None
@@ -221,7 +241,7 @@ class StandaloneCoordinator(HomeRuntimeMixin):
         return True
 
     def apply_config(self, config: dict[str, Any] | None) -> None:
-        super().apply_config(config, extra=(self.source,))
+        super().apply_config(config, extra=(self.source, self.scheduler, self.history))
 
     def _apply_devices(self, config: dict[str, Any] | None) -> None:
         self.apply_devices_and_processes(config)

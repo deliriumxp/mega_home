@@ -9,14 +9,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Optional
 
 from . import conditions
 from .changes import NOT_A_STATE
 from .source import EntityState, StateSource
 
 Later = Callable[[float, Callable[[], None]], Callable[[], None]]
-ReportFn = Callable[[str, str, str | None, dict[str, Any] | None], None]
+ReportFn = Callable[[str, str, Optional[str], Optional[dict[str, Any]]], None]
 ActFn = Callable[[dict[str, Any], dict[str, Any]], None]
 
 

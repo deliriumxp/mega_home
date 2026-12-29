@@ -57,7 +57,7 @@ def _installer_only(what: str, value: str) -> str | None:
     if path == "/probe" or path.startswith("/probe/"):
         return "поток камеры проверяет инсталлятор через менеджер"
     if (
-        path in ("/face-embed", "/face-sightings", "/custom-obj-embed", "/custom-obj-test")
+        path in ("/face-embed", "/face-sightings", "/frame-crop", "/custom-obj-embed", "/custom-obj-test")
         or path.startswith("/face-sightings/")
     ):
         return "эталоны и снимки распознавания настраивает инсталлятор через менеджер"

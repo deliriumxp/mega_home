@@ -176,9 +176,10 @@ class WsSession(SessionBase):
     послать посчитанное вызывающим, иначе не выражается вовсе.
     """
 
-    def __init__(self, stream_id: int, req: dict[str, Any], host: str, port: int, owner: Streams, idle: float) -> None:
+    def __init__(self, stream_id: int, req: dict[str, Any], host: str, port: int, owner: Streams, idle: float, *, bundle: bool = True) -> None:
         self.id = stream_id
         self._req = req
+        self._bundle = bundle
         self._url = f"{'wss' if req.get('tls') is True else 'ws'}://{host}:{port}{req.get('path') or '/'}"
         self._host, self._port = host, port
         self._owner = owner
@@ -197,7 +198,7 @@ class WsSession(SessionBase):
             return
         # Кадр к службе дома — через её запрет (`services.Service.guard`): учётку службы
         # ставит дом, и закрытое ею не открывается кадром вызывающего.
-        refused = connect_mod.refused(self._req, "frame", text)
+        refused = connect_mod.refused(self._req, "frame", text, bundle=self._bundle)
         if refused:
             await self._done(refused)
             return
