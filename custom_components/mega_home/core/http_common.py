@@ -78,6 +78,7 @@ ROUTED_PATHS: tuple[str, ...] = (
 ROUTE_PATTERNS: tuple[str, ...] = (
     *ROUTED_PATHS,
     f"{URL_API}/events",
+    f"{URL_API}/panel",
     f"{URL_API}/connect",
     f"{URL_API}/relay",
     f"{URL_PREFIX}/stream/{{token}}",
@@ -231,6 +232,22 @@ async def handle_events_get(coordinator: Any, request: web.Request) -> web.Strea
     if coordinator is None or not coordinator.data:
         return json_message("Дом ещё не синхронизирован с менеджером", HTTPStatus.SERVICE_UNAVAILABLE)
     return await StateStream(coordinator).run(request)
+
+
+async def handle_panel_ws(coordinator: Any, request: web.Request) -> web.StreamResponse:
+    """`GET api/panel`: двусторонний WebSocket-канал локальной настенной панели."""
+    refusal, key, _fresh = admit(coordinator, request)
+    if refusal is not None:
+        return refusal
+    panels = getattr(coordinator, "panels", None)
+    if panels is None:
+        return json_message("Канал панелей не поднят", HTTPStatus.SERVICE_UNAVAILABLE)
+    if request.headers.get("Upgrade", "").lower() != "websocket":
+        return json_message("Ожидается WebSocket", HTTPStatus.UPGRADE_REQUIRED)
+    socket = web.WebSocketResponse(heartbeat=WS_HEARTBEAT_S, max_msg_size=65536)
+    await socket.prepare(request)
+    await panels.serve(socket, device_id=request.query.get("deviceId"), auth_key=key)
+    return socket
 
 
 async def handle_relay_post(coordinator: Any, request: web.Request) -> web.Response:

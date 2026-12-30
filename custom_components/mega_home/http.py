@@ -148,6 +148,14 @@ class MegaHomeEventsView(_MegaHomeView):
         return await http_common.handle_events_get(_coordinator(request.app["hass"]), request)
 
 
+class MegaHomePanelView(_MegaHomeView):
+    url = f"{URL_API}/panel"
+    name = "api:mega_home:panel"
+
+    async def get(self, request: web.Request) -> web.StreamResponse:
+        return await http_common.handle_panel_ws(_coordinator(request.app["hass"]), request)
+
+
 class MegaHomeRelayView(_MegaHomeView):
     url = f"{URL_API}/relay"
     name = "api:mega_home:relay"
@@ -190,6 +198,7 @@ VIEWS: tuple[type[HomeAssistantView], ...] = (
     MegaHomeStatesView,
     MegaHomeRegistryView,
     MegaHomeEventsView,
+    MegaHomePanelView,
     MegaHomeCommandView,
     MegaHomeScenarioView,
     MegaHomeIntercomView,

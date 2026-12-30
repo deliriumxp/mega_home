@@ -48,6 +48,7 @@ from .mqtt_export import MqttExporter
 from .observe import Observer
 from .ops_camera import camera_frame
 from .package_store import PackageStore
+from .panels import PanelHub
 from .photos import PhotoStore, photo_keys, prune_dir
 from .reduce_cache import ReduceCache
 from .shared import SharedDocs
@@ -118,6 +119,7 @@ class HomeRuntimeMixin:
         self.host_load: HostLoad | None = None
         self.agent: AgentRunner | None = None
         self.observer: Observer | None = None
+        self.panels: PanelHub | None = None
 
         self.link: Any = None
         self.self_update: Any = None
@@ -210,7 +212,9 @@ class HomeRuntimeMixin:
         def _publish_alert(tile: str, data: dict[str, Any]) -> bool:
             if self.events is None:
                 return False
-            self.events.publish("home", tile, "alert", data, ttl=ALERT_TTL_S)
+            # `local=True`: срабатывания правил датчиков (и дверного звонка на входе) обязаны
+            # приходить на локальные настенные панели по SSE/WebSocket без интернета.
+            self.events.publish("home", tile, "alert", data, local=True, ttl=ALERT_TTL_S)
             return True
 
         self.alerts = Alerts(self.env, self.source, _publish_alert)
@@ -229,6 +233,7 @@ class HomeRuntimeMixin:
         self.host_load = HostLoad(self.env, host_load_key)
         self.agent = AgentRunner(self.env, self.client, source=self.source)
         self.observer = Observer(self.env)
+        self.panels = PanelHub(self.events, local_keys=self.local_keys)
         return cleanups
 
     async def async_load_cache(self) -> bool:
@@ -316,6 +321,7 @@ class HomeRuntimeMixin:
             self.dev_log,
             self.local_keys,
             self.ha_api,
+            self.panels,
             *extra,
         ):
             if part is not None:

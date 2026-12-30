@@ -42,7 +42,12 @@ from .providers.yandex_music import MusicService
 from .station_auth import StationAuth
 
 PLATFORMS: list[Platform] = [
-    Platform.COVER, Platform.CLIMATE, Platform.SENSOR, Platform.BINARY_SENSOR, Platform.LOCK,
+    Platform.COVER,
+    Platform.CLIMATE,
+    Platform.SENSOR,
+    Platform.BINARY_SENSOR,
+    Platform.LOCK,
+    Platform.MEDIA_PLAYER,
 ]
 
 
@@ -199,6 +204,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: MegaHomeConfigEntry) ->
             await coordinator.link.async_stop()
         for state_stream in list(getattr(coordinator, "streams", ())):
             state_stream.end()
+        if getattr(coordinator, "panels", None) is not None:
+            await coordinator.panels.close()
         if coordinator.agent is not None:
             await coordinator.agent.async_stop()
         if getattr(coordinator, "observer", None) is not None:

@@ -49,7 +49,7 @@ class StandaloneCoordinator(HomeRuntimeMixin):
         restart: Callable[[], None] | None = None,
     ) -> None:
         env = PlainHost(storage_dir)
-        source = StandaloneSource(lambda: self.managed, env)
+        source = StandaloneSource(lambda: self.managed, env, lambda: self.panels)
         self.data: dict[str, Any] | None = None
         self.init_runtime(env, source)
 
@@ -169,6 +169,8 @@ class StandaloneCoordinator(HomeRuntimeMixin):
             await self.link.async_stop()
         for state_stream in list(self.streams):
             state_stream.end()
+        if self.panels is not None:
+            await self.panels.close()
         if self.agent is not None:
             await self.agent.async_stop()
         if self.observer is not None:

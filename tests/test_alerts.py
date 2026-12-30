@@ -230,7 +230,8 @@ def test_форма_правила() -> None:
     assert rule_valid({**ok, "value": "тепло"}) is None  # больше/меньше — только число
     assert rule_valid({**ok, "op": "eq", "value": "dry"})["value"] == "dry"
     assert rule_valid({**ok, "op": "on", "value": None})["value"] is None
-    assert rule_valid({**ok, "cooldownSec": 10}) is None  # не чаще раза в минуту
+    assert rule_valid({**ok, "cooldownSec": 2}) is None  # не чаще раза в 3 с
+    assert rule_valid({**ok, "cooldownSec": 3})["cooldownSec"] == 3  # дверной звонок на входе
     assert rule_valid({**ok, "holdSec": -1}) is None
     assert rule_valid({**ok, "enabled": "да"}) is None
     assert rule_valid({**ok, "extra": 1}) is None

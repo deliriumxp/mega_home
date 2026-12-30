@@ -29,6 +29,9 @@ def build_app(coordinator: Any) -> tuple[web.Application, list[str]]:
     async def events_get(request: web.Request) -> web.StreamResponse:
         return await http_common.handle_events_get(coordinator, request)
 
+    async def panel_ws(request: web.Request) -> web.StreamResponse:
+        return await http_common.handle_panel_ws(coordinator, request)
+
     async def relay_post(request: web.Request) -> web.Response:
         return await http_common.handle_relay_post(coordinator, request)
 
@@ -49,6 +52,7 @@ def build_app(coordinator: Any) -> tuple[web.Application, list[str]]:
             app.router.add_route(method, pattern, route)
 
     app.router.add_get(f"{URL_API}/events", events_get)
+    app.router.add_get(f"{URL_API}/panel", panel_ws)
     app.router.add_get(f"{URL_API}/connect", connect_get)
     app.router.add_post(f"{URL_API}/connect", route)
     app.router.add_delete(f"{URL_API}/connect", route)

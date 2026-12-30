@@ -66,6 +66,11 @@ ALLOWED = {
     # docs/superpowers/specs/2026-10-10-vacuum-design.md, §8).
     "/mega-home/api/registry",
     "/mega-home/api/events",
+    # Двусторонний локальный WebSocket-канал настенных панелей (пробуждение, оповещатель, плеер
+    # комнаты). ⚠ Не подходят конфиг и файлы (нужен живой канал команд дом → панель и отчёт
+    # состояния плеера панель → дом), не подходит `api/relay` (должно работать без менеджера)
+    # и не подходит односторонний SSE `api/events`. Маршрут классовый — для любой локальной панели.
+    "/mega-home/api/panel",
     "/mega-home/api/command",
     "/mega-home/api/scenario",
     "/mega-home/api/connect",
