@@ -217,7 +217,13 @@ class HomeRuntimeMixin:
             self.events.publish("home", tile, "alert", data, local=True, ttl=ALERT_TTL_S)
             return True
 
-        self.alerts = Alerts(self.env, self.source, _publish_alert)
+        self.panels = PanelHub(self.events, local_keys=self.local_keys)
+
+        def _publish_panel_alert(tile: str, rule: dict[str, Any], data: dict[str, Any]) -> None:
+            if self.panels is not None:
+                self.panels.emit_panel_alert(tile, rule, data)
+
+        self.alerts = Alerts(self.env, self.source, _publish_alert, on_panel_fire=_publish_panel_alert)
         self.shared = SharedDocs(self.env)
         self.reduce_cache = ReduceCache(self.env)
         self.wake = WakeOnRequest(self.source)
@@ -233,7 +239,6 @@ class HomeRuntimeMixin:
         self.host_load = HostLoad(self.env, host_load_key)
         self.agent = AgentRunner(self.env, self.client, source=self.source)
         self.observer = Observer(self.env)
-        self.panels = PanelHub(self.events, local_keys=self.local_keys)
         return cleanups
 
     async def async_load_cache(self) -> bool:

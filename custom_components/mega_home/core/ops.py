@@ -57,6 +57,7 @@ __all__ = [
     "find",
     "intercom",
     "number",
+    "panel",
     "run",
     "scenario",
     "states",
@@ -102,6 +103,11 @@ async def run(coordinator: Any, op: str, payload: dict[str, Any] | None) -> Any:
         # плечо МОСТА, а он управляется по ARI с петли, куда `connect` снаружи
         # не дотянется — и не должен, это полный контроль над вызовами.
         return await intercom(coordinator, data)
+    if op == "panel":
+        # Общий транспорт к каналу настенных мониторов (`PanelHub`): список живых
+        # подключений и доставка произвольного кадра (тест, оповещение, мелодия,
+        # будущие команды макросов/TTS) с полным отчётом о доставке.
+        return await panel(coordinator, data)
     if op == "probe":
         # Проба устройства объекта по заданию МЕНЕДЖЕРА (`probe.py`): мониторинг
         # больше не ходит в LAN объекта по WG-туннелю, которого у части парка
@@ -209,6 +215,38 @@ async def intercom(coordinator: Any, payload: dict[str, Any]) -> dict[str, Any]:
         raise OpError("SIP-мост домофонии не запущен", HTTPStatus.SERVICE_UNAVAILABLE)
     # `False` — вызова уже нет (гость ушёл сам): для жильца тот же исход.
     return {"rejected": await calls.reject(call_id)}
+
+
+async def panel(coordinator: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """Общий транспорт к подключённым настенным мониторам (`PanelHub`).
+
+    - `action="list"` → `{connected: [{deviceId, ip, uids}]}`;
+    - `action="send"` → доставить `frame` на `targets` (uid структуры / deviceId / IP, пусто — всем)
+      и вернуть `{sent, missingTargets, connected}`.
+    """
+    panels = getattr(coordinator, "panels", None)
+    if panels is None:
+        raise OpError("Канал мониторов в этом доме не поднят", HTTPStatus.SERVICE_UNAVAILABLE)
+    action = str(payload.get("action") or "")
+    if action == "list":
+        return {"connected": panels.connected_info()}
+    if action == "send":
+        frame = payload.get("frame")
+        if not isinstance(frame, dict):
+            raise OpError("Не передан кадр для монитора")
+        raw_targets = payload.get("targets")
+        targets = (
+            [str(t) for t in raw_targets if isinstance(t, str)]
+            if isinstance(raw_targets, list) and raw_targets
+            else None
+        )
+        from .panels import PanelError
+
+        try:
+            return await panels.send_frame(frame, targets)
+        except PanelError as err:
+            raise OpError(str(err)) from err
+    raise OpError("Дом не знает такого действия монитора", HTTPStatus.NOT_FOUND)
 
 
 def config(coordinator: Any) -> dict[str, Any]:

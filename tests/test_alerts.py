@@ -354,3 +354,69 @@ def test_концентратор_событий_заводится_до_пер�
     assert init_text.index("coordinator.init_core_subsystems(") < init_text.index(
         "coordinator.track_state_subsystems()"
     )
+
+
+def test_независимое_правило_мониторов_срабатывает_без_пуша_жильцу() -> None:
+    host = FakeHost()
+    source = FakeSource({"binary_sensor.leak": S("off")})
+    clock = Clock()
+    later = Later()
+    resident_sent: list[tuple[str, dict[str, Any]]] = []
+    panel_sent: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+
+    alerts = Alerts(
+        host,
+        source,
+        lambda tile, data: resident_sent.append((tile, data)) or True,
+        clock=clock,
+        later=later,
+        on_panel_fire=lambda tile, rule, data: panel_sent.append((tile, rule, data)),
+    )
+    asyncio.run(alerts.async_load())
+
+    cfg = {
+        **CONFIG,
+        "panelAlerts": {
+            "t-leak": {
+                "show": True,
+                "wake": True,
+                "op": "on",
+                "holdSec": 5,
+                "cooldownSec": 10,
+                "panels": ["e_hall"],
+            },
+        },
+    }
+    alerts.track(cfg)
+    _, on_change = source.subscriptions[-1]
+
+    # Вход в условие — ждём выдержку 5 с, жильцу пуш не идёт.
+    source.states["binary_sensor.leak"] = S("on")
+    on_change("binary_sensor.leak", S("on"))
+    assert panel_sent == []
+    assert resident_sent == []
+
+    later.fire()
+    assert len(panel_sent) == 1
+    assert panel_sent[0][0] == "t-leak"
+    assert panel_sent[0][1]["panels"] == ["e_hall"]
+    assert panel_sent[0][2]["op"] == "on"
+    assert resident_sent == []
+
+    # Повторный вход внутри паузы игнорируется, после паузы — снова срабатывает.
+    source.states["binary_sensor.leak"] = S("off")
+    on_change("binary_sensor.leak", S("off"))
+    clock.now += 4
+    source.states["binary_sensor.leak"] = S("on")
+    on_change("binary_sensor.leak", S("on"))
+    later.fire()
+    assert len(panel_sent) == 1
+
+    source.states["binary_sensor.leak"] = S("off")
+    on_change("binary_sensor.leak", S("off"))
+    clock.now += 10
+    source.states["binary_sensor.leak"] = S("on")
+    on_change("binary_sensor.leak", S("on"))
+    later.fire()
+    assert len(panel_sent) == 2
+    assert resident_sent == []

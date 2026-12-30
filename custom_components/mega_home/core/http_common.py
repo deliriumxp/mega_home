@@ -246,7 +246,7 @@ async def handle_panel_ws(coordinator: Any, request: web.Request) -> web.StreamR
         return json_message("Ожидается WebSocket", HTTPStatus.UPGRADE_REQUIRED)
     socket = web.WebSocketResponse(heartbeat=WS_HEARTBEAT_S, max_msg_size=65536)
     await socket.prepare(request)
-    await panels.serve(socket, device_id=request.query.get("deviceId"), auth_key=key)
+    await panels.serve(socket, device_id=request.query.get("deviceId"), auth_key=key, remote_ip=request.remote)
     return socket
 
 

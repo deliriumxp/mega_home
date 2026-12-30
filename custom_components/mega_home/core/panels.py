@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -101,10 +102,41 @@ def _tiles_meta(config: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
     return out
 
 
-def _panel_config_payload(config: dict[str, Any] | None, device_id: str) -> dict[str, Any]:
+def _rule_targets_panel(
+    raw_targets: Any,
+    device_id: str,
+    peer_ip: str,
+    uids: list[str],
+) -> bool:
+    if not isinstance(raw_targets, list) or not raw_targets:
+        return True
+    keys = {str(t).strip() for t in raw_targets if isinstance(t, str) and t.strip()}
+    if not keys:
+        return True
+    if device_id in keys or (peer_ip and peer_ip in keys):
+        return True
+    return any(uid in keys for uid in uids)
+
+
+def _panel_config_payload(
+    config: dict[str, Any] | None,
+    device_id: str,
+    peer_ip: str = "",
+    uids: list[str] | None = None,
+) -> dict[str, Any]:
     cfg = config or {}
+    my_uids = list(uids or ())
     all_settings = cfg.get("panelSettings") if isinstance(cfg.get("panelSettings"), dict) else {}
-    panel_alerts = cfg.get("panelAlerts") if isinstance(cfg.get("panelAlerts"), dict) else {}
+    raw_alerts = cfg.get("panelAlerts") if isinstance(cfg.get("panelAlerts"), dict) else {}
+    # Каждой панели отдаём только её правила: сопоставление uid структуры <-> IP живёт на доме,
+    # поэтому правило доходит до выбранного монитора независимо от версии APK и смены deviceId.
+    panel_alerts: dict[str, Any] = {}
+    for tile_id, raw_rule in raw_alerts.items():
+        if not isinstance(raw_rule, dict):
+            continue
+        if not _rule_targets_panel(raw_rule.get("panels"), device_id, peer_ip, my_uids):
+            continue
+        panel_alerts[tile_id] = {k: v for k, v in raw_rule.items() if k != "panels"}
     raw_assets = cfg.get("assets") if isinstance(cfg.get("assets"), dict) else {}
     sound_assets = {
         k: v for k, v in raw_assets.items() if isinstance(k, str) and k.startswith("sound/") and isinstance(v, dict)
@@ -112,11 +144,39 @@ def _panel_config_payload(config: dict[str, Any] | None, device_id: str) -> dict
     return {
         "t": "config",
         "version": cfg.get("version"),
+        "uids": my_uids,
         "settings": all_settings.get(device_id),
         "alerts": panel_alerts,
         "sounds": sound_assets,
         "tiles": _tiles_meta(cfg),
     }
+
+
+def _clean_ip(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if text.startswith("::ffff:"):
+        text = text[7:]
+    return text[:64]
+
+
+def _parse_monitors(config: dict[str, Any] | None) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Соответствие мониторов из структуры объекта: uid -> ip и обратный индекс ip -> [uid]."""
+    raw = (config or {}).get("panelMonitors")
+    if not isinstance(raw, list):
+        return {}, {}
+    by_uid: dict[str, str] = {}
+    by_ip: dict[str, list[str]] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        uid = str(item.get("uid") or "").strip()
+        ip = _clean_ip(item.get("ip"))
+        if not uid or len(uid) > MAX_ID_LEN:
+            continue
+        if ip:
+            by_uid[uid] = ip
+            by_ip.setdefault(ip, []).append(uid)
+    return by_uid, by_ip
 
 
 def _clamp_vol(value: Any, fallback: float) -> float:
@@ -136,6 +196,9 @@ class PanelHub:
         self._local_keys = local_keys
         self._conns: dict[str, web.WebSocketResponse] = {}
         self._conn_keys: dict[web.WebSocketResponse, str | None] = {}
+        self._peer_ips: dict[str, str] = {}
+        self._monitors: dict[str, str] = {}
+        self._ip_to_uids: dict[str, list[str]] = {}
         self._ws_locks: dict[web.WebSocketResponse, asyncio.Lock] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
         self._states: dict[str, PanelState] = {}
@@ -166,6 +229,7 @@ class PanelHub:
 
     def apply(self, config: dict[str, Any] | None) -> None:
         self._config = config
+        self._monitors, self._ip_to_uids = _parse_monitors(config)
         next_specs = _parse_specs(config)
         changed = next_specs != self.specs
         self.specs = next_specs
@@ -181,7 +245,12 @@ class PanelHub:
                 self._notify(device_id)
                 self._spawn(self._close_ws(ws, 4403, b"revoked"))
                 continue
-            self._push(device_id, ws, _panel_config_payload(config, device_id))
+            self._push(device_id, ws, self._config_for(device_id))
+
+    def _config_for(self, device_id: str) -> dict[str, Any]:
+        peer_ip = self._peer_ips.get(device_id, "")
+        uids = self._ip_to_uids.get(peer_ip, []) if peer_ip else []
+        return _panel_config_payload(self._config, device_id, peer_ip, uids)
 
     async def _close_ws(self, ws: web.WebSocketResponse, code: int, reason: bytes) -> None:
         if not ws.closed:
@@ -215,10 +284,99 @@ class PanelHub:
     def connected_ids(self) -> list[str]:
         return [pid for pid, ws in self._conns.items() if not ws.closed]
 
+    def connected_info(self) -> list[dict[str, Any]]:
+        """Живой список подключённых мониторов с их IP и совпавшими uid из структуры объекта."""
+        out: list[dict[str, Any]] = []
+        for pid, ws in list(self._conns.items()):
+            if ws.closed:
+                continue
+            ip = self._peer_ips.get(pid, "")
+            uids = list(self._ip_to_uids.get(ip, ())) if ip else []
+            out.append({"deviceId": pid, "ip": ip, "uids": uids})
+        return out
+
+    def resolve_targets(self, targets: list[str] | None) -> tuple[list[str], list[str]]:
+        """Сопоставить цели (uid структуры, deviceId или IP) живым подключениям панелей."""
+        live = [(pid, self._peer_ips.get(pid, "")) for pid, ws in list(self._conns.items()) if not ws.closed]
+        if not targets:
+            return [pid for pid, _ in live], []
+        matched: list[str] = []
+        seen: set[str] = set()
+        missing: list[str] = []
+        for raw in targets:
+            key = str(raw or "").strip()
+            if not key:
+                continue
+            want_ip = self._monitors.get(key)
+            hits = [
+                pid for pid, ip in live
+                if pid == key or (want_ip and ip == want_ip) or (ip and ip == key)
+            ]
+            if not hits:
+                missing.append(key)
+                continue
+            for pid in hits:
+                if pid not in seen:
+                    seen.add(pid)
+                    matched.append(pid)
+        return matched, missing
+
+    async def send_frame(self, frame: dict[str, Any], targets: list[str] | None = None) -> dict[str, Any]:
+        """Отправить произвольный кадр выбранным (или всем) подключённым мониторам."""
+        if not isinstance(frame, dict) or not isinstance(frame.get("t"), str) or not frame["t"].strip():
+            raise PanelError("Некорректный кадр для панели")
+        if len(json.dumps(frame, ensure_ascii=False).encode("utf-8")) > MAX_WS_FRAME:
+            raise PanelError("Кадр для панели превышает лимит размера")
+        device_ids, missing = self.resolve_targets(targets)
+        sent: list[str] = []
+        for pid in device_ids:
+            try:
+                await self.send(pid, frame)
+                sent.append(pid)
+            except PanelError:
+                pass
+        return {"sent": sent, "missingTargets": missing, "connected": self.connected_info()}
+
+    def emit_panel_alert(self, tile_id: str, rule: dict[str, Any], data: dict[str, Any]) -> None:
+        """Доставить локальное срабатывание независимого правила мониторов без пуша жильцу."""
+        now = time.time()
+        payload = {
+            "t": "event",
+            "frame": {
+                "id": f"panel:{tile_id}:{int(now * 1000)}",
+                "access": "home",
+                "source": tile_id,
+                "event": "alert",
+                "at": now,
+                "data": data,
+            },
+        }
+        raw_targets = rule.get("panels")
+        targets = [str(t) for t in raw_targets if isinstance(t, str)] if isinstance(raw_targets, list) and raw_targets else None
+        device_ids, _ = self.resolve_targets(targets)
+        for pid in device_ids:
+            ws = self._conns.get(pid)
+            if ws is not None and not ws.closed:
+                self._push(pid, ws, payload)
+
     def _on_event(self, frame: dict[str, Any]) -> None:
+        if frame.get("access") == "home" and frame.get("event") == "alert":
+            source = str(frame.get("source") or "")
+            alerts = (self._config or {}).get("panelAlerts")
+            rule = alerts.get(source) if isinstance(alerts, dict) else None
+            # Правило со своим `op` оценивается независимо и доставляется через `emit_panel_alert`.
+            if isinstance(rule, dict) and isinstance(rule.get("op"), str):
+                return
+            raw_targets = rule.get("panels") if isinstance(rule, dict) else None
+            targets = [str(t) for t in raw_targets if isinstance(t, str)] if isinstance(raw_targets, list) and raw_targets else None
+            device_ids, _ = self.resolve_targets(targets)
+        else:
+            device_ids = self.connected_ids()
         payload = {"t": "event", "frame": {k: v for k, v in frame.items() if k != "t"}}
-        for device_id, ws in list(self._conns.items()):
-            self._push(device_id, ws, payload)
+        for device_id in device_ids:
+            ws = self._conns.get(device_id)
+            if ws is not None and not ws.closed:
+                self._push(device_id, ws, payload)
 
     def _push(self, device_id: str, ws: web.WebSocketResponse, payload: dict[str, Any]) -> None:
         if ws.closed:
@@ -336,9 +494,17 @@ class PanelHub:
             st.media_content_id = st.media_title = st.media_artist = st.media_image_url = ""
         self._notify(device_id)
 
-    async def _register(self, device_id: str, ws: web.WebSocketResponse, initial_state: Any = None) -> None:
+    async def _register(
+        self,
+        device_id: str,
+        ws: web.WebSocketResponse,
+        initial_state: Any = None,
+        remote_ip: str = "",
+    ) -> None:
         prev = self._conns.get(device_id)
         self._conns[device_id] = ws
+        if remote_ip:
+            self._peer_ips[device_id] = remote_ip
         if prev is not None and prev is not ws and not prev.closed:
             await prev.close(code=1000, message=b"replaced")
         if self._conns.get(device_id) is not ws:
@@ -348,16 +514,23 @@ class PanelHub:
         else:
             self._states.setdefault(device_id, PanelState())
             self._notify(device_id)
-        await self._send_safe(device_id, ws, _panel_config_payload(self._config, device_id))
+        await self._send_safe(device_id, ws, self._config_for(device_id))
 
-    async def serve(self, ws: web.WebSocketResponse, device_id: str | None = None, auth_key: str | None = None) -> None:
+    async def serve(
+        self,
+        ws: web.WebSocketResponse,
+        device_id: str | None = None,
+        auth_key: str | None = None,
+        remote_ip: str | None = None,
+    ) -> None:
         """Обслуживать WebSocket-сессию одной настенной панели до разрыва."""
+        peer_ip = _clean_ip(remote_ip)
         self._conn_keys[ws] = auth_key
         self._ws_locks[ws] = asyncio.Lock()
         bound: str | None = None
         if device_id and _SAFE_ID.match(device_id):
             bound = device_id
-            await self._register(bound, ws)
+            await self._register(bound, ws, remote_ip=peer_ip)
         try:
             async for msg in ws:
                 if msg.type is not WSMsgType.TEXT:
@@ -375,14 +548,17 @@ class PanelHub:
                     cand = str(data.get("deviceId") or "").strip()
                     if cand and _SAFE_ID.match(cand):
                         if bound == cand and self._conns.get(bound) is ws:
+                            if peer_ip:
+                                self._peer_ips[bound] = peer_ip
                             if data.get("state") is not None:
                                 self._apply_state(bound, data.get("state"))
                             continue
                         if bound and bound != cand and self._conns.get(bound) is ws:
                             self._conns.pop(bound, None)
+                            self._peer_ips.pop(bound, None)
                             self._notify(bound)
                         bound = cand
-                        await self._register(bound, ws, data.get("state"))
+                        await self._register(bound, ws, data.get("state"), remote_ip=peer_ip)
                 elif kind == "state" and bound:
                     self._apply_state(bound, data)
                 elif kind == "ping":
@@ -392,6 +568,7 @@ class PanelHub:
             self._ws_locks.pop(ws, None)
             if bound and self._conns.get(bound) is ws:
                 self._conns.pop(bound, None)
+                self._peer_ips.pop(bound, None)
                 self._notify(bound)
 
     async def close(self) -> None:
@@ -403,6 +580,7 @@ class PanelHub:
         self._tasks.clear()
         for device_id, ws in list(self._conns.items()):
             self._conns.pop(device_id, None)
+            self._peer_ips.pop(device_id, None)
             self._conn_keys.pop(ws, None)
             self._ws_locks.pop(ws, None)
             if not ws.closed:

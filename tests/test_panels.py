@@ -198,3 +198,69 @@ def test_панель_закрывает_ws_при_отзыве_локально
         await task
 
     asyncio.run(scenario())
+
+
+def test_мониторы_структуры_сопоставляются_по_ip_и_работает_op_panel() -> None:
+    from mega_home.core import ops
+
+    async def scenario() -> None:
+        hub = PanelHub()
+        hub.apply({
+            "version": "v2",
+            "panelMonitors": [
+                {"uid": "e_hall", "ip": "192.168.88.106", "name": "Монитор", "room": "Прихожая"},
+                {"uid": "e_bed", "ip": "192.168.88.107", "name": "Монитор", "room": "Спальня"},
+            ],
+            "panelAlerts": {
+                "tile-bell": {
+                    "show": True,
+                    "wake": True,
+                    "op": "on",
+                    "panels": ["e_hall"],
+                    "text": "Звонок",
+                },
+            },
+        })
+
+        ws_hall = _FakeWs()
+        ws_bed = _FakeWs()
+        t1 = asyncio.create_task(hub.serve(ws_hall, device_id="dev-a", remote_ip="::ffff:192.168.88.106"))
+        t2 = asyncio.create_task(hub.serve(ws_bed, device_id="dev-b", remote_ip="192.168.88.107"))
+        await asyncio.sleep(0.02)
+
+        # Каждая панель в config получила свой uid и только свои правила (без чужих panels).
+        cfg_hall = [m for m in ws_hall.sent if m.get("t") == "config"][-1]
+        cfg_bed = [m for m in ws_bed.sent if m.get("t") == "config"][-1]
+        assert cfg_hall["uids"] == ["e_hall"]
+        assert "tile-bell" in cfg_hall["alerts"]
+        assert "panels" not in cfg_hall["alerts"]["tile-bell"]
+        assert cfg_bed["uids"] == ["e_bed"]
+        assert "tile-bell" not in cfg_bed["alerts"]
+
+        coord = type("Coord", (), {"data": {"version": "v2"}, "panels": hub})()
+        listed = await ops.run(coord, "panel", {"action": "list"})
+        assert listed["connected"] == [
+            {"deviceId": "dev-a", "ip": "192.168.88.106", "uids": ["e_hall"]},
+            {"deviceId": "dev-b", "ip": "192.168.88.107", "uids": ["e_bed"]},
+        ]
+
+        res = await ops.run(coord, "panel", {
+            "action": "send",
+            "targets": ["e_hall", "e_missing"],
+            "frame": {"t": "notify", "id": "n1", "title": "Тест", "body": "Привет", "show": True, "wake": True},
+        })
+        assert res["sent"] == ["dev-a"]
+        assert res["missingTargets"] == ["e_missing"]
+        assert any(m.get("t") == "notify" and m.get("id") == "n1" for m in ws_hall.sent)
+        assert not any(m.get("t") == "notify" for m in ws_bed.sent)
+
+        # emit_panel_alert доставляет событие только выбранному монитору структуры.
+        hub.emit_panel_alert("tile-bell", {"panels": ["e_hall"]}, {"op": "on", "actual": "on"})
+        await asyncio.sleep(0.02)
+        assert any(m.get("t") == "event" and m["frame"]["source"] == "tile-bell" for m in ws_hall.sent)
+        assert not any(m.get("t") == "event" for m in ws_bed.sent)
+
+        await hub.close()
+        await asyncio.gather(t1, t2)
+
+    asyncio.run(scenario())

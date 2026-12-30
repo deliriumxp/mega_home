@@ -144,10 +144,12 @@ class Alerts:
         clock: Callable[[], float] = time.time,
         later: Later = _call_later,
         act: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
+        on_panel_fire: Callable[[str, dict[str, Any], dict[str, Any]], None] | None = None,
     ) -> None:
         self._env = env
         # Действие правила (`do`) — вызов `connect` той же дорогой, что у бандла: правило пишет телефон.
         self._act = act or (lambda request: connect.perform(request, bundle=True))
+        self._on_panel_fire = on_panel_fire
         self._store = env.store(STORE_KEY)
         self._saver = PeriodicSave(self._store, self._snapshot)
         self._source, self._publish, self._clock, self._later = source, publish, clock, later
@@ -156,6 +158,11 @@ class Alerts:
         self._seen: dict[str, dict[str, Any]] = {}
         # Плитки, чья выдержка идёт: tile → отмена таймера.
         self._holds: dict[str, Callable[[], None]] = {}
+        # Независимые правила оповещений на мониторах из `HomeConfig.panelAlerts` (со своим `op`).
+        self._panel_rules: dict[str, dict[str, Any]] = {}
+        self._panel_seen: dict[str, dict[str, Any]] = {}
+        self._panel_holds: dict[str, Callable[[], None]] = {}
+        self._panel_tiles: dict[str, list[str]] = {}
         # entity_id → плитки с включённым правилом (одна сущность бывает на двух плитках).
         self._tiles: dict[str, list[str]] = {}
         self._entity: dict[str, str] = {}
@@ -253,18 +260,26 @@ class Alerts:
             entity_id = self._entity.get(tile)
             if rule["enabled"] and entity_id:
                 self._tiles.setdefault(entity_id, []).append(tile)
+        self._sync_panel_rules(config)
         watched = {tile for tiles in self._tiles.values() for tile in tiles}
         for tile in [t for t in self._holds if t not in watched]:
             self._cancel_hold(tile)
+        watched_panel = {tile for tiles in self._panel_tiles.values() for tile in tiles}
+        for tile in [t for t in self._panel_holds if t not in watched_panel]:
+            self._cancel_panel_hold(tile)
+        all_entities = sorted(set(self._tiles) | set(self._panel_tiles))
         # Вход, случившийся без нас (HA лежал, правило ещё ждало выдержку), — вход.
         for entity_id in self._tiles:
-            self._on_change(entity_id, self._source.get(entity_id))
-        if self._tiles:
-            self._unsubscribe = self._source.subscribe(sorted(self._tiles), self._on_change)
+            for tile in self._tiles.get(entity_id, []):
+                self._evaluate(tile, self._source.get(entity_id))
+        if all_entities:
+            self._unsubscribe = self._source.subscribe(all_entities, self._on_change)
 
     def stop(self) -> None:
         for tile in list(self._holds):
             self._cancel_hold(tile)
+        for tile in list(self._panel_holds):
+            self._cancel_panel_hold(tile)
         if self._unsubscribe:
             self._unsubscribe()
             self._unsubscribe = None
@@ -272,6 +287,99 @@ class Alerts:
     def _on_change(self, entity_id: str, state: EntityState | None) -> None:
         for tile in self._tiles.get(entity_id, []):
             self._evaluate(tile, state)
+        for tile in self._panel_tiles.get(entity_id, []):
+            self._evaluate_panel(tile, state)
+
+    def _sync_panel_rules(self, config: dict[str, Any] | None) -> None:
+        raw_map = (config or {}).get("panelAlerts")
+        next_rules: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_map, dict):
+            for tile, raw in raw_map.items():
+                if not isinstance(tile, str) or tile == "_test" or not isinstance(raw, dict):
+                    continue
+                if tile not in self._entity or "op" not in raw:
+                    continue
+                cond = conditions.valid({"path": raw.get("path", "state"), "op": raw.get("op"), "value": raw.get("value")})
+                if cond is None:
+                    continue
+                hold = raw.get("holdSec", 0)
+                cooldown = raw.get("cooldownSec", MIN_COOLDOWN_SEC)
+                if not isinstance(hold, int) or isinstance(hold, bool) or not 0 <= hold <= MAX_SEC:
+                    hold = 0
+                if not isinstance(cooldown, int) or isinstance(cooldown, bool) or not MIN_COOLDOWN_SEC <= cooldown <= MAX_SEC:
+                    cooldown = MIN_COOLDOWN_SEC
+                next_rules[tile] = {**raw, "op": cond["op"], "value": cond.get("value"), "holdSec": hold, "cooldownSec": cooldown}
+        for tile, rule in next_rules.items():
+            prev = self._panel_rules.get(tile)
+            same = prev is not None and all(prev.get(k) == rule.get(k) for k in CONDITION)
+            if not same:
+                self._cancel_panel_hold(tile)
+                current = self._source.get(self._entity[tile])
+                last = self._panel_seen.get(tile, {}).get("last")
+                self._panel_seen[tile] = {"in": matches(rule, current) is True, "last": last}
+        for gone in [t for t in self._panel_seen if t not in next_rules]:
+            self._panel_seen.pop(gone, None)
+            self._cancel_panel_hold(gone)
+        self._panel_rules = next_rules
+        self._panel_tiles = {}
+        for tile in next_rules:
+            entity_id = self._entity.get(tile)
+            if entity_id:
+                self._panel_tiles.setdefault(entity_id, []).append(tile)
+
+    def _evaluate_panel(self, tile: str, state: EntityState | None) -> None:
+        rule = self._panel_rules.get(tile)
+        hit = matches(rule, state) if rule else None
+        if hit is None:
+            return
+        seen = self._panel_seen.setdefault(tile, {"in": False, "last": None})
+        if not hit:
+            self._cancel_panel_hold(tile)
+            seen["in"] = False
+            return
+        if seen["in"] or tile in self._panel_holds:
+            return
+        if rule["holdSec"]:
+            self._panel_holds[tile] = self._later(rule["holdSec"], lambda: self._held_panel(tile))
+        else:
+            self._fire_panel(tile, state)
+
+    def _held_panel(self, tile: str) -> None:
+        self._panel_holds.pop(tile, None)
+        state = self._source.get(self._entity.get(tile, ""))
+        rule = self._panel_rules.get(tile)
+        if rule and matches(rule, state) is True:
+            self._fire_panel(tile, state)
+
+    def _fire_panel(self, tile: str, state: EntityState | None) -> None:
+        rule, seen = self._panel_rules[tile], self._panel_seen[tile]
+        now = self._clock()
+        last = seen.get("last")
+        if last is not None and last > now:
+            last = None
+        if last is not None and now - last < rule["cooldownSec"]:
+            seen["in"] = True
+            return
+        seen["in"], seen["last"] = True, now
+        if self._on_panel_fire is None:
+            return
+        unit = state.attributes.get("unit_of_measurement") if state else None
+        path = rule.get("path", "state")
+        actual = conditions.value_at(_tree(state), path) if state else None
+        data = {
+            "op": rule["op"],
+            "value": rule.get("value"),
+            "actual": actual if isinstance(actual, (str, int, float, bool)) else None,
+            "unit": unit,
+        }
+        if path != "state":
+            data["path"] = path
+        self._on_panel_fire(tile, rule, data)
+
+    def _cancel_panel_hold(self, tile: str) -> None:
+        cancel = self._panel_holds.pop(tile, None)
+        if cancel:
+            cancel()
 
     def _evaluate(self, tile: str, state: EntityState | None) -> None:
         rule = self._rules.get(tile)
